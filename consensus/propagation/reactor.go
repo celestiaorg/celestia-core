@@ -25,6 +25,14 @@ import (
 	propproto "github.com/cometbft/cometbft/proto/tendermint/propagation"
 )
 
+// recvMemoryLimit bounds the decoded bytes of received messages this reactor
+// holds. See PROTOCO-3314 for how the values were chosen.
+var recvMemoryLimit = p2p.RecvMemoryLimit{
+	PerPeer: 64 << 20,
+	Total:   512 << 20,
+	Factor:  32,
+}
+
 const (
 	maxMsgSize = 512 * 1024 // 512kb
 
@@ -145,7 +153,7 @@ func NewReactor(
 		option(reactor)
 	}
 	reactor.BaseReactor = *p2p.NewBaseReactor("Recovery", reactor,
-		p2p.WithIncomingQueueSize(ReactorIncomingMessageQueueSize),
+		p2p.WithIncomingQueueSize(ReactorIncomingMessageQueueSize), p2p.WithRecvMemoryLimit(recvMemoryLimit),
 		p2p.WithTraceClient(reactor.traceClient),
 	)
 
