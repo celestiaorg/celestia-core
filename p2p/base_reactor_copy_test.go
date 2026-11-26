@@ -101,7 +101,7 @@ func TestBaseReactorDecodeErrorDropsPartialMessage(t *testing.T) {
 	r := newCopiedReactor()
 	// A valid empty address followed by a truncated one.
 	msg := []byte{0x0a, 0x00, 0x0a, 0x05, 'x'}
-	res := r.unmarshalEnvelope(UnprocessedEnvelope{Src: testPeer{CreateRandomPeer(false)}, Message: msg, ChannelID: 0x77})
+	res := r.unmarshalEnvelope(UnprocessedEnvelope{Src: testPeer{CreateRandomPeer(false)}, Message: msg, ChannelID: 0x77}, nil)
 	require.Error(t, res.Err)
 	require.Nil(t, res.Msg)
 }

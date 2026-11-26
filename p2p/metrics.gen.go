@@ -56,17 +56,52 @@ func PrometheusMetrics(namespace string, labelsAndValues ...string) *Metrics {
 			Name:      "message_send_bytes_total",
 			Help:      "Number of bytes of each message type sent.",
 		}, append(labels, "message_type", "chID", "peer_id")).With(labelsAndValues...),
+		RecvMemoryReservedBytes: prometheus.NewGaugeFrom(stdprometheus.GaugeOpts{
+			Namespace: namespace,
+			Subsystem: MetricsSubsystem,
+			Name:      "recv_memory_reserved_bytes",
+			Help:      "Estimated decoded bytes of received messages a reactor currently has reserved under its receive memory limit.",
+		}, append(labels, "reactor")).With(labelsAndValues...),
+		RecvMemoryReservedPeakBytes: prometheus.NewGaugeFrom(stdprometheus.GaugeOpts{
+			Namespace: namespace,
+			Subsystem: MetricsSubsystem,
+			Name:      "recv_memory_reserved_peak_bytes",
+			Help:      "Largest value of RecvMemoryReservedBytes since start.",
+		}, append(labels, "reactor")).With(labelsAndValues...),
+		RecvMemoryReservedPeerPeakBytes: prometheus.NewGaugeFrom(stdprometheus.GaugeOpts{
+			Namespace: namespace,
+			Subsystem: MetricsSubsystem,
+			Name:      "recv_memory_reserved_peer_peak_bytes",
+			Help:      "Largest receive memory any single peer has had reserved since start.",
+		}, append(labels, "reactor")).With(labelsAndValues...),
+		RecvMemoryWaits: prometheus.NewCounterFrom(stdprometheus.CounterOpts{
+			Namespace: namespace,
+			Subsystem: MetricsSubsystem,
+			Name:      "recv_memory_waits",
+			Help:      "Number of times a received message waited for receive memory.",
+		}, append(labels, "reactor")).With(labelsAndValues...),
+		RecvMemoryDrops: prometheus.NewCounterFrom(stdprometheus.CounterOpts{
+			Namespace: namespace,
+			Subsystem: MetricsSubsystem,
+			Name:      "recv_memory_drops",
+			Help:      "Number of received messages dropped, before decoding, because the receive memory limit was reached.",
+		}, append(labels, "reactor")).With(labelsAndValues...),
 	}
 }
 
 func NopMetrics() *Metrics {
 	return &Metrics{
-		Peers:                    discard.NewGauge(),
-		PeerReceiveBytesTotal:    discard.NewCounter(),
-		PeerSendBytesTotal:       discard.NewCounter(),
-		PeerPendingSendBytes:     discard.NewGauge(),
-		NumTxs:                   discard.NewGauge(),
-		MessageReceiveBytesTotal: discard.NewCounter(),
-		MessageSendBytesTotal:    discard.NewCounter(),
+		Peers:                           discard.NewGauge(),
+		PeerReceiveBytesTotal:           discard.NewCounter(),
+		PeerSendBytesTotal:              discard.NewCounter(),
+		PeerPendingSendBytes:            discard.NewGauge(),
+		NumTxs:                          discard.NewGauge(),
+		MessageReceiveBytesTotal:        discard.NewCounter(),
+		MessageSendBytesTotal:           discard.NewCounter(),
+		RecvMemoryReservedBytes:         discard.NewGauge(),
+		RecvMemoryReservedPeakBytes:     discard.NewGauge(),
+		RecvMemoryReservedPeerPeakBytes: discard.NewGauge(),
+		RecvMemoryWaits:                 discard.NewCounter(),
+		RecvMemoryDrops:                 discard.NewCounter(),
 	}
 }
