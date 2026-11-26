@@ -837,6 +837,24 @@ type ChannelDescriptor struct {
 	// before it's unmarshalled. A non-nil error drops the message (and the peer)
 	// without decoding it.
 	RecvMessagePrecheck func([]byte) error
+
+	// PeerRecvMessageCapacity, if set, returns the largest message the given
+	// peer may send on this channel right now. Channels whose large messages
+	// only answer our own requests use it so that other peers cannot make us
+	// buffer that much. It is consulted when each message starts;
+	// RecvMessageCapacity stays the upper bound.
+	PeerRecvMessageCapacity func(peerID string) int
+
+	// recvCapacityNow is PeerRecvMessageCapacity bound to one peer.
+	recvCapacityNow func() int
+}
+
+// ForPeer returns a copy of the descriptor for a connection to peerID.
+func (chDesc ChannelDescriptor) ForPeer(peerID string) *ChannelDescriptor {
+	if f := chDesc.PeerRecvMessageCapacity; f != nil {
+		chDesc.recvCapacityNow = func() int { return f(peerID) }
+	}
+	return &chDesc
 }
 
 func (chDesc ChannelDescriptor) FillDefaults() (filled ChannelDescriptor) {
@@ -868,10 +886,16 @@ type Channel struct {
 	sendQueueSize  int32 // atomic.
 	sendQueueBytes int64 // atomic. total size of the messages counted by sendQueueSize
 	recving        []byte
-	sending        []byte
-	sendingSize    int   // full size of the message that sending holds the rest of
-	sendingLazy    bool  // sending never arms the FlushLowLatency timer
-	recentlySent   int64 // exponential moving average
+	// recvLimit is the capacity of the message being received, fixed when
+	// its first packet arrives.
+	recvLimit int
+	// discarding counts the bytes of a message over the peer's limit that is
+	// being skipped; zero when no message is being skipped.
+	discarding   int
+	sending      []byte
+	sendingSize  int   // full size of the message that sending holds the rest of
+	sendingLazy  bool  // sending never arms the FlushLowLatency timer
+	recentlySent int64 // exponential moving average
 
 	maxPacketMsgPayloadSize int
 
@@ -889,6 +913,7 @@ func newChannel(conn *MConnection, desc ChannelDescriptor) *Channel {
 		sendQueue:               make(chan queuedMsg, desc.SendQueueCapacity),
 		recving:                 make([]byte, 0, desc.RecvBufferCapacity),
 		maxPacketMsgPayloadSize: conn.config.MaxPacketMsgPayloadSize,
+		Logger:                  log.NewNopLogger(),
 	}
 }
 
@@ -1056,9 +1081,29 @@ func (ch *Channel) writePacketMsgTo(w protoio.Writer) (n int, err error) {
 // the inbound peer limit caps the total. See PROTOCO-2760.
 func (ch *Channel) recvPacketMsg(packet tmp2p.PacketMsg) ([]byte, error) {
 	//ch.Logger.Debug("Read PacketMsg", "conn", ch.conn, "packet", packet)
-	recvCap, recvReceived := ch.desc.RecvMessageCapacity, len(ch.recving)+len(packet.Data)
+	if len(ch.recving) == 0 && ch.discarding == 0 {
+		ch.recvLimit = ch.desc.RecvMessageCapacity
+		if ch.desc.recvCapacityNow != nil {
+			ch.recvLimit = min(ch.recvLimit, ch.desc.recvCapacityNow())
+		}
+	}
+	recvCap, recvReceived := ch.desc.RecvMessageCapacity, len(ch.recving)+ch.discarding+len(packet.Data)
 	if recvCap < recvReceived {
 		return nil, fmt.Errorf("received message exceeds available capacity: %v < %v", recvCap, recvReceived)
+	}
+	if ch.discarding > 0 || recvReceived > ch.recvLimit {
+		// Over the peer's current limit, for example a reply we stopped
+		// waiting for. The reactor would ignore it, so skip it unbuffered
+		// rather than disconnect the peer.
+		if ch.discarding == 0 {
+			ch.Logger.Debug("Discarding message over the peer's receive limit", "chID", ch.desc.ID, "limit", ch.recvLimit)
+		}
+		ch.discarding = recvReceived
+		ch.recving = ch.recving[:0]
+		if packet.EOF {
+			ch.discarding = 0
+		}
+		return nil, nil
 	}
 	ch.recving = append(ch.recving, packet.Data...)
 	if packet.EOF {

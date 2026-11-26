@@ -1051,3 +1051,23 @@ func TestAddBlockDuplicateKeepsPoolNumPending(t *testing.T) {
 	_, numPending, _ := pool.GetStatus()
 	assert.EqualValues(t, 0, numPending)
 }
+
+// Only a peer with a request outstanding may send a block; a stopped pool
+// awaits none, so late replies are skipped by the connection.
+func TestBlockPoolAwaitsBlockFrom(t *testing.T) {
+	requestsCh := make(chan BlockRequest, 100)
+	pool := NewBlockPool(1, requestsCh, make(chan peerError, 100))
+	pool.SetLogger(log.TestingLogger())
+	require.False(t, pool.awaitsBlockFrom("a"), "not started")
+
+	require.NoError(t, pool.Start())
+	pool.SetPeerRange("a", 1, 10)
+	require.False(t, pool.awaitsBlockFrom("b"), "unknown peer")
+
+	req := <-requestsCh
+	require.Equal(t, p2p.ID("a"), req.PeerID)
+	require.True(t, pool.awaitsBlockFrom("a"))
+
+	require.NoError(t, pool.Stop())
+	require.False(t, pool.awaitsBlockFrom("a"), "stopped")
+}

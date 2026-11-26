@@ -479,6 +479,18 @@ func (pool *BlockPool) addBlock(peerID p2p.ID, block *types.Block, extCommit *ty
 	return nil, false
 }
 
+// awaitsBlockFrom reports whether the running pool has a block request
+// outstanding to peerID.
+func (pool *BlockPool) awaitsBlockFrom(peerID p2p.ID) bool {
+	if !pool.IsRunning() {
+		return false
+	}
+	pool.mtx.Lock()
+	defer pool.mtx.Unlock()
+	peer := pool.peers[peerID]
+	return peer != nil && peer.numPending > 0
+}
+
 // Height returns the pool's height.
 func (pool *BlockPool) Height() int64 {
 	pool.mtx.Lock()
