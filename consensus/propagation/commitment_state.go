@@ -190,7 +190,7 @@ func (p *ProposalCache) getAllState(height int64, round int32, catchup bool) (*p
 		return nil, nil, nil, false
 	}
 
-	if cachedProp := p.cachedLocked(height, round); cachedProp != nil {
+	if cachedProp, _ := p.cachedLocked(height, round); cachedProp != nil {
 		return cachedProp.compactBlock, cachedProp.block, cachedProp.maxRequests, true
 	}
 
@@ -216,25 +216,34 @@ func (p *ProposalCache) getAllState(height int64, round int32, catchup bool) (*p
 // getAllState, it never reads the block store. committed reports whether the
 // height is below the height this node is working on.
 func (p *ProposalCache) getCachedState(height int64, round int32, catchup bool) (parts *proptypes.CombinedPartSet, has bool, committed bool) {
+	parts, _, has, committed = p.getCachedStateAndRound(height, round, catchup)
+	return parts, has, committed
+}
+
+// getCachedStateAndRound is getCachedState that also returns the round the
+// entry is cached at.
+func (p *ProposalCache) getCachedStateAndRound(height int64, round int32, catchup bool) (parts *proptypes.CombinedPartSet, cachedRound int32, has bool, committed bool) {
 	p.pmtx.Lock()
 	defer p.pmtx.Unlock()
 
 	committed = height < p.height
 	if !catchup && !p.relevant(height, round) {
-		return nil, false, committed
+		return nil, 0, false, committed
 	}
-	if cachedProp := p.cachedLocked(height, round); cachedProp != nil {
-		return cachedProp.block, true, committed
+	cachedProp, cachedRound := p.cachedLocked(height, round)
+	if cachedProp == nil {
+		return nil, 0, false, committed
 	}
-	return nil, false, committed
+	return cachedProp.block, cachedRound, true, committed
 }
 
-// cachedLocked returns the cached proposal for a height and round, or nil. A
-// round below -1 selects the latest cached round. The caller must hold pmtx.
-func (p *ProposalCache) cachedLocked(height int64, round int32) *proposalData {
+// cachedLocked returns the cached proposal for a height the round it
+// is cached at, or nil. A round below -1 selects the latest cached
+// round. The caller must hold pmtx.
+func (p *ProposalCache) cachedLocked(height int64, round int32) (*proposalData, int32) {
 	cachedProps := p.proposals[height]
 	if len(cachedProps) == 0 {
-		return nil
+		return nil, 0
 	}
 	if round < -1 {
 		var latestRound int32
@@ -245,7 +254,7 @@ func (p *ProposalCache) cachedLocked(height int64, round int32) *proposalData {
 		}
 		round = latestRound
 	}
-	return cachedProps[round]
+	return cachedProps[round], round
 }
 
 // GetCurrentProposal returns the current proposal and block for the current
