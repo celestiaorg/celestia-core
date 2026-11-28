@@ -48,9 +48,9 @@ type consensusReactor interface {
 // ReactorOption defines a function argument for Reactor.
 type ReactorOption func(*Reactor)
 
-// ReactorMaxRequesters sets how many blocks are requested ahead of the one
+// ReactorMaxRequestersFn sets how many blocks are requested ahead of the one
 // being applied. Zero keeps the default.
-func ReactorMaxRequesters(n int) ReactorOption {
+func ReactorMaxRequestersFn(n int) ReactorOption {
 	return func(bcR *Reactor) {
 		if n != 0 {
 			bcR.pool.maxRequesters = n
