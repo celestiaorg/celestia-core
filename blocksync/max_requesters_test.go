@@ -13,9 +13,9 @@ func TestReactorMaxRequestersOption(t *testing.T) {
 	pool := NewBlockPool(1, make(chan BlockRequest), make(chan peerError))
 	bcR := &Reactor{pool: pool}
 	require.Equal(t, defaultMaxRequesters, pool.maxRequesters)
-	ReactorMaxRequesters(0)(bcR)
+	ReactorMaxRequestersFn(0)(bcR)
 	require.Equal(t, defaultMaxRequesters, pool.maxRequesters, "0 keeps the default")
-	ReactorMaxRequesters(7)(bcR)
+	ReactorMaxRequestersFn(7)(bcR)
 	require.Equal(t, 7, pool.maxRequesters)
 }
 
