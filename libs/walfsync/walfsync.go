@@ -23,6 +23,9 @@
 // ID, and CheckMarker refuses to start after an OS crash until the operator
 // picks a recovery path.
 //
+// In auto mode (the default) a Controller latches to always, for the rest of
+// the process, once the node signs blocks (see Controller.Latch).
+//
 // The flag is process-wide: run one node per process. An application in the
 // same process (the native app of a multiplexer build) that wraps its own
 // databases shares the flag and the Barrier on purpose.

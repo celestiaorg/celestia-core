@@ -8,9 +8,13 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	cfg "github.com/cometbft/cometbft/config"
 	"github.com/cometbft/cometbft/internal/test"
 	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/libs/walfsync"
+	"github.com/cometbft/cometbft/privval"
+	sm "github.com/cometbft/cometbft/state"
+	"github.com/cometbft/cometbft/types"
 )
 
 // TestNodeWALFsyncMarker checks the start-up decision on a crash marker left
@@ -74,4 +78,145 @@ func TestNodeWALFsyncMarker(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestResolveWALFsync checks the start-up decision of db_wal_fsync.
+func TestResolveWALFsync(t *testing.T) {
+	local := types.NewMockPV()
+	other := types.NewMockPV()
+	for _, tc := range []struct {
+		name      string
+		mode      string
+		inSet     bool
+		laddr     string
+		want      string
+		undecided bool // the controller may still latch later
+	}{
+		{name: "auto, not in set", mode: "", want: walfsync.ModeCatchup, undecided: true},
+		{name: "auto, in set", mode: walfsync.ModeAuto, inSet: true, want: walfsync.ModeAlways},
+		{name: "auto, remote signer", mode: walfsync.ModeAuto, laddr: "tcp://127.0.0.1:0", want: walfsync.ModeAlways},
+		{name: "catchup, in set", mode: walfsync.ModeCatchup, inSet: true, want: walfsync.ModeCatchup},
+		{name: "always", mode: walfsync.ModeAlways, want: walfsync.ModeAlways},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetResolvedWALFsync(t)
+			config := test.ResetTestRoot("node_walfsync_resolve_test")
+			defer os.RemoveAll(config.RootDir)
+			config.Storage.DBWALFsync = tc.mode
+			config.PrivValidatorListenAddr = tc.laddr
+			val := other
+			if tc.inSet {
+				val = local
+			}
+			state := stateWithValidator(t, val)
+
+			c := walfsync.NewController(tc.mode, config.DBDir())
+			require.NoError(t, resolveWALFsync(config, state, local, c, log.TestingLogger()))
+			require.Equal(t, tc.want, walfsync.ResolvedMode())
+			require.Equal(t, tc.undecided, c.Undecided())
+			require.NoError(t, c.StartCatchup())
+			defer func() { require.NoError(t, c.FinishCatchup()) }()
+			marker := filepath.Join(config.DBDir(), walfsync.MarkerFile)
+			if tc.want == walfsync.ModeAlways {
+				require.NoFileExists(t, marker, "a validator skipped WAL fsyncs")
+			} else {
+				require.FileExists(t, marker)
+			}
+		})
+	}
+}
+
+// TestResolveDBWALFsync checks the helper application parents call before
+// they start a child, and that it follows the node once the node resolved.
+func TestResolveDBWALFsync(t *testing.T) {
+	config := test.ResetTestRoot("node_walfsync_resolve_db_test")
+	defer os.RemoveAll(config.RootDir)
+	config.DBBackend = "pebbledb"
+	pv := privval.LoadFilePV(config.PrivValidatorKeyFile(), config.PrivValidatorStateFile())
+	genesis := DefaultGenesisDocProviderFunc(config)
+
+	for _, tc := range []struct {
+		name  string
+		mode  string
+		laddr string
+		pv    types.PrivValidator
+		want  string
+	}{
+		{name: "auto, genesis validator", pv: pv, want: walfsync.ModeAlways},
+		{name: "auto, not a validator", pv: types.NewMockPV(), want: walfsync.ModeCatchup},
+		{name: "auto, remote signer", laddr: "tcp://127.0.0.1:0", pv: types.NewMockPV(), want: walfsync.ModeAlways},
+		{name: "catchup, genesis validator", mode: walfsync.ModeCatchup, pv: pv, want: walfsync.ModeCatchup},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetResolvedWALFsync(t)
+			config.Storage.DBWALFsync = tc.mode
+			config.PrivValidatorListenAddr = tc.laddr
+			got, err := ResolveDBWALFsync(config, tc.pv, genesis, cfg.DefaultDBProvider)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	resetResolvedWALFsync(t)
+	config.Storage.DBWALFsync = ""
+	config.PrivValidatorListenAddr = ""
+	walfsync.SetResolvedMode(walfsync.ModeAlways)
+	got, err := ResolveDBWALFsync(config, types.NewMockPV(), genesis, cfg.DefaultDBProvider)
+	require.NoError(t, err)
+	require.Equal(t, walfsync.ModeAlways, got, "did not follow the node's latch")
+}
+
+// TestNodeSpeedups checks parallel commit verification at start: a node that
+// goes straight to consensus turns it off unless speedups = "always".
+func TestNodeSpeedups(t *testing.T) {
+	t.Cleanup(func() { types.SetParallelCommitVerify(true) })
+	for _, tc := range []struct {
+		speedups string
+		key      bool
+		want     bool
+	}{
+		{speedups: cfg.SpeedupsCatchup, key: true, want: false},
+		{speedups: cfg.SpeedupsAlways, key: true, want: true},
+		{speedups: cfg.SpeedupsAlways, key: false, want: false},
+		{speedups: cfg.SpeedupsOff, key: true, want: false},
+	} {
+		t.Run(tc.speedups, func(t *testing.T) {
+			resetResolvedWALFsync(t)
+			types.SetParallelCommitVerify(true)
+			config := test.ResetTestRoot("node_speedups_test")
+			defer os.RemoveAll(config.RootDir)
+			config.BlockSync.Speedups = tc.speedups
+			config.ParallelCommitVerify = tc.key
+			n := startNodeRetryingPortConflicts(t, func() (*Node, error) {
+				testFreeConfig(t, config)
+				n, err := DefaultNewNode(config, log.TestingLogger())
+				if err != nil {
+					return nil, err
+				}
+				return n, n.Start()
+			})
+			require.Equal(t, tc.want, types.ParallelCommitVerifyEnabled())
+			require.Equal(t, walfsync.ModeAlways, walfsync.ResolvedMode(), "the only validator resolved to catchup")
+			require.NoError(t, n.Stop())
+			n.Wait()
+		})
+	}
+}
+
+func resetResolvedWALFsync(t *testing.T) {
+	t.Helper()
+	walfsync.SetResolvedMode("")
+	t.Cleanup(func() { walfsync.SetResolvedMode("") })
+}
+
+func stateWithValidator(t *testing.T, pv types.PrivValidator) sm.State {
+	t.Helper()
+	pub, err := pv.GetPubKey()
+	require.NoError(t, err)
+	state, err := sm.MakeGenesisState(&types.GenesisDoc{
+		ChainID:    "walfsync-test",
+		Validators: []types.GenesisValidator{{Address: pub.Address(), PubKey: pub, Power: 10}},
+	})
+	require.NoError(t, err)
+	return state
 }

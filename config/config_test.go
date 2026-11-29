@@ -355,10 +355,25 @@ func TestBlockSyncMaxRequesters(t *testing.T) {
 	}
 }
 
+func TestBlockSyncConfigSpeedups(t *testing.T) {
+	cfg := config.DefaultBlockSyncConfig()
+	require.Equal(t, "catchup", cfg.Speedups)
+	require.True(t, cfg.SpeedupsCatchupOnly())
+	for mode, ok := range map[string]bool{"catchup": true, "always": true, "off": true, "": true, "on": false, "Always": false} {
+		cfg.Speedups = mode
+		if ok {
+			require.NoError(t, cfg.ValidateBasic(), mode)
+		} else {
+			require.ErrorContains(t, cfg.ValidateBasic(), "speedups", mode)
+		}
+		require.Equal(t, mode == "" || mode == "catchup", cfg.SpeedupsCatchupOnly(), mode)
+	}
+}
+
 func TestStorageConfigWALFsync(t *testing.T) {
 	cfg := config.DefaultStorageConfig()
-	require.Equal(t, "catchup", cfg.DBWALFsync)
-	for mode, ok := range map[string]bool{"catchup": true, "always": true, "": true, "never": false, "nosync": false} {
+	require.Equal(t, "auto", cfg.DBWALFsync)
+	for mode, ok := range map[string]bool{"auto": true, "catchup": true, "always": true, "": true, "never": false, "nosync": false} {
 		cfg.DBWALFsync = mode
 		if ok {
 			require.NoError(t, cfg.ValidateBasic(), mode)

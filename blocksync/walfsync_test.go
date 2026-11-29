@@ -15,6 +15,7 @@ import (
 	"github.com/cometbft/cometbft/libs/walfsync"
 	"github.com/cometbft/cometbft/p2p"
 	sm "github.com/cometbft/cometbft/state"
+	"github.com/cometbft/cometbft/types"
 )
 
 // switchRecorder stands in for the consensus reactor and records whether WAL
@@ -22,12 +23,16 @@ import (
 // sync handed over.
 type switchRecorder struct {
 	p2p.BaseReactor
-	marker string
-	probe  *walProbe
-	ch     chan [2]bool
+	marker   string
+	probe    *walProbe
+	ch       chan [2]bool
+	parallel *bool // if set, records whether parallel commit verify is on
 }
 
 func (r *switchRecorder) SwitchToConsensus(sm.State, bool) {
+	if r.parallel != nil {
+		*r.parallel = types.ParallelCommitVerifyEnabled()
+	}
 	_, err := os.Stat(r.marker)
 	r.ch <- [2]bool{r.probe.skipping(), err == nil}
 }
