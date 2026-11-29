@@ -162,7 +162,8 @@ abci = "{{ .BaseConfig.ABCI }}"
 filter_peers = {{ .BaseConfig.FilterPeers }}
 
 # If true, verify the signatures of large commits on several cores.
-# Results are identical to sequential verification.
+# Results are identical to sequential verification. [blocksync] speedups
+# decides when it applies.
 parallel_commit_verify = {{ .BaseConfig.ParallelCommitVerify }}
 
 
@@ -535,6 +536,15 @@ verify_data = {{ .BlockSync.VerifyData }}
 # Default: 40
 max_requesters = {{ .BlockSync.MaxRequesters }}
 
+# When the catch-up speedups (parallel_commit_verify) apply. They never change
+# verification results.
+#   "catchup": while state or block syncing; off once the node switches to
+#              consensus.
+#   "always":  also at the tip.
+#   "off":     never.
+# Default: "catchup"
+speedups = "{{ .BlockSync.Speedups }}"
+
 #######################################################
 ###         Consensus Configuration Options         ###
 #######################################################
@@ -639,6 +649,11 @@ blockstore_goleveldb_disable_large_batch_transaction = {{ .Storage.BlockstoreGoL
 
 # pebbledb only. When to fsync the write-ahead logs of the node's databases
 # (not the consensus WAL):
+#   "auto":    "always" when this node signs blocks (priv_validator_laddr is
+#              set, or the priv_validator_key address is in the validator set
+#              at start or after any block-synced block; once there it stays
+#              "always" until the process exits), "catchup" otherwise.
+#              The default; empty means "auto".
 #   "catchup": skip them while block syncing and fsync every database WAL
 #              before switching to consensus. Every write still reaches the
 #              kernel before it returns, so a process crash loses nothing. A

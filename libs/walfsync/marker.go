@@ -10,10 +10,14 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
-	// ModeCatchup skips WAL fsyncs while catching up (the default).
+	// ModeAuto is ModeAlways for a validator and ModeCatchup otherwise (the
+	// default). The empty string means ModeAuto.
+	ModeAuto = "auto"
+	// ModeCatchup skips WAL fsyncs while catching up.
 	ModeCatchup = "catchup"
 	// ModeAlways fsyncs the WAL on every synced write, as stock pebble does.
 	ModeAlways = "always"
@@ -26,14 +30,42 @@ const (
 	AcceptFlag = "accept_unsynced_db_crash"
 )
 
-// ValidateMode checks a db_wal_fsync setting. The empty string means the default.
+// ValidateMode checks a db_wal_fsync setting. The empty string means ModeAuto.
 func ValidateMode(mode string) error {
 	switch mode {
-	case "", ModeCatchup, ModeAlways:
+	case "", ModeAuto, ModeCatchup, ModeAlways:
 		return nil
 	}
-	return fmt.Errorf("db_wal_fsync must be %q or %q, got %q", ModeCatchup, ModeAlways, mode)
+	return fmt.Errorf("db_wal_fsync must be %q, %q or %q, got %q", ModeAuto, ModeCatchup, ModeAlways, mode)
 }
+
+// IsAuto reports whether a db_wal_fsync setting is resolved at run time.
+func IsAuto(mode string) bool { return mode == "" || mode == ModeAuto }
+
+// Resolve returns the mode in effect for a setting: ModeAlways or ModeCatchup.
+// validator is whether the node signs blocks (remote signer or in the
+// validator set); it only matters in auto mode.
+func Resolve(mode string, validator bool) string {
+	if mode == ModeAlways || (IsAuto(mode) && validator) {
+		return ModeAlways
+	}
+	return ModeCatchup
+}
+
+// resolved is the mode the node in this process resolved, "" before it did.
+var resolved atomic.Value
+
+// ResolvedMode returns ModeAlways or ModeCatchup as resolved by the node in
+// this process, or "" before the node resolved it. An auto mode that latched
+// to ModeAlways reports ModeAlways from then on.
+func ResolvedMode() string {
+	m, _ := resolved.Load().(string)
+	return m
+}
+
+// SetResolvedMode records the mode the node resolved at start ("" clears it).
+// Controller.Latch records ModeAlways.
+func SetResolvedMode(mode string) { resolved.Store(mode) }
 
 // ErrUnsyncedCrash is returned by CheckMarker when the operating system went
 // down while WAL fsyncs were skipped.
@@ -60,9 +92,11 @@ func defaultBootID() string {
 // what NewController returns for mode "always".
 type Controller struct {
 	marker string
+	auto   bool
 
-	mu     sync.Mutex
-	active bool
+	mu      sync.Mutex
+	active  bool
+	latched bool // auto mode resolved to always; never skip again
 }
 
 // NewController returns a Controller for a node whose databases live in dir.
@@ -70,18 +104,57 @@ func NewController(mode, dir string) *Controller {
 	if mode == ModeAlways {
 		return nil
 	}
-	return &Controller{marker: filepath.Join(dir, MarkerFile)}
+	return &Controller{marker: filepath.Join(dir, MarkerFile), auto: IsAuto(mode)}
+}
+
+// Undecided reports whether the Controller is in auto mode and has not
+// latched to always yet.
+func (c *Controller) Undecided() bool {
+	if c == nil || !c.auto {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.latched
+}
+
+// Latch switches an auto Controller to always for the rest of the process:
+// it stops skipping, fsyncs every WAL with a skipped sync and removes the crash
+// marker. It returns true the first time. Writes made after it returns are
+// fsynced as with stock pebble. It does nothing on a nil or non-auto
+// Controller.
+func (c *Controller) Latch() (bool, error) {
+	if c == nil || !c.auto {
+		return false, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.latched {
+		return false, nil
+	}
+	c.latched = true
+	SetResolvedMode(ModeAlways)
+	if !c.active {
+		return true, nil
+	}
+	c.active = false
+	end()
+	if err := Barrier(); err != nil {
+		// Leave the marker: what is on disk is unknown.
+		return true, fmt.Errorf("fsync WAL files: %w", err)
+	}
+	return true, removeMarker(c.marker)
 }
 
 // StartCatchup writes the crash marker and then starts skipping WAL fsyncs.
-// It does nothing if the Controller is nil or already active.
+// It does nothing if the Controller is nil, already active or latched.
 func (c *Controller) StartCatchup() error {
 	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.active {
+	if c.active || c.latched {
 		return nil
 	}
 	if err := writeMarker(c.marker); err != nil {

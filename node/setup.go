@@ -326,6 +326,101 @@ func checkWALFsync(config *cfg.Config, logger log.Logger) (*walfsync.Controller,
 	return walfsync.NewController(config.Storage.DBWALFsync, config.DBDir()), nil
 }
 
+// signsBlocks reports whether this node signs blocks for db_wal_fsync = "auto":
+// it uses a remote signer, or its key is in the validator set of state.
+func signsBlocks(config *cfg.Config, state sm.State, privValidator types.PrivValidator) (bool, string, error) {
+	if config.PrivValidatorListenAddr != "" {
+		return true, "remote signer (priv_validator_laddr)", nil
+	}
+	if privValidator == nil {
+		return false, "no private validator", nil
+	}
+	pubKey, err := privValidator.GetPubKey()
+	if err != nil {
+		return false, "", fmt.Errorf("can't get pubkey: %w", err)
+	}
+	if state.Validators != nil && state.Validators.HasAddress(pubKey.Address()) {
+		return true, "local key in the validator set", nil
+	}
+	return false, "local key not in the validator set", nil
+}
+
+// resolveWALFsync resolves db_wal_fsync at start, latches an auto controller
+// to always on a validator, records the mode for ResolveDBWALFsync and logs it.
+func resolveWALFsync(config *cfg.Config, state sm.State, privValidator types.PrivValidator, c *walfsync.Controller, logger log.Logger) error {
+	mode, reason := config.Storage.DBWALFsync, "configured"
+	validator := false
+	if walfsync.IsAuto(mode) {
+		var err error
+		if validator, reason, err = signsBlocks(config, state, privValidator); err != nil {
+			return err
+		}
+	}
+	resolved := walfsync.Resolve(mode, validator)
+	if resolved == walfsync.ModeAlways {
+		if _, err := c.Latch(); err != nil {
+			return err
+		}
+	}
+	walfsync.SetResolvedMode(resolved)
+	logger.Info("Database WAL fsync mode", "db_wal_fsync", mode, "resolved", resolved, "reason", reason, "height", state.LastBlockHeight)
+	return nil
+}
+
+// latchWALFsyncIfValidator latches an undecided auto controller to always if
+// addr is in the validator set of state.
+func latchWALFsyncIfValidator(c *walfsync.Controller, state sm.State, addr crypto.Address, logger log.Logger) error {
+	if !c.Undecided() || len(addr) == 0 || state.Validators == nil || !state.Validators.HasAddress(addr) {
+		return nil
+	}
+	if _, err := c.Latch(); err != nil {
+		return err
+	}
+	logger.Info("Database WAL fsync mode", "db_wal_fsync", walfsync.ModeAuto, "resolved", walfsync.ModeAlways,
+		"reason", "local key in the validator set", "height", state.LastBlockHeight)
+	return nil
+}
+
+// ResolveDBWALFsync returns the db_wal_fsync mode in effect, walfsync.ModeAlways
+// or walfsync.ModeCatchup, for processes that share the node's data directory
+// (application children). Once a node in this process has resolved it, it
+// returns that mode, including a later latch to always. Before that it reads
+// the state store and must be called while no node has it open.
+func ResolveDBWALFsync(config *cfg.Config, privValidator types.PrivValidator,
+	genesisDocProvider GenesisDocProvider, dbProvider cfg.DBProvider,
+) (string, error) {
+	if m := walfsync.ResolvedMode(); m != "" {
+		return m, nil
+	}
+	mode := config.Storage.DBWALFsync
+	if !walfsync.IsAuto(mode) || config.PrivValidatorListenAddr != "" {
+		return walfsync.Resolve(mode, true), nil
+	}
+	stateDB, err := dbProvider(&cfg.DBContext{ID: "state", Config: config, Path: config.DBDir()})
+	if err != nil {
+		return "", err
+	}
+	defer stateDB.Close()
+	state, err := sm.NewStore(stateDB, sm.StoreOptions{}).Load()
+	if err != nil {
+		return "", err
+	}
+	if state.IsEmpty() && genesisDocProvider != nil {
+		genDoc, err := genesisDocProvider()
+		if err != nil {
+			return "", err
+		}
+		if state, err = sm.MakeGenesisState(genDoc); err != nil {
+			return "", err
+		}
+	}
+	validator, _, err := signsBlocks(config, state, privValidator)
+	if err != nil {
+		return "", err
+	}
+	return walfsync.Resolve(mode, validator), nil
+}
+
 // AcceptUnsyncedDBCrash clears the crash marker left when the operating system
 // went down while database WAL fsyncs were skipped, so the next node start goes
 // on to the handshake. Start commands call it for the one-shot
@@ -355,7 +450,8 @@ func createBlocksyncReactor(config *cfg.Config,
 	switch config.BlockSync.Version {
 	case "v0":
 		bcReactor = blocksync.NewReactorWithAddr(state.Copy(), blockExec, blockStore, blockSync, localAddr, metrics, offlineStateSyncHeight, tracer,
-			blocksync.ReactorVerifyData(config.BlockSync.VerifyData), blocksync.ReactorMaxRequestersFn(config.BlockSync.MaxRequesters), blocksync.ReactorWALFsync(walFsync))
+			blocksync.ReactorVerifyData(config.BlockSync.VerifyData), blocksync.ReactorMaxRequestersFn(config.BlockSync.MaxRequesters), blocksync.ReactorWALFsync(walFsync),
+			blocksync.ReactorCatchupSpeedupsFn(config.BlockSync.SpeedupsCatchupOnly()))
 	case "v1", "v2":
 		return nil, fmt.Errorf("block sync version %s has been deprecated. Please use v0", config.BlockSync.Version)
 	default:
