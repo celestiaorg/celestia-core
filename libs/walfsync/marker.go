@@ -92,6 +92,7 @@ func defaultBootID() string {
 // what NewController returns for mode "always".
 type Controller struct {
 	marker string
+	dirs   []string
 	auto   bool
 
 	mu      sync.Mutex
@@ -99,12 +100,13 @@ type Controller struct {
 	latched bool // auto mode resolved to always; never skip again
 }
 
-// NewController returns a Controller for a node whose databases live in dir.
-func NewController(mode, dir string) *Controller {
+// NewController returns a Controller for a node whose databases live in dirs.
+// The crash marker goes in dir; dirs lists further database directories.
+func NewController(mode, dir string, dirs ...string) *Controller {
 	if mode == ModeAlways {
 		return nil
 	}
-	return &Controller{marker: filepath.Join(dir, MarkerFile), auto: IsAuto(mode)}
+	return &Controller{marker: filepath.Join(dir, MarkerFile), dirs: append([]string{dir}, dirs...), auto: IsAuto(mode)}
 }
 
 // Undecided reports whether the Controller is in auto mode and has not
@@ -119,9 +121,10 @@ func (c *Controller) Undecided() bool {
 }
 
 // Latch switches an auto Controller to always for the rest of the process:
-// it stops skipping, fsyncs every WAL with a skipped sync and removes the crash
-// marker. It returns true the first time. Writes made after it returns are
-// fsynced as with stock pebble. It does nothing on a nil or non-auto
+// the WAL files under its directories fsync from then on (ForceSync, so an
+// application catching up in the same process cannot turn that off), every
+// WAL with a skipped sync is fsynced and the crash marker is removed. It
+// returns true the first time. It does nothing on a nil or non-auto
 // Controller.
 func (c *Controller) Latch() (bool, error) {
 	if c == nil || !c.auto {
@@ -134,14 +137,18 @@ func (c *Controller) Latch() (bool, error) {
 	}
 	c.latched = true
 	SetResolvedMode(ModeAlways)
-	if !c.active {
-		return true, nil
+	ForceSync(c.dirs...)
+	wasActive := c.active
+	if wasActive {
+		c.active = false
+		end()
 	}
-	c.active = false
-	end()
 	if err := Barrier(); err != nil {
 		// Leave the marker: what is on disk is unknown.
 		return true, fmt.Errorf("fsync WAL files: %w", err)
+	}
+	if !wasActive {
+		return true, nil
 	}
 	return true, removeMarker(c.marker)
 }
@@ -167,15 +174,17 @@ func (c *Controller) StartCatchup() error {
 
 // FinishCatchup stops skipping WAL fsyncs, fsyncs every WAL that still has an
 // unsynced tail, and only then removes the crash marker. Call it before the
-// node switches to consensus and when it stops.
+// node switches to consensus and when it stops. It always runs a Barrier, also
+// on a nil, inactive or latched Controller: an application in the same process
+// may have skipped syncs.
 func (c *Controller) FinishCatchup() error {
 	if c == nil {
-		return nil
+		return Barrier()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.active {
-		return nil
+		return Barrier()
 	}
 	end()
 	if err := Barrier(); err != nil {
