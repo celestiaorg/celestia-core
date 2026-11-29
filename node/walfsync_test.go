@@ -12,7 +12,9 @@ import (
 	"github.com/cometbft/cometbft/internal/test"
 	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/libs/walfsync"
+	"github.com/cometbft/cometbft/p2p"
 	"github.com/cometbft/cometbft/privval"
+	"github.com/cometbft/cometbft/proxy"
 	sm "github.com/cometbft/cometbft/state"
 	"github.com/cometbft/cometbft/types"
 )
@@ -219,4 +221,63 @@ func stateWithValidator(t *testing.T, pv types.PrivValidator) sm.State {
 	})
 	require.NoError(t, err)
 	return state
+}
+
+// TestResolveDBWALFsyncFailSafe checks that the helper never answers
+// "catchup" when it cannot tell: an empty validator set (a genesis whose
+// validators come from InitChain) or no private validator.
+func TestResolveDBWALFsyncFailSafe(t *testing.T) {
+	resetResolvedWALFsync(t)
+	config := test.ResetTestRoot("node_walfsync_failsafe_test")
+	defer os.RemoveAll(config.RootDir)
+	config.DBBackend = "pebbledb"
+	config.Storage.DBWALFsync = ""
+	genDoc, err := DefaultGenesisDocProviderFunc(config)()
+	require.NoError(t, err)
+	genDoc.Validators = nil
+	got, err := ResolveDBWALFsync(config, types.NewMockPV(), func() (*types.GenesisDoc, error) { return genDoc, nil }, cfg.DefaultDBProvider)
+	require.NoError(t, err)
+	require.Equal(t, walfsync.ModeAlways, got, "empty validator set")
+
+	_, _, err = signsBlocks(config, stateWithValidator(t, types.NewMockPV()), nil)
+	require.Error(t, err, "no private validator")
+}
+
+// TestCurrentDBWALFsync checks the re-check parents call before each child
+// start: a key that joins the validator set after start latches to always.
+func TestCurrentDBWALFsync(t *testing.T) {
+	resetResolvedWALFsync(t)
+	config := test.ResetTestRoot("node_walfsync_current_test")
+	defer os.RemoveAll(config.RootDir)
+	config.DBBackend = "pebbledb"
+	config.Storage.DBWALFsync = walfsync.ModeAuto
+	pv := types.NewMockPV() // not in the genesis validator set
+	nodeKey, err := p2p.LoadOrGenNodeKey(config.NodeKeyFile())
+	require.NoError(t, err)
+	n, err := NewNode(config, pv, nodeKey, proxy.DefaultClientCreator(config.ProxyApp, config.ABCI, config.DBDir()),
+		DefaultGenesisDocProviderFunc(config), cfg.DefaultDBProvider, DefaultMetricsProvider(config.Instrumentation), log.TestingLogger())
+	require.NoError(t, err)
+	defer n.OnStop()
+	require.Equal(t, walfsync.ModeCatchup, walfsync.ResolvedMode())
+
+	got, err := n.CurrentDBWALFsync()
+	require.NoError(t, err)
+	require.Equal(t, walfsync.ModeCatchup, got)
+	require.True(t, n.walFsync.Undecided())
+
+	// The key joins the set while the node is not block syncing.
+	state, err := n.stateStore.Load()
+	require.NoError(t, err)
+	pub, err := pv.GetPubKey()
+	require.NoError(t, err)
+	vals := state.Validators.Copy()
+	require.NoError(t, vals.UpdateWithChangeSet([]*types.Validator{types.NewValidator(pub, 1)}))
+	state.Validators = vals
+	require.NoError(t, n.stateStore.Save(state))
+
+	got, err = n.CurrentDBWALFsync()
+	require.NoError(t, err)
+	require.Equal(t, walfsync.ModeAlways, got)
+	require.Equal(t, walfsync.ModeAlways, walfsync.ResolvedMode())
+	require.False(t, n.walFsync.Undecided())
 }

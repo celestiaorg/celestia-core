@@ -895,6 +895,43 @@ func (n *Node) OnStop() {
 	}
 }
 
+// CurrentDBWALFsync re-checks db_wal_fsync against the node's latest state and
+// returns walfsync.ModeAlways or walfsync.ModeCatchup for an application child
+// about to start. If the node now signs blocks (remote signer, or its key in
+// the validator set) an auto mode latches to always first; an empty validator
+// set also gives always. Call it right before each child starts.
+func (n *Node) CurrentDBWALFsync() (string, error) {
+	mode := n.config.Storage.DBWALFsync
+	if !walfsync.IsAuto(mode) {
+		return walfsync.Resolve(mode, false), nil
+	}
+	if walfsync.ResolvedMode() == walfsync.ModeAlways {
+		return walfsync.ModeAlways, nil
+	}
+	state, err := n.stateStore.Load()
+	if err != nil {
+		return "", err
+	}
+	resolved := walfsync.ModeAlways
+	if n.config.PrivValidatorListenAddr == "" {
+		if resolved, err = resolveForChildren(n.config, state, n.privValidator); err != nil {
+			return "", err
+		}
+	}
+	validator := n.config.PrivValidatorListenAddr != "" ||
+		(state.Validators != nil && !state.Validators.IsNilOrEmpty() && resolved == walfsync.ModeAlways)
+	if validator {
+		walfsync.ForceSync(n.config.DBDirs()...)
+		if _, err := n.walFsync.Latch(); err != nil {
+			return "", err
+		}
+		walfsync.SetResolvedMode(walfsync.ModeAlways)
+		n.Logger.Info("Database WAL fsync mode", "db_wal_fsync", mode, "resolved", walfsync.ModeAlways,
+			"reason", "node signs blocks", "height", state.LastBlockHeight)
+	}
+	return resolved, nil
+}
+
 // ConfigureRPC makes sure RPC has all the objects it needs to operate.
 func (n *Node) ConfigureRPC() (*rpccore.Environment, error) {
 	pubKey, err := n.privValidator.GetPubKey()

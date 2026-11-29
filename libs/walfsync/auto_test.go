@@ -9,6 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func resetForced() { forced.Store(nil) }
+
 // resetResolved clears the process-wide resolved mode for a test.
 func resetResolved(t *testing.T) {
 	resolved.Store("")
@@ -129,3 +131,46 @@ func newSyncCounter(t *testing.T) *syncCounter {
 }
 
 func (s *syncCounter) syncsAfterSkip() int { return int(s.fs.syncs.Load()) }
+
+// TestLatchIgnoresAppCatchup checks that once the node's Controller latched,
+// the node's WAL files fsync even while an application in the same process
+// keeps the process-wide catch-up flag up, and that FinishCatchup still runs
+// a Barrier.
+func TestLatchIgnoresAppCatchup(t *testing.T) {
+	resetFlag(t)
+	resetResolved(t)
+	t.Cleanup(resetForced)
+	root := t.TempDir()
+	coreDir, appDir := filepath.Join(root, "core"), filepath.Join(root, "app")
+	cfs := &countingFS{FS: vfs.NewMem()}
+	fs := WrapFS(cfs)
+	require.NoError(t, fs.MkdirAll(coreDir, 0o755))
+	require.NoError(t, fs.MkdirAll(appDir, 0o755))
+
+	core := NewController(ModeAuto, coreDir)
+	app := NewController(ModeCatchup, appDir)
+	require.NoError(t, core.StartCatchup())
+	require.NoError(t, app.StartCatchup())
+	_, err := core.Latch()
+	require.NoError(t, err)
+
+	coreWAL, err := fs.Create(filepath.Join(coreDir, "000001.log"))
+	require.NoError(t, err)
+	defer coreWAL.Close()
+	_, err = coreWAL.Write([]byte{1})
+	require.NoError(t, err)
+	require.NoError(t, coreWAL.Sync())
+	require.EqualValues(t, 1, cfs.syncs.Load(), "a latched node skipped a WAL fsync")
+
+	appWAL, err := fs.Create(filepath.Join(appDir, "000001.log"))
+	require.NoError(t, err)
+	defer appWAL.Close()
+	_, err = appWAL.Write([]byte{1})
+	require.NoError(t, err)
+	require.NoError(t, appWAL.Sync())
+	require.EqualValues(t, 1, cfs.syncs.Load(), "the application's catch-up was overridden")
+
+	require.NoError(t, core.FinishCatchup())
+	require.EqualValues(t, 2, cfs.syncs.Load(), "FinishCatchup of a latched Controller ran no Barrier")
+	require.NoError(t, app.FinishCatchup())
+}

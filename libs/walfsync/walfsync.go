@@ -33,6 +33,7 @@ package walfsync
 
 import (
 	"errors"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -59,6 +60,49 @@ var (
 
 // skipping reports whether WAL syncs are skipped right now.
 func skipping() bool { return catchingUp.Load() > 0 }
+
+// forced holds the directories whose WAL files always fsync (see ForceSync).
+var forced atomic.Pointer[[]string]
+
+// ForceSync makes the WAL files under dirs fsync on every sync from now on,
+// whatever the process-wide catch-up flag says, so a node that must fsync is
+// not overridden by an application in the same process that is catching up.
+// It cannot be undone.
+func ForceSync(dirs ...string) {
+	for {
+		old := forced.Load()
+		var next []string
+		if old != nil {
+			next = append(next, *old...)
+		}
+		for _, d := range dirs {
+			if abs, err := filepath.Abs(d); err == nil {
+				next = append(next, abs)
+			}
+		}
+		if forced.CompareAndSwap(old, &next) {
+			return
+		}
+	}
+}
+
+// isForced reports whether path is under a ForceSync directory.
+func isForced(path string) bool {
+	dirs := forced.Load()
+	if dirs == nil || path == "" {
+		return false
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	for _, d := range *dirs {
+		if abs == d || strings.HasPrefix(abs, d+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
 
 // begin and end move the process-wide flag. Callers outside tests use a
 // Controller, which writes the crash marker first.
@@ -100,7 +144,7 @@ func track(name string, f vfs.File, err error) (vfs.File, error) {
 	if err != nil || !IsWAL(name) {
 		return f, err
 	}
-	w := &walFile{File: f}
+	w := &walFile{File: f, path: name}
 	open.Lock()
 	open.files[w] = struct{}{}
 	open.Unlock()
@@ -112,10 +156,14 @@ func track(name string, f vfs.File, err error) (vfs.File, error) {
 // a Barrier that sees the file waits on mu for that fsync.
 type walFile struct {
 	vfs.File
+	path   string
 	mu     sync.Mutex
 	dirty  bool // a sync was skipped since the last real one
 	closed bool
 }
+
+// skip reports whether this file skips a sync right now.
+func (f *walFile) skip() bool { return skipping() && !isForced(f.path) }
 
 func (f *walFile) Sync() error { return f.sync(f.File.Sync) }
 
@@ -124,7 +172,7 @@ func (f *walFile) SyncData() error { return f.sync(f.File.SyncData) }
 func (f *walFile) SyncTo(length int64) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if skipping() {
+	if f.skip() {
 		f.dirty = true
 		return true, nil
 	}
@@ -138,7 +186,7 @@ func (f *walFile) SyncTo(length int64) (bool, error) {
 func (f *walFile) sync(fn func() error) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if skipping() {
+	if f.skip() {
 		f.dirty = true
 		return nil
 	}
