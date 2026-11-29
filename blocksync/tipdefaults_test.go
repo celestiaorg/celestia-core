@@ -252,3 +252,56 @@ func TestSpeedupsOffAtSwitch(t *testing.T) {
 		})
 	}
 }
+
+// TestBarrierAtSwitchWhenLatched checks that a validator whose db_wal_fsync =
+// "auto" latched at start still fsyncs every WAL before it switches to
+// consensus, while an application in the process skips fsyncs.
+func TestBarrierAtSwitchWhenLatched(t *testing.T) {
+	walfsync.SetResolvedMode("")
+	t.Cleanup(func() { walfsync.SetResolvedMode("") })
+	genDoc, pv, _, join := joinGenesis(t)
+	pub, err := pv.GetPubKey()
+	require.NoError(t, err)
+
+	appCtrl := walfsync.NewController(walfsync.ModeCatchup, t.TempDir())
+	require.NoError(t, appCtrl.StartCatchup())
+	t.Cleanup(func() { _ = appCtrl.FinishCatchup() })
+	appWAL := newWALProbe(t) // outside the node's directories
+	_, err = appWAL.Write([]byte{1})
+	require.NoError(t, err)
+	require.NoError(t, appWAL.Sync())
+	before := appWAL.syncs.Load()
+
+	dir := t.TempDir()
+	ctrl := walfsync.NewController(walfsync.ModeAuto, dir)
+	syncing, _ := newJoinReactor(t, genDoc, pv, &joinApp{join: join}, 0, ReactorWALFsync(ctrl))
+	syncing.localAddr = pub.Address() // the only validator: switches at once
+	synced := make(chan int64, 1)
+	rec := &barrierRecorder{probe: appWAL, synced: synced}
+	rec.BaseReactor = *p2p.NewBaseReactor("Recorder", rec)
+
+	config = test.ResetTestRoot("blocksync_tipdefaults_test")
+	t.Cleanup(func() { os.RemoveAll(config.RootDir) })
+	syncing.switchToConsensusMs = 50
+	switches := p2p.MakeConnectedSwitches(config.P2P, 1, func(_ int, s *p2p.Switch) *p2p.Switch {
+		s.AddReactor("BLOCKSYNC", syncing)
+		s.AddReactor("CONSENSUS", rec)
+		return s
+	}, p2p.Connect2Switches)
+	t.Cleanup(func() { _ = switches[0].Stop() })
+	select {
+	case got := <-synced:
+		require.Greater(t, got, before, "no Barrier before the switch")
+	case <-time.After(60 * time.Second):
+		t.Fatal("block sync did not switch to consensus")
+	}
+}
+
+// barrierRecorder records the real fsyncs of probe at the switch.
+type barrierRecorder struct {
+	p2p.BaseReactor
+	probe  *walProbe
+	synced chan int64
+}
+
+func (r *barrierRecorder) SwitchToConsensus(sm.State, bool) { r.synced <- r.probe.syncs.Load() }

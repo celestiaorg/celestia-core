@@ -323,7 +323,8 @@ func checkWALFsync(config *cfg.Config, logger log.Logger) (*walfsync.Controller,
 	if dbm.BackendType(config.DBBackend) != dbm.PebbleDBBackend {
 		return nil, nil
 	}
-	return walfsync.NewController(config.Storage.DBWALFsync, config.DBDir()), nil
+	dirs := config.DBDirs()
+	return walfsync.NewController(config.Storage.DBWALFsync, dirs[0], dirs[1:]...), nil
 }
 
 // signsBlocks reports whether this node signs blocks for db_wal_fsync = "auto":
@@ -333,7 +334,7 @@ func signsBlocks(config *cfg.Config, state sm.State, privValidator types.PrivVal
 		return true, "remote signer (priv_validator_laddr)", nil
 	}
 	if privValidator == nil {
-		return false, "no private validator", nil
+		return false, "", errors.New("db_wal_fsync: no private validator to check against the validator set")
 	}
 	pubKey, err := privValidator.GetPubKey()
 	if err != nil {
@@ -358,6 +359,9 @@ func resolveWALFsync(config *cfg.Config, state sm.State, privValidator types.Pri
 	}
 	resolved := walfsync.Resolve(mode, validator)
 	if resolved == walfsync.ModeAlways {
+		// Also for mode "always": an application in this process may wrap
+		// the default FS and skip syncs while it catches up.
+		walfsync.ForceSync(config.DBDirs()...)
 		if _, err := c.Latch(); err != nil {
 			return err
 		}
@@ -381,11 +385,13 @@ func latchWALFsyncIfValidator(c *walfsync.Controller, state sm.State, addr crypt
 	return nil
 }
 
-// ResolveDBWALFsync returns the db_wal_fsync mode in effect, walfsync.ModeAlways
-// or walfsync.ModeCatchup, for processes that share the node's data directory
-// (application children). Once a node in this process has resolved it, it
-// returns that mode, including a later latch to always. Before that it reads
-// the state store and must be called while no node has it open.
+// ResolveDBWALFsync returns the db_wal_fsync mode, walfsync.ModeAlways or
+// walfsync.ModeCatchup, for processes that share the node's data directory
+// (application children). Before a node runs it reads the state store, so call
+// it only while no node has the store open; once a node in this process has
+// resolved the mode it returns that value. Use Node.CurrentDBWALFsync while a
+// node runs. When the validator set is empty (validators set by InitChain) it
+// returns walfsync.ModeAlways.
 func ResolveDBWALFsync(config *cfg.Config, privValidator types.PrivValidator,
 	genesisDocProvider GenesisDocProvider, dbProvider cfg.DBProvider,
 ) (string, error) {
@@ -414,11 +420,20 @@ func ResolveDBWALFsync(config *cfg.Config, privValidator types.PrivValidator,
 			return "", err
 		}
 	}
+	return resolveForChildren(config, state, privValidator)
+}
+
+// resolveForChildren resolves auto mode from state for application children.
+// An empty validator set gives walfsync.ModeAlways.
+func resolveForChildren(config *cfg.Config, state sm.State, privValidator types.PrivValidator) (string, error) {
+	if state.Validators == nil || state.Validators.IsNilOrEmpty() {
+		return walfsync.ModeAlways, nil
+	}
 	validator, _, err := signsBlocks(config, state, privValidator)
 	if err != nil {
 		return "", err
 	}
-	return walfsync.Resolve(mode, validator), nil
+	return walfsync.Resolve(walfsync.ModeAuto, validator), nil
 }
 
 // AcceptUnsyncedDBCrash clears the crash marker left when the operating system
