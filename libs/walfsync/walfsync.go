@@ -62,12 +62,18 @@ var (
 func skipping() bool { return catchingUp.Load() > 0 }
 
 // forced holds the directories whose WAL files always fsync (see ForceSync).
-var forced atomic.Pointer[[]string]
+// forceAll makes every WAL file fsync; it is set when a directory or a file
+// path cannot be made absolute.
+var (
+	forced   atomic.Pointer[[]string]
+	forceAll atomic.Bool
+)
 
 // ForceSync makes the WAL files under dirs fsync on every sync from now on,
 // whatever the process-wide catch-up flag says, so a node that must fsync is
 // not overridden by an application in the same process that is catching up.
-// It cannot be undone.
+// It cannot be undone. A directory whose absolute path cannot be found makes
+// every WAL file in the process fsync.
 func ForceSync(dirs ...string) {
 	for {
 		old := forced.Load()
@@ -76,9 +82,12 @@ func ForceSync(dirs ...string) {
 			next = append(next, *old...)
 		}
 		for _, d := range dirs {
-			if abs, err := filepath.Abs(d); err == nil {
-				next = append(next, abs)
+			abs, err := filepath.Abs(d)
+			if err != nil {
+				forceAll.Store(true)
+				continue
 			}
+			next = append(next, abs)
 		}
 		if forced.CompareAndSwap(old, &next) {
 			return
@@ -88,13 +97,16 @@ func ForceSync(dirs ...string) {
 
 // isForced reports whether path is under a ForceSync directory.
 func isForced(path string) bool {
+	if forceAll.Load() {
+		return true
+	}
 	dirs := forced.Load()
-	if dirs == nil || path == "" {
+	if dirs == nil {
 		return false
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return false
+		return true
 	}
 	for _, d := range *dirs {
 		if abs == d || strings.HasPrefix(abs, d+string(filepath.Separator)) {
