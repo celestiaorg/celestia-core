@@ -75,6 +75,14 @@ func ReactorWALFsync(c *walfsync.Controller) ReactorOption {
 	}
 }
 
+// ReactorCatchupSpeedupsFn turns the catch-up speedups (parallel commit
+// verification) off when the reactor switches to consensus, if catchupOnly.
+func ReactorCatchupSpeedupsFn(catchupOnly bool) ReactorOption {
+	return func(bcR *Reactor) {
+		bcR.speedupsCatchupOnly = catchupOnly
+	}
+}
+
 type peerError struct {
 	err    error
 	peerID p2p.ID
@@ -106,6 +114,8 @@ type Reactor struct {
 	switchToConsensusMs int
 
 	walFsync *walfsync.Controller
+
+	speedupsCatchupOnly bool
 
 	metrics *Metrics
 }
@@ -185,7 +195,7 @@ func (bcR *Reactor) SetLogger(l log.Logger) {
 // OnStart implements service.Service.
 func (bcR *Reactor) OnStart() error {
 	if bcR.blockSync {
-		bcR.startCatchup()
+		bcR.startCatchup(bcR.initialState)
 		err := bcR.pool.Start()
 		if err != nil {
 			return err
@@ -205,7 +215,7 @@ func (bcR *Reactor) SwitchToBlockSync(state sm.State) error {
 	bcR.initialState = state
 
 	bcR.pool.SetHeight(state.LastBlockHeight + 1)
-	bcR.startCatchup()
+	bcR.startCatchup(state)
 	err := bcR.pool.Start()
 	if err != nil {
 		return err
@@ -218,20 +228,43 @@ func (bcR *Reactor) SwitchToBlockSync(state sm.State) error {
 	return nil
 }
 
-// startCatchup starts skipping WAL fsyncs. If the crash marker cannot be
-// written, the node keeps fsyncing.
-func (bcR *Reactor) startCatchup() {
+// startCatchup starts skipping WAL fsyncs unless the local validator is in the
+// validator set of state. If the crash marker cannot be written, the node keeps
+// fsyncing.
+func (bcR *Reactor) startCatchup(state sm.State) {
+	bcR.latchWALFsyncIfValidator(state)
 	if err := bcR.walFsync.StartCatchup(); err != nil {
 		bcR.Logger.Error("Keeping WAL fsyncs on while block syncing", "err", err)
 	}
 }
 
-// finishCatchup makes every write done while block syncing durable. It must
-// return before the node switches to consensus: the node then signs votes and
-// fsyncs the consensus WAL, which must not get ahead of the databases.
+// latchWALFsyncIfValidator switches db_wal_fsync = "auto" to always for the
+// rest of the process once the local validator is in the validator set of
+// state. It fsyncs every database WAL before it returns, so it runs between
+// blocks: the next block is written with fsyncs on top of a durable prefix.
+func (bcR *Reactor) latchWALFsyncIfValidator(state sm.State) {
+	if len(bcR.localAddr) == 0 || state.Validators == nil || !bcR.walFsync.Undecided() ||
+		!state.Validators.HasAddress(bcR.localAddr) {
+		return
+	}
+	if _, err := bcR.walFsync.Latch(); err != nil {
+		panic(fmt.Sprintf("failed to fsync the database WAL files after joining the validator set: %v", err))
+	}
+	bcR.Logger.Info("Database WAL fsync mode", "db_wal_fsync", walfsync.ModeAuto, "resolved", walfsync.ModeAlways,
+		"reason", "local key in the validator set", "height", state.LastBlockHeight)
+}
+
+// finishCatchup makes every write done while block syncing durable and turns
+// the catch-up speedups off. It must return before the node switches to
+// consensus: the node then signs votes and fsyncs the consensus WAL, which must
+// not get ahead of the databases.
 func (bcR *Reactor) finishCatchup() {
 	if err := bcR.walFsync.FinishCatchup(); err != nil {
 		panic(fmt.Sprintf("failed to fsync the database WAL files before switching to consensus: %v", err))
+	}
+	if bcR.speedupsCatchupOnly {
+		types.SetParallelCommitVerify(false)
+		bcR.Logger.Info("Catch-up speedups off: verifying commits sequentially")
 	}
 }
 
@@ -711,6 +744,7 @@ FOR_LOOP:
 			}
 			bcR.metrics.recordBlockMetrics(first)
 			blocksSynced++
+			bcR.latchWALFsyncIfValidator(state)
 
 			if blocksSynced%100 == 0 {
 				lastRate = 0.9*lastRate + 0.1*(100/time.Since(lastHundred).Seconds())

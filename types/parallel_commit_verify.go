@@ -19,15 +19,20 @@ const (
 )
 
 // parallelCommitVerify enables the parallel pass in verifyCommitBatch. The
-// node sets it once at start from config; it defaults to true.
+// node sets it at start from config and turns it off when it switches to
+// consensus with [blocksync] speedups = "catchup"; it defaults to true.
 var parallelCommitVerify atomic.Bool
 
 func init() { parallelCommitVerify.Store(true) }
 
 // SetParallelCommitVerify enables or disables parallel commit verification.
+// The node calls it between blocks; results are the same either way.
 func SetParallelCommitVerify(enabled bool) {
 	parallelCommitVerify.Store(enabled)
 }
+
+// ParallelCommitVerifyEnabled reports whether parallel commit verification is on.
+func ParallelCommitVerifyEnabled() bool { return parallelCommitVerify.Load() }
 
 // tryParallelVerifyCommitBatch batch-verifies the commit in chunks on up to
 // GOMAXPROCS goroutines. It returns true only if verifyCommitBatch (all

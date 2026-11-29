@@ -432,7 +432,7 @@ func TestCheckMarker(t *testing.T) {
 }
 
 func TestValidateMode(t *testing.T) {
-	for mode, ok := range map[string]bool{"": true, ModeCatchup: true, ModeAlways: true, "never": false, "Catchup": false} {
+	for mode, ok := range map[string]bool{"": true, ModeAuto: true, ModeCatchup: true, ModeAlways: true, "never": false, "Catchup": false, "Auto": false} {
 		if ok {
 			require.NoError(t, ValidateMode(mode), mode)
 		} else {

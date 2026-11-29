@@ -303,7 +303,9 @@ func NewNodeWithContext(ctx context.Context,
 	logger log.Logger,
 	options ...Option,
 ) (*Node, error) {
-	types.SetParallelCommitVerify(config.ParallelCommitVerify)
+	// The speedups apply while catching up; the blocksync reactor or the check
+	// below turns them off before consensus when speedups = "catchup".
+	types.SetParallelCommitVerify(config.ParallelCommitVerify && config.BlockSync.Speedups != cfg.SpeedupsOff)
 	walFsync, err := checkWALFsync(config, logger)
 	if err != nil {
 		return nil, err
@@ -323,6 +325,9 @@ func NewNodeWithContext(ctx context.Context,
 
 	state, genDoc, err := LoadStateFromDBOrGenesisDocProvider(stateDB, genesisDocProvider)
 	if err != nil {
+		return nil, err
+	}
+	if err := resolveWALFsync(config, state, privValidator, walFsync, logger); err != nil {
 		return nil, err
 	}
 
@@ -418,6 +423,13 @@ func NewNodeWithContext(ctx context.Context,
 	// Determine whether we should do block sync. This must happen after the handshake, since the
 	// app may modify the validator set, specifying ourself as the only validator.
 	blockSync := !onlyValidatorIsUs(state, localAddr)
+	// The handshake may have set the validator set (InitChain).
+	if err := latchWALFsyncIfValidator(walFsync, state, localAddr, logger); err != nil {
+		return nil, err
+	}
+	if config.BlockSync.SpeedupsCatchupOnly() && !blockSync && !stateSync {
+		types.SetParallelCommitVerify(false)
+	}
 
 	logNodeStartupInfo(state, pubKey, logger, consensusLogger)
 

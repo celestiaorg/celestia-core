@@ -307,6 +307,7 @@ type BaseConfig struct {
 
 	// ParallelCommitVerify verifies the signatures of large commits on several
 	// cores. Results and errors are identical to sequential verification.
+	// [blocksync] speedups decides when it applies.
 	ParallelCommitVerify bool `mapstructure:"parallel_commit_verify"`
 }
 
@@ -1189,7 +1190,18 @@ type BlockSyncConfig struct {
 	// applied (0 means the default of 40). Worst-case memory is
 	// MaxRequesters x max block size.
 	MaxRequesters int `mapstructure:"max_requesters"`
+	// Speedups says when catch-up speedups (parallel_commit_verify) apply:
+	// "catchup" (default; empty means catchup) while state or block syncing,
+	// "always", or "off". They never change verification results.
+	Speedups string `mapstructure:"speedups"`
 }
+
+// Values of BlockSyncConfig.Speedups.
+const (
+	SpeedupsCatchup = "catchup"
+	SpeedupsAlways  = "always"
+	SpeedupsOff     = "off"
+)
 
 // DefaultBlockSyncConfig returns a default configuration for the block sync service
 func DefaultBlockSyncConfig() *BlockSyncConfig {
@@ -1197,7 +1209,14 @@ func DefaultBlockSyncConfig() *BlockSyncConfig {
 		Version:       "v0",
 		VerifyData:    true,
 		MaxRequesters: 40,
+		Speedups:      SpeedupsCatchup,
 	}
+}
+
+// SpeedupsCatchupOnly reports whether the speedups turn off when the node
+// switches to consensus.
+func (cfg *BlockSyncConfig) SpeedupsCatchupOnly() bool {
+	return cfg.Speedups == "" || cfg.Speedups == SpeedupsCatchup
 }
 
 // TestBlockSyncConfig returns a default configuration for the block sync.
@@ -1211,6 +1230,11 @@ func (cfg *BlockSyncConfig) ValidateBasic() error {
 	// bounds memory.
 	if cfg.MaxRequesters != 0 && (cfg.MaxRequesters < 2 || cfg.MaxRequesters > 1000) {
 		return fmt.Errorf("max_requesters must be 0 (default) or in [2, 1000], got %d", cfg.MaxRequesters)
+	}
+	switch cfg.Speedups {
+	case "", SpeedupsCatchup, SpeedupsAlways, SpeedupsOff:
+	default:
+		return fmt.Errorf("speedups must be %q, %q or %q, got %q", SpeedupsCatchup, SpeedupsAlways, SpeedupsOff, cfg.Speedups)
 	}
 	switch cfg.Version {
 	case "v0":
@@ -1485,9 +1509,10 @@ type StorageConfig struct {
 	// BlockstoreGoLevelDBDisableLargeBatchTransaction writes goleveldb batches larger
 	// than the memtable through the journal, not a transaction that waits on compaction.
 	BlockstoreGoLevelDBDisableLargeBatchTransaction bool `mapstructure:"blockstore_goleveldb_disable_large_batch_transaction"`
-	// DBWALFsync is "catchup" (default) to skip the database (pebble) WAL
-	// fsyncs while block syncing, or "always" to fsync them on every synced
-	// write. It does not affect the consensus WAL. See libs/walfsync.
+	// DBWALFsync is "catchup" to skip the database (pebble) WAL fsyncs while
+	// block syncing, "always" to fsync them on every synced write, or "auto"
+	// (default; empty means auto) for "always" on a validator and "catchup"
+	// otherwise. It does not affect the consensus WAL. See libs/walfsync.
 	DBWALFsync string `mapstructure:"db_wal_fsync"`
 }
 
@@ -1504,7 +1529,7 @@ func DefaultStorageConfig() *StorageConfig {
 		CompactionInterval:       10000,
 		BlockstoreMemtableSizeMB: 64,
 		BlockstoreGoLevelDBDisableLargeBatchTransaction: true,
-		DBWALFsync: walfsync.ModeCatchup,
+		DBWALFsync: walfsync.ModeAuto,
 	}
 }
 
