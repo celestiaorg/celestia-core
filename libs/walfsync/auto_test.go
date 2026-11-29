@@ -1,6 +1,7 @@
 package walfsync
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -9,7 +10,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func resetForced() { forced.Store(nil) }
+func resetForced() { forced.Store(nil); forceAll.Store(false) }
+
+// TestForceSyncFailsSafe checks that a directory without an absolute path
+// forces every WAL file to fsync instead of being dropped.
+func TestForceSyncFailsSafe(t *testing.T) {
+	resetFlag(t)
+	t.Cleanup(resetForced)
+	begin()
+	require.False(t, isForced("/somewhere/000001.log"))
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	gone := t.TempDir()
+	require.NoError(t, os.Chdir(gone))
+	t.Cleanup(func() { _ = os.Chdir(wd) })
+	require.NoError(t, os.Remove(gone)) // relative paths now have no absolute form
+	ForceSync("data")
+	require.True(t, isForced("/somewhere/000001.log"))
+	require.True(t, isForced("relative/000001.log"))
+}
 
 // resetResolved clears the process-wide resolved mode for a test.
 func resetResolved(t *testing.T) {

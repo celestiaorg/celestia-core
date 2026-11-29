@@ -267,13 +267,18 @@ func TestBarrierAtSwitchWhenLatched(t *testing.T) {
 	require.NoError(t, appCtrl.StartCatchup())
 	t.Cleanup(func() { _ = appCtrl.FinishCatchup() })
 	appWAL := newWALProbe(t) // outside the node's directories
+
+	dir := t.TempDir()
+	ctrl := walfsync.NewController(walfsync.ModeAuto, dir)
+	// The node latched at start (as resolveWALFsync does); the application
+	// then leaves an unsynced WAL tail that only the Barrier of
+	// FinishCatchup can fsync.
+	_, err = ctrl.Latch()
+	require.NoError(t, err)
 	_, err = appWAL.Write([]byte{1})
 	require.NoError(t, err)
 	require.NoError(t, appWAL.Sync())
 	before := appWAL.syncs.Load()
-
-	dir := t.TempDir()
-	ctrl := walfsync.NewController(walfsync.ModeAuto, dir)
 	syncing, _ := newJoinReactor(t, genDoc, pv, &joinApp{join: join}, 0, ReactorWALFsync(ctrl))
 	syncing.localAddr = pub.Address() // the only validator: switches at once
 	synced := make(chan int64, 1)
