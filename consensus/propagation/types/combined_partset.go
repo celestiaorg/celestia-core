@@ -137,12 +137,8 @@ func (cps *CombinedPartSet) RecoverOriginals(proofs []*merkle.Proof) ([]*types.P
 	return parts, err
 }
 
-// FallBackToOriginals drops the parity parts and stops the set from decoding
-// again. It is called when decoding failed, which means the parity data or the
-// last part length in the compact block is wrong. Only the proposer's signature
-// covers those, while the original parts are bound to the block ID. After this
-// call the set only counts and accepts original parts, like a catchup set, so
-// the missing originals are requested from peers.
+// FallBackToOriginals drops the parity parts and disables decoding. Call it
+// after a failed decode, so the set only counts and accepts original parts.
 func (cps *CombinedPartSet) FallBackToOriginals() {
 	cps.mtx.Lock()
 	defer cps.mtx.Unlock()
