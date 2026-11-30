@@ -380,6 +380,11 @@ func TestHandleWantsWhileBlockIsReplaced(t *testing.T) {
 	}()
 	wg.Wait()
 
+	// Counts reset only when a want reads them, so read them while the second
+	// block is cached. Otherwise counts for the first block could survive a
+	// second -> first swap that no want saw.
+	r.handleWants(rp.ID(), wantAllParts(height, 0, second.Total(), true))
+
 	// replacing the second block with the first drops the counts, so the
 	// first block is served in full whatever was sent before.
 	cacheTestProposal(t, r, 0, first)
