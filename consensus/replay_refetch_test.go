@@ -260,6 +260,39 @@ func TestRestartedProposalRefetchedOnPolkaAndCommit(t *testing.T) {
 	}
 }
 
+// The propagator may hold another block for the round, for example a second
+// proposal that a proposer signed. The committed block is still requested, and
+// it replaces that entry.
+func TestRestartedProposalRefetchedOverAnotherBlock(t *testing.T) {
+	f := newLockFixture(t, true, false)
+	cs1 := f.newState()
+	require.NoError(t, cs1.Start())
+	voteCh := subscribeToVoter(cs1, cs1.privValidatorPubKey.Address())
+	prop, block := decideProposal(context.Background(), t, cs1, f.vss[f.p0], 1, 0)
+	parts, err := block.MakePartSet(types.BlockPartSizeBytes)
+	require.NoError(t, err)
+	require.NoError(t, cs1.SetProposalAndBlock(prop, block, parts, "peer"))
+	nextVote(t, voteCh, 1, 0, cmtproto.PrevoteType)
+	require.NoError(t, cs1.Stop())
+	cs1.Wait()
+
+	cs := f.newState()
+	rec := &callRecorder{Propagator: cs.propagator}
+	cs.propagator = rec
+	startRestarted(t, cs)
+	other := types.PartSetHeader{Total: 1, Hash: cmtrand.Bytes(32)}
+	rec.Propagator.AddCommitment(1, 0, &other) // not recorded
+	_, held, has := rec.GetProposal(1, 0)
+	require.True(t, has)
+	require.True(t, held.HasHeader(other))
+
+	signAddVotes(cs, cmtproto.PrecommitType, block.Hash(), parts.Header(), false, f.others...)
+	refetch := propagatorCall{commitment: true, height: 1, round: 0, psh: parts.Header()}
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(rec.snapshot(), func(c propagatorCall) bool { return reflect.DeepEqual(c, refetch) })
+	}, 5*time.Second, 10*time.Millisecond, "the committed block was not requested over the other entry")
+}
+
 // A node locked by ID refetches the block, fills the lock bytes once the parts
 // arrive and, as a later proposer, re-proposes the locked block.
 func TestRestartedLockRefetchesAndReproposes(t *testing.T) {

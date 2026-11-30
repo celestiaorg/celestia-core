@@ -3701,10 +3701,11 @@ func (cs *State) useHeldBlock(round int32, blockID types.BlockID) bool {
 // round when ProposalBlockParts has its header but the propagator has no entry
 // for it. After a restart, WAL replay restores a peer's proposal without its
 // parts while the propagator starts empty, so nothing else requests the block,
-// and the commit step has no timeout. An entry the propagator already holds is
-// left alone: it fetches the block itself.
+// and the commit step has no timeout. An entry the propagator already holds for
+// this part set is left alone: it fetches the block itself. An entry for
+// another part set is replaced.
 func (cs *State) fetchUnknownBlock(round int32, psh types.PartSetHeader) {
-	if _, _, has := cs.propagator.GetProposal(cs.rs.Height, round); has {
+	if _, parts, has := cs.propagator.GetProposal(cs.rs.Height, round); has && parts.HasHeader(psh) {
 		return
 	}
 	cs.propagator.AddCommitment(cs.rs.Height, round, &psh)
