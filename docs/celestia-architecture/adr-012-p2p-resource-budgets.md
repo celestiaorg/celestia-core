@@ -10,239 +10,241 @@ Proposed
 
 ## Context
 
-celestia-core bounds peer traffic per connection and per reactor. Nothing bounds it node-wide.
+Today, celestia-core limits peer traffic one connection at a time and one reactor at a time. Nothing limits the node as a whole.
 
-- **Send side.** Each channel queue is capped by message count, not bytes. A response is loaded from disk and marshalled before the queue is checked.
-- **Rate.** Each connection has its own send and receive rate. The app sets it to 200 MiB/s so that 32 MiB blocks propagate within the block time.
-- **Receive side.** Each reactor has one processor goroutine and one blocking queue, shared by all peers.
-- **Admission.** There are 40 inbound and 10 outbound slots. Inbound peers are never evicted, and bans are keyed by node ID.
-- **Liveness.** A peer that stops reading is not detected promptly.
+- **Sending.** Each channel's send queue is capped by the number of messages, not by their size. The node reads a response from disk and encodes it before it checks whether the queue has room.
+- **Rate.** Each connection has its own send and receive rate. The app sets this rate to 200 MiB/s so that 32 MiB blocks spread within the block time.
+- **Receiving.** Each reactor has one queue, shared by all peers. When the queue is full, every peer waits.
+- **Admission.** There are 40 inbound and 10 outbound slots. Inbound peers are never evicted. Bans are tied to node IDs.
+- **Liveness.** A peer that stops reading is not detected quickly.
 
-These properties let a peer make a node spend upload, memory and CPU far out of proportion to what the peer sends. They also let one peer slow other peers' traffic. The fixes so far are local: each closes one message path in one reactor and leaves the shape intact. Linear tracks the remaining work under PROTOCO-3970.
+Because of this, a peer can make a node spend far more upload, memory and CPU than the peer itself sends. It can also slow down other peers. Past fixes each closed one message type in one reactor. They did not change the overall shape. Linear tracks the remaining work under PROTOCO-3970.
 
-Two design gaps sit under all of these issues:
+Two gaps explain most of the issues:
 
-1. **The node spends before it checks it can afford to.** It loads, marshals, decodes and verifies first, and checks queues and validity afterwards.
-2. **Fairness is keyed on something free.** Every bound is per peer ID or per connection. A node key is cheap to generate, so each such bound grows with the attacker's identity count instead of being shared.
+1. **The node does the work first and checks later.** It reads, encodes, decodes and verifies data before it checks queues or whether the request makes sense.
+2. **Limits are tied to things that are free to create.** Every limit applies per node ID or per connection. A new node ID is cheap, so an attacker gets one more full limit with each identity.
 
-The audit behind this ADR groups the issues into these root causes:
+The issues group into these root causes:
 
 | # | Root cause |
 | --- | --- |
-| R1 | Nothing records who asked for what: anything cached or stored is served to any peer, any number of times |
-| R2 | Queues are counted in messages, not bytes, and data is marshalled before the queue check |
+| R1 | The node does not track who asked for what, so it serves stored data to anyone, any number of times |
+| R2 | Queues count messages, not bytes, and data is encoded before the queue is checked |
 | R3 | A peer that stops reading is not detected |
-| R4 | Each reactor has one blocking queue shared by all peers |
-| R5 | Every limit is per connection; there is no node-wide or per-class budget |
-| R6 | Admission costs nothing and never evicts |
-| R7 | Messages are decoded before they are validated |
-| R8 | Per-peer state is not always freed on disconnect |
+| R4 | Each reactor has one queue shared by all peers |
+| R5 | Every limit is per connection; there is no limit for the node as a whole |
+| R6 | Connecting costs nothing, and inbound peers are never evicted |
+| R7 | Messages are decoded before they are checked |
+| R8 | Some per-peer state is not freed when a peer disconnects |
 
 ## Alternative Approaches
 
-| Alternative | Verdict | Why |
+| Option | Decision | Why |
 | --- | --- | --- |
-| A node-wide fair-queuing tree by class, host and peer, with per-channel byte caps and a load-dependent mode | Replaced by this ADR | It needs a scheduler across connections inside MConnection, on the path block propagation depends on. It keyed live part serving per node ID. Against many distinct hosts its hierarchy gives no better share than round-robin. It had about 30 knobs. |
-| Receiver-driven credit windows (HTTP/2 or QUIC style) | Rejected | The node at risk is the *sender*, and the window is granted by the remote peer. A new packet type would disconnect every older peer. We keep the server-side half: a cap on outstanding response bytes per connection. |
-| A separate pull service for bulk data, like Solana serve-repair, Ethereum req/resp or celestia-node shrex | Not now | It is a wire change with a dual serving path across releases and the largest upstream divergence. Tx, vote and live-part traffic stay in-band anyway, and separation alone does not give fairness. We take one slice: a dedicated catch-up channel. |
-| Bitcoin's "one owed response" rule | Adopted as the template | Bitcoin stops reading a peer's next request while a response is owed. It also disconnects a peer whose sends stay blocked, and caps upload node-wide. Mechanisms B and C below follow this rule, with a byte window instead of one message, because block parts need pipelining. |
-| A per-connection rate for bulk channels as a stopgap | Dropped | It would add a second rate monitor to MConnection only to delete it later. The node-wide bucket in `consensus/propagation` already exists and can be generalised directly. |
-| Numeric peer reputation (gossipsub, Substrate, Tendermint v0.35) | Rejected | Fresh identities start neutral, so scores do not stop Sybils, and honest peers get mis-scored under load. Bitcoin replaced ban scores with disconnect plus discourage. |
+| A node-wide scheduler that shares bandwidth fairly by peer class, host and peer | Not chosen | It needs a scheduler that spans all connections inside MConnection, on the path that block propagation depends on. It also had about 30 settings, and against many distinct hosts it is no fairer than plain round-robin. |
+| Receiver-controlled flow control, as in HTTP/2 or QUIC | Not chosen | The node at risk is the one *sending*, and the other side would control the window. A new packet type would also disconnect every older node. We keep one part of the idea: a cap on how many response bytes can be waiting per connection. |
+| A separate service for bulk data (like Solana's repair service or celestia-node's shrex) | Not now | It changes the wire protocol, needs two serving paths for several releases, and moves us far from upstream. Txs, votes and live block parts would stay on the existing connections anyway. We take one small piece: a separate channel for catch-up block parts. |
+| Bitcoin's "one pending response per peer" rule | Used as the model | Bitcoin does not read a peer's next request until it has answered the last one. It also disconnects a peer whose sends stay stuck, and caps total upload. Parts B and C below follow the same idea. They allow a small byte budget of pending responses instead of exactly one, because block parts need to be sent back to back. |
+| A temporary per-connection rate for bulk channels | Not chosen | It would add code to MConnection only to remove it later. The node-wide limiter that already exists in `consensus/propagation` can be reused directly. |
+| Peer reputation scores (gossipsub, Substrate, Tendermint v0.35) | Not chosen | New identities start with a neutral score, so scores do not stop an attacker who keeps making new ones. Honest peers also get scored badly under load. Bitcoin dropped ban scores for the same reasons. |
 
 ## Decision
 
-Replace per-peer and per-reactor resource limits with two abstractions: a **send ledger** and a **per-peer intake**. Both are keyed on budgets an attacker cannot mint for free.
+Replace the many per-peer and per-reactor limits with two building blocks:
 
-Every response reserves its bytes before any work is done. The reservation is charged to three things: a per-connection memory cap, a node-wide upload rate split into a protected pool and an anonymous pool, and a disk-load semaphore. Every peer gets its own intake queue, drained round-robin, so no peer can block another. Small reactor checks make sure the node serves only what was asked for and could be needed.
+1. a **send ledger**: before doing any work for a response, the node reserves the bytes it will send;
+2. a **per-peer intake**: each peer gets its own small receive queue, so no peer can block another.
 
-No new packet type is added before the optional Phase 3; the catch-up channel is a new channel ID gated by NodeInfo. No scheduler is added across connections.
+Both use limits that an attacker cannot multiply by creating new identities. Small checks in the reactors make sure the node only serves what a peer asked for and could need.
+
+No new packet type is added, and no scheduler is added across connections.
 
 ## Detailed Design
 
-A request clears four cheap gates before the node does any work:
+A request passes four cheap checks before the node does any real work:
 
 ```text
-Admission (E)  ->  Per-peer intake (B)  ->  Pairing rule (D)  ->  Send ledger (A)  ->  load, marshal, send
-                                                                                         ^
-                                                                    Stall watchdog (C) --+
+Admission (E)  ->  Per-peer intake (B)  ->  Request check (D)  ->  Send ledger (A)  ->  read, encode, send
+                                                                                          ^
+                                                                    Stall watchdog (C) ---+
 ```
 
 ### A. Send ledger
 
-`peer.Reserve(ch, class, maxBytes)` runs before any disk read or marshal. If it fails, the node refuses (for example with `NoBlockResponse`) or parks the request. It never loads first and drops later. Response sizes are known up front: `BlockMeta.BlockSize`, the tx length in the pool, the part size, and the maximum chunk size.
+Before reading from disk or encoding anything, a reactor calls `peer.Reserve(ch, class, maxBytes)`. If there is no room, the node says no (for example with `NoBlockResponse`) or waits. It never does the work first and throws it away later. The size of each response is known in advance: the block size from `BlockMeta`, the tx size from the mempool, the part size, or the maximum chunk size.
 
-A reservation draws on three accounts:
+Each reservation counts against three limits:
 
-1. **Connection bytes**: at most `W_conn` across all channels, with a small slice reserved for consensus channels. This is the memory bound. It replaces per-channel message counts as the safety limit.
-2. **Node-wide rate**: a token bucket `R_bulk` containing a nested anonymous bucket `R_anon`. Trusted and outbound peers draw only on the outer bucket and can borrow idle anonymous tokens. Anonymous peers draw on both, so extra identities split `R_anon` instead of multiplying it.
-3. **Load semaphore**: limits concurrent block, chunk and stored-part reads, to about 2 per core and at most half per peer.
+1. **Bytes per connection**: at most `W_conn` bytes can be waiting to be sent on one connection. A small share is kept free for consensus messages. This limit bounds memory, and it replaces the per-channel message counts.
+2. **Upload rate for the whole node**: one rate limit, `R_bulk`, with a smaller limit, `R_anon`, inside it for unknown peers. Known peers and peers we dialled use only the outer limit and can use spare capacity from the inner one. Unknown peers use both. More identities therefore share `R_anon`; they cannot multiply it.
+3. **Disk reads**: a cap on how many block, chunk and stored-part reads run at once (about two per CPU core, and at most half of them for one peer).
 
-**Live block parts go through the ledger too.**
+**Live block parts use the ledger too.**
 
-- For trusted and outbound peers the ledger only counts. It never refuses, so propagation on configured links cannot be slowed by it.
-- Anonymous peers get about one block per (host, height), and at most `K_live` blocks per height node-wide. `K_live` is derived so that it binds only when the NIC is already full.
+- For known peers and peers we dialled, the ledger only counts and never refuses. So it cannot slow down block propagation between configured nodes.
+- Unknown peers get about one block's worth of parts per host and height, and at most `K_live` blocks' worth per height across the whole node. `K_live` is set so that this only kicks in when the network card is already full.
 
 ### B. Per-peer intake
 
-`BaseReactor` gets one bounded queue per peer, limited in both bytes and count. The existing single processor drains these queues round-robin.
+`BaseReactor` gets one small queue per peer, limited by bytes and by message count. The reactor's existing worker takes messages from these queues in turn, one peer after another.
 
-- The receive loop never blocks. When a peer's queue is full, that peer's newest message is dropped before it is decoded.
-- Every envelope carries its receive time. Envelopes from a removed peer are discarded.
-- In the bulk reactors (blocksync, statesync), the processor skips a peer whose reservations are full. This applies Bitcoin's rule without pausing the socket.
-- Consensus's shared message queue gets the same per-peer shape.
+- Receiving never blocks. When a peer's queue is full, that peer's newest message is dropped before it is decoded.
+- Every message records when it arrived. Messages from a peer that has left are discarded.
+- In blocksync and statesync, the worker skips a peer that already has as much reserved as it is allowed. This follows Bitcoin's rule without stopping reads on the connection.
+- The consensus reactor's shared queue gets the same per-peer shape.
 
 ### C. Stall close
 
-A connection whose oldest queued message is older than `T` is closed with a neutral reason. `W_conn` already bounds memory, so `T` only reclaims slots and can be minutes long, which no honest slow link trips. A watchdog outside the send loop owns this check.
+If the oldest message waiting on a connection is older than `T`, the connection is closed. This is not treated as misbehaviour. Since `W_conn` already bounds memory, `T` only frees the slot and can be several minutes, which no honest slow link will hit. A separate watchdog runs this check.
 
-### D. Pairing rule
+### D. Request check
 
-Serve no more than the peer asked for and could need, and accept only responses to our own requests. These are small reactor-side checks. An inventory test makes every message type declare its request/response pairing and its maximum size, so a new message type cannot skip the rule.
+Serve no more than the peer asked for and could need. Accept only responses to requests we made. These are small checks in each reactor. A test lists every message type and requires it to declare whether it is a request or a response, and its maximum size. A new message type cannot skip the check without failing that test.
 
 ### E. Admission
 
-- Caps are keyed by host: an exact IPv4 address, or an IPv6 /64.
-- A host-keyed ledger limits the accept rate.
-- When inbound is full, one random anonymous inbound peer older than 10 minutes is dropped periodically, as geth does.
-- A *fault* discourages the host rather than the node ID: the host is preferred for eviction and never dialled.
+- Limits are tied to the host: one IPv4 address, or one IPv6 /64.
+- A per-host limit on how often new connections are accepted.
+- When inbound slots are full, the node regularly drops one random unknown inbound peer that has been connected for more than 10 minutes, as geth does.
+- When a peer clearly misbehaves, the node lowers trust in its host rather than its node ID: that host is evicted first and never dialled.
 
-### Peer classes and faults
+### Peer classes and misbehaviour
 
-- **Trusted** peers are the persistent, unconditional and private peers listed in config. **Outbound** peers are the ones we dialled. **Anonymous** peers are everyone else. Phase 3 can add validator-attested peers to the trusted class.
-- A **fault** is a named rule that no honest peer of any supported version can break. A fault disconnects the peer and discourages its host. Everything else is dropped and traced.
+- **Known** peers are the persistent, unconditional and private peers set in config. **Dialled** peers are the ones we connected to. **Unknown** peers are everyone else.
+- **Misbehaviour** means breaking a named rule that no honest node of any supported version can break. It leads to a disconnect and lower trust in the host. Anything else is dropped and logged at trace level.
 
-### Knobs
+### Settings
 
-There are about eight knobs: `W_conn`, `R_bulk`, `R_anon`, `K_live`, the load semaphore, `T`, the intake size per peer, and the host cap. Each is derived at startup from consensus params (block size, block time, validator count) plus one operator input, the upload bandwidth. A config that the memory budget cannot fund refuses to start.
+There are about eight settings: `W_conn`, `R_bulk`, `R_anon`, `K_live`, the disk-read cap, `T`, the intake size per peer, and the per-host cap. The node computes each one at startup from consensus parameters (block size, block time, number of validators) and one operator setting, the upload bandwidth. If the memory needed does not fit, the node refuses to start.
 
 ### MConnection changes
 
-All changes are additive hooks:
+Only additions:
 
-- each queued message gets a size, an enqueue time and a release callback;
-- `CanSend(ch, size)` checks real byte capacity;
+- each queued message records its size, the time it was queued, and a callback that frees its reservation;
+- `CanSend(ch, size)` checks real free space in bytes;
 - the stall watchdog;
-- a catch-up channel, so that catch-up parts no longer share a channel with live parts. It is gated by NodeInfo.
+- a catch-up channel, so catch-up block parts no longer share a channel with live ones. Older nodes that don't advertise it keep using the old channel.
 
-The per-connection rate monitor stays.
+The per-connection rate limit stays as it is.
 
 ### Phases
 
-| Phase | Ships |
+| Phase | What ships |
 | --- | --- |
-| 0 | Pairing checks in the reactors (WantTx, WantParts, blocksync). Check queue room before marshalling, and fix `canSend`. `R_bulk` at the blocksync, statesync and CAT serving sites. Blocksync is the first `Reserve` call site. |
-| 1 | A, then C, then B, then the catch-up channel. The ledger first lands as pure accounting. Call sites then move over one at a time, live parts last. |
-| 2 | E: host caps, accept rate, rotation, and discourage on fault. |
-| 3 | Validator-signed sentry lists (NEAR's shape), *only* if telemetry shows validators starved in the anonymous class. It is a wire change. |
+| 0 | Request checks in the reactors (WantTx, WantParts, blocksync). Check queue room before encoding, and fix `canSend`. Apply `R_bulk` where blocksync, statesync and the CAT mempool serve data. Blocksync is the first user of `Reserve`. |
+| 1 | The send ledger, then the stall close, then the per-peer intake, then the catch-up channel. The ledger first only counts, with no change in behaviour. Then reactors move to it one by one, live block parts last. |
+| 2 | Admission: per-host limits, accept rate, peer rotation, and lower trust in misbehaving hosts. |
 
-### Invariants
+### Rules the work must respect
 
-No PR under this ADR may regress any of these properties, and the work is done when all of them hold.
+No PR under this ADR may make any of these worse. The work is done when all of them hold.
 
-| # | Invariant | Measured by | Pass if |
+| # | Rule | How we check it | Passes when |
 | --- | --- | --- | --- |
-| I1 | Honest pacing does not regress | Geo-distributed 100-validator network with defaults on: block interval p50/p99, propose to commit | Within run-to-run noise of the baseline |
-| I2 | Pacing holds under adversarial load | The same network with adversarial peers on every public node | Block interval p99 ≤ 1.1× baseline; no extra rounds |
-| I3 | Honest sync stays fast | Blocksync and statesync drain from ≥4 honest peers | ≥90 % of the NIC, or of today's rate if lower |
-| I4 | Consensus never waits behind bulk | Vote enqueue-to-wire time under a saturating bulk load | p99 ≤ today's honest-load p99 plus a stated margin |
-| I5 | No honest peer is disconnected | 24 h mixed-version network; each fault rule replays old-client traffic | Zero fault closes |
-| I6 | Memory is bounded by a formula | Memory-envelope test | `slots × (W_conn + receive caps + intake) + socket buffers + reactor state` |
-| I7 | No serving beyond need | Bytes served per (host, item), and anonymous egress | ≤ protocol need × k; anonymous ≤ `R_anon` + `K_live` |
-| I8 | Sybils split budgets; they do not multiply them | Simulation: double the identities per host, then double the hosts | Attacker share flat as identities grow; honest share falls at most in proportion to hosts |
-| I9 | Limits ship on, with derived defaults | Derivation test from block size, block time, validator count and NIC | Every default ≥ honest need; the sum fits the NIC |
-| I10 | No wire break | CI against the previous release | No new packet type; new channels gated by NodeInfo |
-| I11 | Bookkeeping is bounded | Churn test with 10k identities | Every per-host and per-peer map stays under its cap and empties when peers leave |
+| 1 | Normal block times do not get slower | Geo-distributed 100-validator network with default settings: block time p50 and p99, proposal to commit | Within normal run-to-run variation |
+| 2 | Block times hold under attack | The same network with hostile peers on every public node | Block time p99 at most 1.1× the baseline, and no extra rounds |
+| 3 | Honest syncing stays fast | Blocksync and statesync from at least 4 honest peers | At least 90 % of the network card, or of today's speed if that is lower |
+| 4 | Consensus messages never wait behind bulk data | Time from queueing a vote to sending it, under full bulk load | p99 no worse than today's normal p99 plus a stated margin |
+| 5 | No honest peer gets disconnected | 24 h network mixing old and new versions; each misbehaviour rule is tested against old-version traffic | Zero disconnects for misbehaviour |
+| 6 | Memory has a known upper bound | A memory test | Never above `slots × (W_conn + receive limits + intake) + socket buffers + reactor state` |
+| 7 | The node serves no more than needed | Bytes served per host and item, and upload to unknown peers | At most what the protocol needs × k; unknown peers at most `R_anon` + `K_live` |
+| 8 | New identities don't add capacity | Simulation: double the identities per host, then double the hosts | Attacker's share stays flat as identities grow; honest share falls at most in proportion to hosts |
+| 9 | Limits are on by default, with computed values | A test that computes defaults from block size, block time, validators and network card | Every default covers honest needs, and the total fits the network card |
+| 10 | Nothing breaks on the wire | CI against the previous release | No new packet type; new channels only used when the peer advertises them |
+| 11 | Bookkeeping stays small | Test with 10,000 identities joining and leaving | Every per-host and per-peer table stays under its limit and empties when peers leave |
 
-### Implementation guidelines
+### How to implement it
 
-1. **Phase 0 first**, independent of everything else.
-2. **The ledger comes before the stall close.** It lands in MConnection as accounting plus metrics with no behaviour change, and is benchmarked first. Call sites are then wired in this order: blocksync, statesync, CAT, stored parts, live parts.
-3. **Intake changes one reactor per PR**, consensus last. Strict priority for consensus channels ships only if I4 fails, as its own PR.
-4. **Benchmark before opening a PR.** Every PR carries a two-node drain or memory-harness comparison. Anything touching propagation or consensus also carries a geo-distributed run. Benchmark code stays out of the PRs.
-5. **Three single-node acceptance tests:** an inventory test (D), a memory-envelope test (I6) and a derivation test (I9).
-6. **Fault rules are version-invariant.** Each carries framing slack, a counted tolerance, a lock-order review of its disconnect path, and a check that no older client emits the pattern. Time checks use the envelope's receive time, never processing time.
-7. **Stay close to upstream.** Target the v0.38 MConnection API, keep MConnection edits to additive hooks, and offer `CanSend(ch, size)` and the release hook upstream. Adopt upstream's `MsgBytesFilter`. Keep class policy and eviction in separate files.
-8. **Ship enforcement on.** Defaults are derived with about 2× headroom and logged once at startup, with one kill switch per mechanism. Upgrade notes tell validator and sentry operators to list each other as trusted peers.
-9. **Observability without per-peer-ID labels:** pool use and refusals by class and reason, queue head age, intake drops per reactor, stall and fault closes per rule.
+1. **Phase 0 first.** It does not depend on anything else.
+2. **Send ledger before stall close.** Add the ledger to MConnection as counting plus metrics, with no change in behaviour, and benchmark it. Then move reactors over in this order: blocksync, statesync, CAT, stored parts, live parts.
+3. **Per-peer intake one reactor per PR**, consensus last. Give consensus channels strict priority only if rule 4 fails, in its own PR.
+4. **Benchmark before opening a PR.** Every PR includes a before/after run: two nodes syncing, or the memory test. Anything that touches propagation or consensus also includes a geo-distributed run. Benchmark code is not part of the PR.
+5. **Three single-node tests act as acceptance tests:** the message-type list (D), the memory bound (rule 6) and the computed defaults (rule 9).
+6. **Misbehaviour rules must hold across versions.** Each one allows for framing overhead and a small tolerance. Each one gets a lock-order review of its disconnect path and a check that no older version sends that pattern. Time checks use the time a message arrived, not the time it was processed.
+7. **Stay close to upstream.** Target the v0.38 MConnection API. Keep MConnection changes to additions, and offer `CanSend(ch, size)` and the release callback upstream. Use upstream's `MsgBytesFilter`. Keep peer-class and eviction logic in separate files.
+8. **Turn limits on by default.** Computed defaults leave about 2× headroom and are logged once at startup. Each part can be switched off on its own. Upgrade notes tell validators and sentries to list each other as persistent or private peers.
+9. **Metrics without per-peer-ID labels:** limit usage and refusals by class and reason, age of the oldest queued message, intake drops per reactor, and stall and misbehaviour disconnects per rule.
 
-### Changes on `main` this supersedes
+### Changes on `main` this replaces
 
-**Revert once the replacement lands:**
+**To remove once the replacement lands:**
 
 | Change | Replaced by |
 | --- | --- |
-| #3517: CAT-only drop-when-full queueing function. The `TrySend` from #3519 stays | B |
-| #3768 / #3813: the evidence reactor's own per-peer waiting budget. The in-list dedupe from #3812 stays | B |
-| #3836: the per-channel byte cap on send queues | `W_conn` (A) |
-| The `canSend()` heuristic that compares against a constant 1 | Phase 0 fix, then `CanSend(ch, size)` |
-| #3358, #3360, #3361, #3362, #3365: comments documenting accepted limits | Removed as each mechanism lands |
-| celestia-app#6099: a 200 MiB/s rate floor on every channel | `R_bulk`, after Phase 1 |
+| #3517: the CAT-only "drop when the queue is full" function. The `TrySend` from #3519 stays | B |
+| #3768 / #3813: the evidence reactor's own per-peer waiting limit. The duplicate check from #3812 stays | B |
+| #3836: the per-channel byte limit on send queues | `W_conn` (A) |
+| The `canSend()` check that compares against a constant 1 | Phase 0 fix, then `CanSend(ch, size)` |
+| #3358, #3360, #3361, #3362, #3365: comments that accept known limits | Removed as each part lands |
+| celestia-app#6099: the 200 MiB/s minimum rate on every channel | `R_bulk`, after Phase 1 |
 
-**Convert** (the behaviour stays and is re-expressed through the new mechanism):
+**To rewrite using the new parts (same behaviour, new mechanism):**
 
 | Change | Becomes |
 | --- | --- |
-| #3620: the stored-parts token bucket | Generalised into `R_bulk` / `R_anon` in Phase 0 |
-| #3817: stop serving on a failed send | A `Reserve` before serving. The serve cap stays |
-| #1657, #2689, #2257, #3543: fixed message-count queue sizes | `W_conn` on the send side; B on the receive side |
-| #2636: decoding before the reactor queue | B: queue first, decode in the processor |
-| #3678: count-based check before loading a chunk | `Reserve(ch, chunkSize)` |
-| #3676: buffer share per peer ID | Keyed by class and host |
-| #2686 / #2880: a fixed number of requests per peer ID | An earned per-peer window under a node-wide cap |
+| #3620: the rate limit on serving stored parts | Part of `R_bulk` / `R_anon` in Phase 0 |
+| #3817: stop serving when a send fails | A `Reserve` before serving. The limit on how often a part is served stays |
+| #1657, #2689, #2257, #3543: fixed queue sizes in messages | `W_conn` for sending; B for receiving |
+| #2636: decoding before the reactor queue | B: queue first, decode in the worker |
+| #3678: checking the message count before reading a chunk | `Reserve(ch, chunkSize)` |
+| #3676: buffer share per node ID | Per class and host |
+| #2686 / #2880: a fixed number of requests per node ID | A per-peer allowance that grows with good deliveries, under a node-wide cap |
 | `RecvMessagePrecheck` (#3113, #3227) | The same checks behind upstream's `MsgBytesFilter(chID, src, raw)` |
-| #3743 and the PEX request interval, keyed by node ID | Keyed by host (E) |
-| celestia-app#7256: the 200 MiB/s default | Kept for consensus and propagation; bulk numbers derived at startup |
+| #3743 and the PEX request interval, both per node ID | Per host (E) |
+| celestia-app#7256: the 200 MiB/s default | Kept for consensus and propagation; bulk limits computed at startup |
 
-**Keep as is:** the #3817 serve cap, part-count and bit-array bounds (#3343, #3344, #3138), per-peer propagation state caps (#3611, #3674), requester-side limits (#1773, #3815), the proposer push allowance (#3474), blocksync response matching (#3608), the bad-vote disconnect (#3600), the CAT out-of-order buffer cap (#3594), and flush coalescing (#3472, #3778, #3780, #3791).
+**To keep as is:** the #3817 limit on how often a part is served, part-count and bit-array limits (#3343, #3344, #3138), per-peer propagation state limits (#3611, #3674), requester-side limits (#1773, #3815), the proposer push allowance (#3474), blocksync response matching (#3608), disconnect on bad vote signatures (#3600), the CAT out-of-order buffer limit (#3594), and flush batching (#3472, #3778, #3780, #3791).
 
-### In-flight PRs
+### Open PRs
 
-| PR | Verdict |
+| PR | Plan |
 | --- | --- |
-| #3787: per-peer share of the stored-parts bucket | Merge now as a stopgap; revert when `R_anon` and host keying land |
+| #3787: gives each peer a share of the stored-parts rate limit | Merge now as a stopgap; remove when `R_anon` and per-host limits land |
 | #3807: backport of #3787 to v0.42.x | Stopgap for v0.42.x |
 
 ### Issues this closes
 
-The per-issue descriptions are in Linear, under PROTOCO-3970.
+Each issue's description is in Linear, under PROTOCO-3970.
 
-| Root cause | Linear issues | Mechanism |
+| Root cause | Linear issues | Fixed by |
 | --- | --- | --- |
-| R1 | PROTOCO-2750, 3906, 3653, 2852, 2762, 2759 (partial), 2055, 3878, 3879 | D, A |
-| R2/R3 | PROTOCO-3762, 3974, 1062, 604 | A, C |
-| R4 | PROTOCO-3973, 3971, 3915, 3972, 2425 (partial) | B, D |
+| R1 | PROTOCO-2750, 3906, 3653, 2852, 2762, 2759 (in part), 2055, 3878, 3879 | D, A |
+| R2, R3 | PROTOCO-3762, 3974, 1062, 604 | A, C |
+| R4 | PROTOCO-3973, 3971, 3915, 3972, 2425 (in part) | B, D |
 | R5 | PROTOCO-1749, 1291, 3033, 545–549, 504, 624 | A, B |
-| R6 | PROTOCO-3868, 522, 2430, 2787 (partial) | E |
-| R7 | PROTOCO-2767, 2761, 2989 (resource half only; decode bounds stay in PROTOCO-3314) | B, D |
+| R6 | PROTOCO-3868, 522, 2430, 2787 (in part) | E |
+| R7 | PROTOCO-2767, 2761, 2989 (only the resource part; decode limits stay in PROTOCO-3314) | B, D |
 
-This ADR does not close: lifecycle cleanup on disconnect (R8, PROTOCO-2775, 2798), field-level decode bounds and partial-message timeouts (PROTOCO-3314, 2760), or reap-limit work (PROTOCO-3885 family).
+Not closed by this ADR: freeing per-peer state on disconnect (R8, PROTOCO-2775, 2798), decode limits and timeouts for half-received messages (PROTOCO-3314, 2760), and reap-limit work (the PROTOCO-3885 family).
 
 ## Consequences
 
 ### Positive
 
-- Extra identities split each budget instead of multiplying it.
-- Memory is bounded by a formula and enforced by a test.
-- One peer can no longer stall another peer's traffic.
-- One small primitive (`Reserve`) replaces about ten ad-hoc local limits, with about eight derived knobs and no hand tuning.
-- MConnection changes are additive, and no scheduler is added across connections.
+- New identities share the limits instead of each getting their own.
+- Memory has a known upper bound, checked by a test.
+- One peer can no longer slow down another peer.
+- One small building block (`Reserve`) replaces about ten separate local limits. There are about eight settings, all computed, with no hand tuning.
+- MConnection only gets additions, and no scheduler is added across connections.
 
 ### Negative
 
-| Limitation | Severity | Mitigation |
+| Limitation | How bad | What helps |
 | --- | --- | --- |
-| Under heavy adversarial load, honest anonymous peers (syncing and full nodes) share `R_anon` with the attacker | Significant; inherent without a stake anchor | Sync from many peers, trusted lists, outbound dialling; Phase 3 |
-| Trust depends on operator config: a validator and sentry that do not list each other fall into the anonymous class | Significant until Phase 3 | Upgrade notes, plus a metric for anonymous peers that deliver first-seen votes |
-| Attackers with many IPs still occupy the anonymous share and some slots | Acceptable | Bounded, not prevented. Only stake prevents it |
-| Anonymous full nodes lose live parts first when the NIC is full | Minor | They fall back to catch-up |
-| Legitimacy checks stay per reactor | Acceptable | The inventory test forces every new message type to declare its pairing |
-| Host keys and CGNAT or cloud providers | Minor | A shared host only degrades its own share |
-| Divergence from upstream in BaseReactor, the switch and admission | Significant; partly inherent | Hooks only in MConnection; generic hooks offered upstream |
-| Not yet benchmarked: parameters are derived on paper | Significant for now | The invariants are the benchmark plan |
+| Under heavy attack, honest unknown peers (syncing and full nodes) share `R_anon` with the attacker | Significant, and true of any design that cannot tell honest strangers from hostile ones | Syncing from many peers, configured peer lists, and dialling out |
+| Protection depends on config: a validator and its sentry that don't list each other are treated as unknown | Significant | Upgrade notes, plus a metric that flags unknown peers that deliver new votes first |
+| An attacker with many IP addresses still takes part of the unknown peers' share and some slots | Acceptable | Bounded, not prevented. Only identities backed by stake would prevent it, which is out of scope here |
+| When the network card is full, unknown full nodes lose live block parts first | Minor | They catch up through the catch-up path |
+| Request checks still live in each reactor | Acceptable | The message-type test makes every new message declare whether it is a request or a response |
+| Several nodes behind one address (CGNAT, cloud) share one host's limits | Minor | They share a lower limit but are not cut off |
+| More differences from upstream in BaseReactor, the switch and admission | Significant | MConnection only gets additions, and the generic parts are offered upstream |
+| Not benchmarked yet: the settings are worked out on paper | Significant for now | The rules above are the benchmark plan |
 
 ### Neutral
 
-- Phase 3, if needed, is a Celestia-only wire change.
+- Validators and sentries must list each other in config to get the protected share; nothing changes for operators who already do.
 
 ## References
 
