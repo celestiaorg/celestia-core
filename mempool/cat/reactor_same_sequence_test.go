@@ -9,7 +9,6 @@ import (
 
 	"github.com/cometbft/cometbft/p2p"
 	"github.com/cometbft/cometbft/p2p/mocks"
-	protomem "github.com/cometbft/cometbft/proto/tendermint/mempool"
 	"github.com/cometbft/cometbft/proxy"
 	"github.com/cometbft/cometbft/types"
 )
@@ -32,14 +31,6 @@ func sameSequenceTestReactor(t *testing.T, numPeers int) (*Reactor, *sequenceTra
 		require.NoError(t, err)
 	}
 	return reactor, app, peers
-}
-
-func receiveSeenTx(reactor *Reactor, src p2p.Peer, key types.TxKey, signer []byte, sequence uint64) {
-	reactor.Receive(p2p.Envelope{
-		ChannelID: MempoolDataChannel,
-		Message:   &protomem.SeenTx{TxKey: key[:], Signer: signer, Sequence: sequence},
-		Src:       src,
-	})
 }
 
 // TestReactorRequestsEveryKeyQueuedAtSequence checks that when peers
