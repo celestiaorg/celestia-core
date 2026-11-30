@@ -639,6 +639,26 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 			// requested.
 			blockProp.Logger.Error("failed to decode parts, falling back to requesting originals", "peer", peer, "height", part.Height, "round", part.Round, "error", err)
 			parts.FallBackToOriginals()
+			// types.Decode adds the rebuilt originals before it checks the parity,
+			// so hand any it added to consensus.
+			for i := uint32(0); i < parts.Original().Total(); i++ {
+				if !missingOriginalParts.GetIndex(int(i)) {
+					continue
+				}
+				p, has := parts.GetPart(i)
+				if !has {
+					continue
+				}
+				select {
+				case <-blockProp.ctx.Done():
+					return
+				case blockProp.partChan <- types.PartInfo{
+					Part:   &types.Part{Index: p.Index, Bytes: p.Bytes, Proof: p.GetProof()},
+					Height: part.Height,
+					Round:  part.Round,
+				}:
+				}
+			}
 			return
 		}
 

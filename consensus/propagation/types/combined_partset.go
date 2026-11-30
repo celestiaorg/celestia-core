@@ -126,6 +126,10 @@ func (cps *CombinedPartSet) FallBackToOriginals() {
 	cps.mtx.Lock()
 	defer cps.mtx.Unlock()
 	originalTotal := int(cps.original.Total())
+	// a failed decode can still have added rebuilt originals, so count them.
+	for index := 0; index < originalTotal; index++ {
+		cps.totalMap.SetIndex(index, cps.original.HasPart(index))
+	}
 	for index := originalTotal; index < cps.totalMap.Size(); index++ {
 		cps.totalMap.SetIndex(index, false)
 	}

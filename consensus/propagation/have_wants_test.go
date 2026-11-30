@@ -365,3 +365,75 @@ func TestParityHavesAreNotRequestedAfterFallback(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond, "the original part was never requested")
 	require.False(t, requested(parityIndex), "the parity part must not be requested")
 }
+
+// TestFailedParityCheckForwardsRebuiltOriginals checks that originals a decode
+// rebuilt before its parity check failed still reach consensus. Here the
+// proposer committed to parity whose last part is wrong, so the other parity
+// parts rebuild valid originals but the re-encoded parity does not match.
+func TestFailedParityCheckForwardsRebuiltOriginals(t *testing.T) {
+	reactors, switches := createTestReactors(2, defaultTestP2PConf(), false, "")
+	stopSwitchesOnCleanup(t, switches)
+	victim, sender := reactors[0], reactors[1]
+	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
+	t.Cleanup(func() { cleanup(t) })
+
+	prop, ps, _, metaData := createTestProposal(t, sm, pv, 1, 0, 2, 1000000)
+	total := int(ps.Total())
+	require.Greater(t, total, 1)
+
+	// commit to parity whose last part is wrong.
+	parity, lastLen, err := types.Encode(ps, types.BlockPartSizeBytes)
+	require.NoError(t, err)
+	var parityBytes []byte
+	for i := 0; i < int(parity.Total()); i++ {
+		parityBytes = append(parityBytes, parity.GetPart(i).Bytes...)
+	}
+	parityBytes[len(parityBytes)-1] ^= 0xFF
+	badParity, err := types.NewPartSetFromData(parityBytes, types.BlockPartSizeBytes)
+	require.NoError(t, err)
+	require.Equal(t, parity.Total(), badParity.Total())
+	cb := &proptypes.CompactBlock{
+		BpHash:      badParity.Hash(),
+		LastLen:     uint32(lastLen),
+		Blobs:       metaData,
+		PartsHashes: extractHashes(ps, badParity),
+		Proposal:    *prop,
+	}
+	cb.SetProofCache(extractProofs(ps, badParity))
+	signBytes, err := cb.SignBytes()
+	require.NoError(t, err)
+	cb.Signature, err = mockPrivVal.SignRawBytes("test", CompactBlockUID, signBytes)
+	require.NoError(t, err)
+
+	require.True(t, victim.AddProposal(cb))
+	_, victimParts, _, has := victim.getAllState(1, 0, false)
+	require.True(t, has)
+
+	// one original and every parity part but the bad one: enough to decode.
+	indexes := []int{0}
+	for i := 0; i < total-1; i++ {
+		indexes = append(indexes, total+i)
+	}
+	victim.getPeer(sender.self).AddRequests(1, 0, createBitArray(2*total, indexes))
+	for _, index := range indexes {
+		data := ps.GetPart(0).Bytes
+		if index >= total {
+			data = badParity.GetPart(index - total).Bytes
+		}
+		victim.handleRecoveryPart(sender.self, &proptypes.RecoveryPart{Height: 1, Round: 0, Index: uint32(index), Data: data})
+	}
+
+	require.True(t, victimParts.IsComplete(), "the decode rebuilt every original")
+	require.Equal(t, total, len(victimParts.BitArray().GetTrueIndices()), "only the originals count")
+
+	forwarded := map[uint32]bool{}
+	deadline := time.After(2 * time.Second)
+	for len(forwarded) < total {
+		select {
+		case p := <-victim.partChan:
+			forwarded[p.Index] = true
+		case <-deadline:
+			t.Fatalf("consensus got %d of %d originals", len(forwarded), total)
+		}
+	}
+}
