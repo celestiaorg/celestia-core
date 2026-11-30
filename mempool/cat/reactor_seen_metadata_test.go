@@ -346,7 +346,7 @@ func queuedSequences(reactor *Reactor, signer []byte, key types.TxKey) map[uint6
 		if entry.txKey != key {
 			continue
 		}
-		announcers := make([]uint16, 0)
+		announcers := make([]uint16, 0, len(entry.pendingTxInfo.announcers))
 		for peer := range entry.pendingTxInfo.announcers {
 			announcers = append(announcers, peer)
 		}
