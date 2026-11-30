@@ -293,6 +293,40 @@ func TestRestartedProposalRefetchedOverAnotherBlock(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond, "the committed block was not requested over the other entry")
 }
 
+// A commit always registers its part set with the propagator, also when the
+// propagator already holds an incomplete entry for it: an entry of an older
+// round is fetched only after AddCommitment marks it.
+func TestCommitRegistersHeldHeaderWithPropagator(t *testing.T) {
+	f := newLockFixture(t, true, false)
+	cs1 := f.newState()
+	require.NoError(t, cs1.Start())
+	voteCh := subscribeToVoter(cs1, cs1.privValidatorPubKey.Address())
+	prop, block := decideProposal(context.Background(), t, cs1, f.vss[f.p0], 1, 0)
+	parts, err := block.MakePartSet(types.BlockPartSizeBytes)
+	require.NoError(t, err)
+	require.NoError(t, cs1.SetProposalAndBlock(prop, block, parts, "peer"))
+	nextVote(t, voteCh, 1, 0, cmtproto.PrevoteType)
+	require.NoError(t, cs1.Stop())
+	cs1.Wait()
+
+	cs := f.newState()
+	rec := &callRecorder{Propagator: cs.propagator}
+	cs.propagator = rec
+	startRestarted(t, cs)
+	psh := parts.Header()
+	rec.Propagator.AddCommitment(1, 0, &psh) // not recorded
+	_, held, has := rec.GetProposal(1, 0)
+	require.True(t, has)
+	require.True(t, held.HasHeader(psh))
+	require.False(t, held.IsComplete())
+
+	signAddVotes(cs, cmtproto.PrecommitType, block.Hash(), psh, false, f.others...)
+	commit := propagatorCall{commitment: true, height: 1, round: 0, psh: psh}
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(rec.snapshot(), func(c propagatorCall) bool { return reflect.DeepEqual(c, commit) })
+	}, 5*time.Second, 10*time.Millisecond, "the commit was not registered with the propagator")
+}
+
 // A node locked by ID refetches the block, fills the lock bytes once the parts
 // arrive and, as a later proposer, re-proposes the locked block.
 func TestRestartedLockRefetchesAndReproposes(t *testing.T) {
