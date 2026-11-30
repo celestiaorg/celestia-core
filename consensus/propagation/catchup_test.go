@@ -1151,11 +1151,15 @@ func TestAddBlockCompletesEntry(t *testing.T) {
 // AddCommitment for the part set an entry already holds builds no new part set.
 // Consensus calls it on every commit of a block it does not hold.
 func TestAddCommitmentForHeldPartSetDoesNotAllocate(t *testing.T) {
-	reactors, _ := createTestReactors(1, defaultTestP2PConf(), false, "")
-	r := reactors[0]
+	// A reactor that is not started and has no switch runs no background
+	// work, so the process-wide count below is the calls' own allocations.
+	r := NewReactor("self", Config{Store: store.NewBlockStore(dbm.NewMemDB())})
+	t.Cleanup(r.cancel)
 	psh := types.PartSetHeader{Total: 64, Hash: cmtrand.Bytes(32)}
 	r.AddCommitment(1, 0, &psh)
 
+	// One rebuilt part set of 64 parts is about 4 MiB, so the limit is far
+	// below one rebuild and far above any unrelated allocation.
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
@@ -1163,5 +1167,5 @@ func TestAddCommitmentForHeldPartSetDoesNotAllocate(t *testing.T) {
 		r.AddCommitment(1, 0, &psh)
 	}
 	runtime.ReadMemStats(&after)
-	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<10), "a repeated AddCommitment built a new part set")
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "a repeated AddCommitment built a new part set")
 }
