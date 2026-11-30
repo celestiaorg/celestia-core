@@ -21,6 +21,7 @@ type wrappedTx struct {
 	sender        []byte          // app: assigned sender label
 	sequence      uint64          // app: sequence number for this transaction
 	usage         abci.TxUsage    // app: what this transaction uses of the per-block limits
+	isBlobTx      bool            // true if the transaction is a BlobTx, which a block orders after every other tx
 	fromBroadcast bool            // true if submitted via local RPC broadcast
 }
 
