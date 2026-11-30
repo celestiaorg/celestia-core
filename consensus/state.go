@@ -2131,6 +2131,8 @@ func (cs *State) enterPrecommit(height int64, round int32) {
 		cs.rs.ProposalBlockParts = types.NewPartSetFromHeader(blockID.PartSetHeader, types.BlockPartSizeBytes)
 		psh := cs.rs.ProposalBlockParts.Header()
 		cs.propagator.AddCommitment(height, round, &psh)
+	} else if !cs.useHeldBlock(round, blockID) {
+		cs.fetchUnknownBlock(round, blockID.PartSetHeader)
 	}
 
 	if err := cs.eventBus.PublishEventUnlock(cs.rs.RoundStateEvent()); err != nil {
@@ -2236,6 +2238,8 @@ func (cs *State) enterCommit(height int64, commitRound int32) {
 			}
 
 			cs.evsw.FireEvent(types.EventValidBlock, &cs.rs)
+		} else {
+			cs.fetchUnknownBlock(commitRound, blockID.PartSetHeader)
 		}
 	}
 }
@@ -3129,6 +3133,8 @@ func (cs *State) addVote(vote *types.Vote, peerID p2p.ID) (added bool, err error
 					cs.propagator.AddCommitment(height, vote.Round, &psh)
 					// parts that reached us before the polka were dropped; take them now.
 					cs.wakeSyncData()
+				} else if !held {
+					cs.fetchUnknownBlock(vote.Round, blockID.PartSetHeader)
 				}
 
 				// Announce unconditionally, as before this change: the reactor
@@ -3689,6 +3695,20 @@ func (cs *State) useHeldBlock(round int32, blockID types.BlockID) bool {
 		}
 	}
 	return false
+}
+
+// fetchUnknownBlock asks the propagator for the block with a polka or commit at
+// round when ProposalBlockParts has its header but the propagator has no entry
+// for it. After a restart, WAL replay restores a peer's proposal without its
+// parts while the propagator starts empty, so nothing else requests the block,
+// and the commit step has no timeout. An entry the propagator already holds for
+// this part set is left alone: it fetches the block itself. An entry for
+// another part set is replaced.
+func (cs *State) fetchUnknownBlock(round int32, psh types.PartSetHeader) {
+	if _, parts, has := cs.propagator.GetProposal(cs.rs.Height, round); has && parts.HasHeader(psh) {
+		return
+	}
+	cs.propagator.AddCommitment(cs.rs.Height, round, &psh)
 }
 
 // shareBlock hands a block with a polka or commit at round to the propagator, so peers
