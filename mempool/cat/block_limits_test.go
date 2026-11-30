@@ -1,13 +1,22 @@
 package cat
 
 import (
+	"bytes"
 	"math"
+	"os"
 	"testing"
 
+	"github.com/celestiaorg/go-square/v4/share"
+	squaretx "github.com/celestiaorg/go-square/v4/tx"
 	"github.com/stretchr/testify/require"
 
+	db "github.com/cometbft/cometbft-db"
+	"github.com/cometbft/cometbft/abci/example/kvstore"
 	abci "github.com/cometbft/cometbft/abci/types"
+	"github.com/cometbft/cometbft/config"
+	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/mempool"
+	"github.com/cometbft/cometbft/proxy"
 	"github.com/cometbft/cometbft/types"
 )
 
@@ -42,6 +51,7 @@ type reapTestTx struct {
 	sequence uint64
 	priority int64
 	usage    abci.TxUsage
+	isBlobTx bool
 }
 
 // newReapTestPool returns a pool that holds the given txs and a lookup from
@@ -58,6 +68,7 @@ func newReapTestPool(t *testing.T, txs []reapTestTx) (*TxPool, map[types.TxKey]s
 		}
 		wtx := newWrappedTx(cachedTx, 1, 1, tx.priority, signer, tx.sequence, false)
 		wtx.usage = tx.usage
+		wtx.isBlobTx = tx.isBlobTx
 		require.True(t, txmp.store.set(wtx))
 		names[cachedTx.Key()] = tx.name
 	}
@@ -166,6 +177,81 @@ func TestReapStopsSignerAtFirstTxOverLimit(t *testing.T) {
 	txmp.SetBlockLimits(abci.BlockLimits{MaxSdkMessages: 10})
 
 	require.Equal(t, []string{"alice-1", "bob-1"}, reapedNames(txmp, names, -1))
+}
+
+func TestReapStopsSignerAtTxThatFollowsBlobTx(t *testing.T) {
+	// A block runs alice's BlobTx after her sdk tx, so the sdk tx would have a
+	// sequence that is too high and the app would drop it. It must not be
+	// reaped, or it would use up the whole sdk gas limit and keep bob's tx
+	// out. alice's later BlobTx is not reaped either: it would leave a
+	// sequence gap.
+	txs := []reapTestTx{
+		{name: "alice-blob-1", signer: "alice", sequence: 1, priority: 30, isBlobTx: true},
+		{name: "alice-sdk-2", signer: "alice", sequence: 2, priority: 30, usage: abci.TxUsage{SdkGas: 100}},
+		{name: "alice-blob-3", signer: "alice", sequence: 3, priority: 30, isBlobTx: true},
+		{name: "bob-sdk-1", signer: "bob", sequence: 1, priority: 10, usage: abci.TxUsage{SdkGas: 1}},
+	}
+	txmp, names := newReapTestPool(t, txs)
+	txmp.SetBlockLimits(abci.BlockLimits{MaxSdkGas: 100})
+
+	require.Equal(t, []string{"alice-blob-1", "bob-sdk-1"}, reapedNames(txmp, names, -1))
+}
+
+func TestReapStopsSignerAtTxThatFollowsBlobTxWithoutLimits(t *testing.T) {
+	txs := []reapTestTx{
+		{name: "alice-blob-1", signer: "alice", sequence: 1, priority: 30, isBlobTx: true},
+		{name: "alice-sdk-2", signer: "alice", sequence: 2, priority: 30},
+	}
+	txmp, names := newReapTestPool(t, txs)
+
+	require.Equal(t, []string{"alice-blob-1"}, reapedNames(txmp, names, -1))
+}
+
+func TestReapKeepsBlobTxsThatFollowOtherTxs(t *testing.T) {
+	// A block runs alice's sdk txs first and then her BlobTxs, which is also
+	// their sequence order, so all of them fit in one block.
+	txs := []reapTestTx{
+		{name: "alice-sdk-1", signer: "alice", sequence: 1, priority: 30, usage: abci.TxUsage{SdkGas: 1}},
+		{name: "alice-sdk-2", signer: "alice", sequence: 2, priority: 30, usage: abci.TxUsage{SdkGas: 1}},
+		{name: "alice-blob-3", signer: "alice", sequence: 3, priority: 30, isBlobTx: true},
+		{name: "alice-blob-4", signer: "alice", sequence: 4, priority: 30, isBlobTx: true},
+	}
+	txmp, names := newReapTestPool(t, txs)
+	txmp.SetBlockLimits(abci.BlockLimits{MaxSdkGas: 100})
+
+	require.Equal(t, []string{"alice-sdk-1", "alice-sdk-2", "alice-blob-3", "alice-blob-4"}, reapedNames(txmp, names, -1))
+}
+
+func TestPoolRecordsWhetherTxIsBlobTx(t *testing.T) {
+	// The plain kvstore app accepts a BlobTx, unlike the app that setup uses.
+	app := kvstore.NewApplication(db.NewMemDB())
+	appConnMem, err := proxy.NewLocalClientCreator(app).NewABCIClient()
+	require.NoError(t, err)
+	require.NoError(t, appConnMem.Start())
+	cfg := config.TestMempoolConfig()
+	t.Cleanup(func() {
+		os.RemoveAll(cfg.RootDir)
+		require.NoError(t, appConnMem.Stop())
+	})
+	txmp := NewTxPool(log.TestingLogger(), cfg, appConnMem, 1)
+
+	sdkTx := types.Tx("sender=00001")
+	require.NoError(t, txmp.CheckTx(sdkTx, nil, mempool.TxInfo{}))
+
+	namespace := share.MustNewV0Namespace(bytes.Repeat([]byte{1}, share.NamespaceVersionZeroIDSize))
+	blob, err := share.NewV0Blob(namespace, []byte("blob data"))
+	require.NoError(t, err)
+	blobTx, err := squaretx.MarshalBlobTx([]byte("sender=00002"), blob)
+	require.NoError(t, err)
+	require.NoError(t, txmp.CheckTx(blobTx, nil, mempool.TxInfo{}))
+
+	require.Equal(t, 2, txmp.Size())
+	isBlobTxByKey := make(map[types.TxKey]bool)
+	for _, wtx := range txmp.store.getOrderedTxs() {
+		isBlobTxByKey[wtx.key()] = wtx.isBlobTx
+	}
+	require.False(t, isBlobTxByKey[sdkTx.Key()])
+	require.True(t, isBlobTxByKey[types.Tx(blobTx).Key()])
 }
 
 func TestBlockLimitsDefaultToNoLimits(t *testing.T) {
