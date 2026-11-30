@@ -35,7 +35,8 @@ func TestUnrequestedParts(t *testing.T) {
 
 	// receiver gets the compact block from sender, other never sent it.
 	setup := func(t *testing.T) (receiver, sender, other *Reactor) {
-		reactors, _ := testBlockPropReactors(3, cfg.DefaultP2PConfig())
+		reactors, leakedSwitches := testBlockPropReactors(3, cfg.DefaultP2PConfig())
+		stopSwitchesOnCleanup(t, leakedSwitches)
 		receiver, sender, other = reactors[0], reactors[1], reactors[2]
 		receiver.handleCompactBlock(cb, sender.self, true)
 		return receiver, sender, other
@@ -106,7 +107,8 @@ func TestUnrequestedParts(t *testing.T) {
 	})
 
 	t.Run("unrequested part during catchup is dropped", func(t *testing.T) {
-		reactors, _ := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+		reactors, leakedSwitches := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+		stopSwitchesOnCleanup(t, leakedSwitches)
 		receiver, other := reactors[0], reactors[1]
 		psh := ps.Header()
 		receiver.AddCommitment(10, 0, &psh)
@@ -121,7 +123,8 @@ func TestUnrequestedParts(t *testing.T) {
 // TestProposePushesUncoveredParts checks every peer completes the pushed parts
 // without anyone being disconnected.
 func TestProposePushesUncoveredParts(t *testing.T) {
-	reactors, _ := testBlockPropReactors(3, cfg.DefaultP2PConfig())
+	reactors, leakedSwitches := testBlockPropReactors(3, cfg.DefaultP2PConfig())
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
 
@@ -163,7 +166,8 @@ func TestProposePushesUncoveredParts(t *testing.T) {
 // learns the proposer has the first and last part when it pushes nothing, and
 // gets the whole block.
 func TestProposeAdvertisesFirstAndLastWhenNothingIsPushed(t *testing.T) {
-	reactors, _ := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+	reactors, leakedSwitches := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
 
@@ -189,7 +193,8 @@ func TestProposeAdvertisesFirstAndLastWhenNothingIsPushed(t *testing.T) {
 }
 
 func TestPushAllowancePruned(t *testing.T) {
-	reactors, _ := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+	reactors, leakedSwitches := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	p := reactors[0].getPeer(reactors[1].self)
 	for h := int64(1); h <= 5; h++ {
 		blockID := types.BlockID{PartSetHeader: types.PartSetHeader{Total: 1}}
@@ -226,7 +231,8 @@ func TestLateReplyAfterRequestExpiredIsAccepted(t *testing.T) {
 	t.Cleanup(func() { cleanup(t) })
 	cb, ps, _, _ := testCompactBlock(t, sm, pv, 10, 0)
 
-	reactors, _ := testBlockPropReactors(3, cfg.DefaultP2PConfig())
+	reactors, leakedSwitches := testBlockPropReactors(3, cfg.DefaultP2PConfig())
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	receiver, sender, other := reactors[0], reactors[1], reactors[2]
 	receiver.handleCompactBlock(cb, sender.self, true)
 
@@ -244,7 +250,8 @@ func TestLateReplyAfterRequestExpiredIsAccepted(t *testing.T) {
 }
 
 func TestCachedCompactBlockGrantsPushAllowance(t *testing.T) {
-	reactors, _ := createTestReactors(3, defaultTestP2PConf(), false, "")
+	reactors, leakedSwitches := createTestReactors(3, defaultTestP2PConf(), false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	receiver, sender, forger := reactors[0], reactors[1], reactors[2]
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })

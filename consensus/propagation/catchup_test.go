@@ -26,7 +26,8 @@ import (
 func TestGapCatchup(t *testing.T) {
 	p2pCfg := defaultTestP2PConf()
 	nodes := 3
-	reactors, _ := createTestReactors(nodes, p2pCfg, false, "/tmp/test/gap_catchup")
+	reactors, leakedSwitches := createTestReactors(nodes, p2pCfg, false, "/tmp/test/gap_catchup")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0]
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() {
@@ -76,7 +77,8 @@ func TestGapCatchup(t *testing.T) {
 // (a catch-up stub, as for a restored lock), r3 has nothing, and r1 re-seeds
 // from its replayed proposal. Both must fetch the whole block from r1.
 func TestReseedAfterRestart(t *testing.T) {
-	reactors, _ := createTestReactors(3, defaultTestP2PConf(), false, "")
+	reactors, leakedSwitches := createTestReactors(3, defaultTestP2PConf(), false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	r1, r2, r3 := reactors[0], reactors[1], reactors[2]
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() {
@@ -104,7 +106,8 @@ func TestReseedAfterRestart(t *testing.T) {
 func TestReceiveHaveOnCatchupBlock(t *testing.T) {
 	p2pCfg := defaultTestP2PConf()
 	nodes := 2
-	reactors, _ := createTestReactors(nodes, p2pCfg, false, "")
+	reactors, leakedSwitches := createTestReactors(nodes, p2pCfg, false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0]
 	n2 := reactors[1]
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
@@ -140,7 +143,8 @@ func TestReceiveHaveOnCatchupBlock(t *testing.T) {
 func TestCacheCapacityEviction(t *testing.T) {
 	p2pCfg := defaultTestP2PConf()
 	nodes := 2
-	reactors, _ := createTestReactors(nodes, p2pCfg, false, "")
+	reactors, leakedSwitches := createTestReactors(nodes, p2pCfg, false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0]
 	n2 := reactors[1]
 
@@ -186,7 +190,8 @@ func TestCacheCapacityEviction(t *testing.T) {
 func TestHandleCompactBlock_CachesCurrentHeightWrongRound(t *testing.T) {
 	p2pCfg := defaultTestP2PConf()
 	nodes := 2
-	reactors, _ := createTestReactors(nodes, p2pCfg, false, "")
+	reactors, leakedSwitches := createTestReactors(nodes, p2pCfg, false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0]
 	n2 := reactors[1]
 
@@ -220,7 +225,8 @@ func TestHandleCompactBlock_CachesCurrentHeightWrongRound(t *testing.T) {
 func TestApplyCachedProposalIfAvailable(t *testing.T) {
 	p2pCfg := defaultTestP2PConf()
 	nodes := 3
-	reactors, _ := createTestReactors(nodes, p2pCfg, false, "")
+	reactors, leakedSwitches := createTestReactors(nodes, p2pCfg, false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0]
 	n2 := reactors[1]
 	n3 := reactors[2] // This node will "halt" and catch up
@@ -301,7 +307,8 @@ func TestApplyCachedProposalIfAvailable(t *testing.T) {
 func TestApplyCachedProposalIfAvailable_MultiPeer(t *testing.T) {
 	p2pCfg := defaultTestP2PConf()
 	nodes := 3
-	reactors, _ := createTestReactors(nodes, p2pCfg, false, "")
+	reactors, leakedSwitches := createTestReactors(nodes, p2pCfg, false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0] // Will have invalid proposal
 	n2 := reactors[1] // Will have valid proposal
 	n3 := reactors[2] // The node applying cached proposals
@@ -362,7 +369,8 @@ func TestApplyCachedProposalIfAvailable_MultiPeer(t *testing.T) {
 func TestApplyCachedProposalIfAvailable_KeepOnFailure(t *testing.T) {
 	p2pCfg := defaultTestP2PConf()
 	nodes := 2
-	reactors, _ := createTestReactors(nodes, p2pCfg, false, "")
+	reactors, leakedSwitches := createTestReactors(nodes, p2pCfg, false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0] // Will have a proposal that fails in handleCachedCompactBlock
 	n2 := reactors[1] // The node applying cached proposals
 
@@ -409,7 +417,8 @@ func TestApplyCachedProposalIfAvailable_KeepOnFailure(t *testing.T) {
 func TestApplyCachedProposalIfAvailable_WrongRound(t *testing.T) {
 	p2pCfg := defaultTestP2PConf()
 	nodes := 2
-	reactors, _ := createTestReactors(nodes, p2pCfg, false, "")
+	reactors, leakedSwitches := createTestReactors(nodes, p2pCfg, false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0]
 	n2 := reactors[1]
 
@@ -448,7 +457,8 @@ func TestApplyCachedProposalIfAvailable_WrongRound(t *testing.T) {
 // entry is left untouched.
 func TestHandleCachedCompactBlockRejectsConflictBeforeForwarding(t *testing.T) {
 	p2pCfg := defaultTestP2PConf()
-	reactors, _ := createTestReactors(1, p2pCfg, false, "")
+	reactors, leakedSwitches := createTestReactors(1, p2pCfg, false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0]
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
@@ -498,7 +508,8 @@ func TestHandleCachedCompactBlockRejectsConflictBeforeForwarding(t *testing.T) {
 // duplicate of an already stored proposal is still applied and forwarded.
 func TestHandleCachedCompactBlockAllowsIdenticalDuplicate(t *testing.T) {
 	p2pCfg := defaultTestP2PConf()
-	reactors, _ := createTestReactors(1, p2pCfg, false, "")
+	reactors, leakedSwitches := createTestReactors(1, p2pCfg, false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0]
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
@@ -534,7 +545,8 @@ func TestHandleCachedCompactBlockAllowsIdenticalDuplicate(t *testing.T) {
 func TestAddCommitment_ReplaceProposalData(t *testing.T) {
 	p2pCfg := defaultTestP2PConf()
 	nodes := 1
-	reactors, _ := createTestReactors(nodes, p2pCfg, false, "/tmp/test/add_commitment_replace_proposal_data")
+	reactors, leakedSwitches := createTestReactors(nodes, p2pCfg, false, "/tmp/test/add_commitment_replace_proposal_data")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	r1 := reactors[0]
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() {
@@ -564,7 +576,8 @@ func TestAddCommitment_ReplaceProposalData(t *testing.T) {
 // TestPruneServesCommittedBlockToParkedWants asserts that committing a block
 // fills the catch-up stub for it and answers the wants peers parked on that stub.
 func TestPruneServesCommittedBlockToParkedWants(t *testing.T) {
-	reactors, _ := createTestReactors(2, defaultTestP2PConf(), false, "")
+	reactors, leakedSwitches := createTestReactors(2, defaultTestP2PConf(), false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	server, requester := reactors[0], reactors[1]
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
@@ -593,7 +606,8 @@ func TestPruneServesCommittedBlockToParkedWants(t *testing.T) {
 // TestRetryWantsReRequestsAfterWrongBlockPart asserts that a catch-up want answered
 // with another block's parts is asked again once the request expires.
 func TestRetryWantsReRequestsAfterWrongBlockPart(t *testing.T) {
-	reactors, _ := createTestReactors(2, defaultTestP2PConf(), false, "")
+	reactors, leakedSwitches := createTestReactors(2, defaultTestP2PConf(), false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	requester, server := reactors[0], reactors[1]
 	requester.requestTimeout = 100 * time.Millisecond
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
@@ -661,7 +675,8 @@ func TestRetryWantsWaitsForCatchupRequestExpiry(t *testing.T) {
 // TestRecoveryPartForOlderRound asserts that a proven part answering a catch-up want is
 // accepted after the reactor moved on to a later round of the same height.
 func TestRecoveryPartForOlderRound(t *testing.T) {
-	reactors, _ := createTestReactors(2, defaultTestP2PConf(), false, "")
+	reactors, leakedSwitches := createTestReactors(2, defaultTestP2PConf(), false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	r1, r2 := reactors[0], reactors[1]
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
@@ -686,7 +701,8 @@ func TestRecoveryPartForOlderRound(t *testing.T) {
 // TestRetryWantsFetchesOlderPartialProposalOnCommit asserts that a commit for a round whose
 // proposal we hold without parts fetches them, even with a newer proposal cached.
 func TestRetryWantsFetchesOlderPartialProposalOnCommit(t *testing.T) {
-	reactors, _ := createTestReactors(2, defaultTestP2PConf(), false, "")
+	reactors, leakedSwitches := createTestReactors(2, defaultTestP2PConf(), false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	requester, server := reactors[0], reactors[1]
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
@@ -734,7 +750,8 @@ func (d *countingDB) Has(key []byte) (bool, error) {
 // TestRecoveryPartReadsNoStore asserts that an unsolicited proven part for a
 // committed height is dropped without reading the block store.
 func TestRecoveryPartReadsNoStore(t *testing.T) {
-	reactors, _ := createTestReactors(2, defaultTestP2PConf(), false, "")
+	reactors, leakedSwitches := createTestReactors(2, defaultTestP2PConf(), false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	r1, r2 := reactors[0], reactors[1]
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
@@ -818,7 +835,8 @@ func (l *captureLogger) count(msg string) int {
 // height, round, and proposer atomically replays a cached proposal exactly
 // once, against the complete state.
 func TestSetConsensusStateReplaysCachedProposalOnce(t *testing.T) {
-	reactors, _ := createTestReactors(2, defaultTestP2PConf(), false, "")
+	reactors, leakedSwitches := createTestReactors(2, defaultTestP2PConf(), false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1, n2 := reactors[0], reactors[1]
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
@@ -893,7 +911,8 @@ func createCompactBlock(
 // forwarded to consensus at most once, however often it is applied.
 func TestHandleCachedCompactBlockForwardsOnce(t *testing.T) {
 	p2pCfg := defaultTestP2PConf()
-	reactors, _ := createTestReactors(1, p2pCfg, false, "")
+	reactors, leakedSwitches := createTestReactors(1, p2pCfg, false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0]
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
@@ -1020,7 +1039,8 @@ func TestAddBlockServesWants(t *testing.T) {
 	}
 
 	t.Run("parked want", func(t *testing.T) {
-		reactors, _ := createTestReactors(2, defaultTestP2PConf(), false, "")
+		reactors, leakedSwitches := createTestReactors(2, defaultTestP2PConf(), false, "")
+		stopSwitchesOnCleanup(t, leakedSwitches)
 		server, requester := reactors[0], reactors[1]
 		server.AddCommitment(propX.Height, propX.Round, &pshX)
 		requester.AddCommitment(propX.Height, propX.Round, &pshX)
@@ -1034,7 +1054,8 @@ func TestAddBlockServesWants(t *testing.T) {
 	})
 
 	t.Run("replaces another block", func(t *testing.T) {
-		reactors, _ := createTestReactors(2, defaultTestP2PConf(), false, "")
+		reactors, leakedSwitches := createTestReactors(2, defaultTestP2PConf(), false, "")
+		stopSwitchesOnCleanup(t, leakedSwitches)
 		server, requester := reactors[0], reactors[1]
 		cbY, parityY := createCompactBlock(t, propY, psY, metaY)
 		require.True(t, server.AddProposal(cbY))
@@ -1049,7 +1070,8 @@ func TestAddBlockServesWants(t *testing.T) {
 	})
 
 	t.Run("own proposal keeps another block", func(t *testing.T) {
-		reactors, _ := createTestReactors(1, defaultTestP2PConf(), false, "")
+		reactors, leakedSwitches := createTestReactors(1, defaultTestP2PConf(), false, "")
+		stopSwitchesOnCleanup(t, leakedSwitches)
 		r := reactors[0]
 		cbY, _ := createCompactBlock(t, propY, psY, metaY)
 		require.True(t, r.AddProposal(cbY))
@@ -1061,7 +1083,8 @@ func TestAddBlockServesWants(t *testing.T) {
 	})
 
 	t.Run("keeps forwarded", func(t *testing.T) {
-		reactors, _ := createTestReactors(1, defaultTestP2PConf(), false, "")
+		reactors, leakedSwitches := createTestReactors(1, defaultTestP2PConf(), false, "")
+		stopSwitchesOnCleanup(t, leakedSwitches)
 		r := reactors[0]
 		cbX, _ := createCompactBlock(t, propX, psX, metaX)
 		require.True(t, r.AddProposal(cbX))

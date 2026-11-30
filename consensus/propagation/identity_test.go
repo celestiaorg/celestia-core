@@ -16,7 +16,8 @@ import (
 // no stored state or message forwarded to consensus combines fields from A
 // and B.
 func TestPropagationStateDoesNotMixProposalIdentities(t *testing.T) {
-	reactors, _ := testBlockPropReactors(2, defaultTestP2PConf())
+	reactors, leakedSwitches := testBlockPropReactors(2, defaultTestP2PConf())
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1, n2 := reactors[0], reactors[1]
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
@@ -100,7 +101,8 @@ func TestConflictsWith(t *testing.T) {
 // replaces an entry bound to a different identity, the per-peer part state
 // recorded for that height and round is purged with it.
 func TestAddCommitmentReplacementPurgesPeerState(t *testing.T) {
-	reactors, _ := testBlockPropReactors(2, defaultTestP2PConf())
+	reactors, leakedSwitches := testBlockPropReactors(2, defaultTestP2PConf())
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1, n2 := reactors[0], reactors[1]
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
