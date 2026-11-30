@@ -1,6 +1,7 @@
 package propagation
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1144,4 +1145,23 @@ func TestAddBlockCompletesEntry(t *testing.T) {
 		require.Same(t, before, entry(r))
 		require.False(t, entry(r).block.IsComplete())
 	})
+}
+
+// TestAddCommitmentForHeldPartSetDoesNotAllocate asserts that a repeated
+// AddCommitment for the part set an entry already holds builds no new part set.
+// Consensus calls it on every commit of a block it does not hold.
+func TestAddCommitmentForHeldPartSetDoesNotAllocate(t *testing.T) {
+	reactors, _ := createTestReactors(1, defaultTestP2PConf(), false, "")
+	r := reactors[0]
+	psh := types.PartSetHeader{Total: 64, Hash: cmtrand.Bytes(32)}
+	r.AddCommitment(1, 0, &psh)
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := 0; i < 10; i++ {
+		r.AddCommitment(1, 0, &psh)
+	}
+	runtime.ReadMemStats(&after)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<10), "a repeated AddCommitment built a new part set")
 }

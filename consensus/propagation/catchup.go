@@ -158,8 +158,6 @@ func (blockProp *Reactor) AddCommitment(height int64, round int32, psh *types.Pa
 		blockProp.proposals[height] = make(map[int32]*proposalData)
 	}
 
-	combinedSet := proptypes.NewCombinedPartSetFromOriginal(types.NewPartSetFromHeader(*psh, types.BlockPartSizeBytes), true)
-
 	if blockProp.proposals[height][round] != nil {
 		existingPSH := blockProp.proposals[height][round].block.Original().Header()
 		if existingPSH.Total == psh.Total && bytes.Equal(existingPSH.Hash, psh.Hash) {
@@ -181,6 +179,8 @@ func (blockProp *Reactor) AddCommitment(height int64, round int32, psh *types.Pa
 		}
 	}
 
+	// built only now: an entry that already holds this part set needs none.
+	combinedSet := proptypes.NewCombinedPartSetFromOriginal(types.NewPartSetFromHeader(*psh, types.BlockPartSizeBytes), true)
 	blockProp.proposals[height][round] = &proposalData{
 		compactBlock: &proptypes.CompactBlock{
 			Proposal: types.Proposal{
