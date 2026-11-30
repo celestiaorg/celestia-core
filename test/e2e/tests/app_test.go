@@ -47,12 +47,14 @@ func TestApp_Hash(t *testing.T) {
 		// In next-block execution, the app hash is stored in the next block
 		requestedHeight := info.Response.LastBlockHeight + 1
 
+		// One failed round takes longer than 5 s (3 s propose timeout plus the
+		// vote timeouts), so allow for a few of them.
 		require.Eventually(t, func() bool {
 			status, err := client.Status(ctx)
 			require.NoError(t, err)
 			require.NotZero(t, status.SyncInfo.LatestBlockHeight)
 			return status.SyncInfo.LatestBlockHeight >= requestedHeight
-		}, 5*time.Second, 500*time.Millisecond)
+		}, 30*time.Second, 500*time.Millisecond)
 
 		block, err := client.Block(ctx, &requestedHeight)
 		require.NoError(t, err)
