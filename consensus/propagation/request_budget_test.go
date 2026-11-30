@@ -328,6 +328,27 @@ func TestRequeueHavesKeepsPartOrder(t *testing.T) {
 	require.Equal(t, []uint32{5, 6, 40, 41}, queuedParts)
 }
 
+// TestCountSetParts checks the count matches the list of set parts.
+func TestCountSetParts(t *testing.T) {
+	require.Equal(t, 0, countSetParts(nil))
+
+	sizes := []int{1, 46, 63, 64, 65, 128, 1024}
+	for _, size := range sizes {
+		empty := bits.NewBitArray(size)
+		require.Equal(t, 0, countSetParts(empty), "size %d", size)
+
+		everyThird := bits.NewBitArray(size)
+		for index := 0; index < size; index += 3 {
+			everyThird.SetIndex(index, true)
+		}
+		require.Equal(t, len(everyThird.GetTrueIndices()), countSetParts(everyThird), "size %d", size)
+
+		// Not sets bits past the end of the array, those don't count.
+		full := empty.Not()
+		require.Equal(t, size, countSetParts(full), "size %d", size)
+	}
+}
+
 // receiverWithCompactBlock starts nodeCount connected nodes and gives the
 // first one a compact block, without any of its parts.
 func receiverWithCompactBlock(t *testing.T, nodeCount int, height int64, round int32) (*Reactor, *proptypes.CombinedPartSet, *types.PartSet) {

@@ -3,6 +3,7 @@ package propagation
 import (
 	"fmt"
 	"math"
+	mathbits "math/bits"
 
 	"github.com/cometbft/cometbft/crypto/merkle"
 	"github.com/cometbft/cometbft/proto/tendermint/crypto"
@@ -326,7 +327,7 @@ func (blockProp *Reactor) trimAndSendWants(ps *PeerState, wants *proptypes.WantP
 
 	// count again, parts may have arrived while we waited for our turn.
 	have := parts.BitArray()
-	missing := int(countRemainingParts(int(parts.Total()), len(have.GetTrueIndices())))
+	missing := int(countRemainingParts(int(parts.Total()), countSetParts(have)))
 	if missing == 0 {
 		return trimmedWants{}, nil
 	}
@@ -388,7 +389,7 @@ func (blockProp *Reactor) outstandingRequests(ps *PeerState, height int64, round
 	if !has || reqs.Size() != have.Size() {
 		return 0
 	}
-	return len(reqs.Sub(have).GetTrueIndices())
+	return countSetParts(reqs.Sub(have))
 }
 
 // inFlightRequests counts the parts we asked for and are still waiting on.
@@ -407,11 +408,31 @@ func (blockProp *Reactor) inFlightRequests(height int64, round int32, have *bits
 		}
 		waitingOn := requests.Sub(have)
 		// a part asked from two peers (small blocks) only counts once.
-		notCountedYet := len(waitingOn.Sub(counted).GetTrueIndices())
+		notCountedYet := countSetParts(waitingOn.Sub(counted))
 		inFlight += min(notCountedYet, maxPerPeer)
 		counted = counted.Or(waitingOn)
 	}
 	return inFlight
+}
+
+// countSetParts returns how many parts are set in the bit array. It does the
+// same as len(GetTrueIndices()), without building the list of every part.
+func countSetParts(partBits *bits.BitArray) int {
+	if partBits == nil {
+		return 0
+	}
+	// count on a copy, another routine may change the array meanwhile.
+	snapshot := partBits.Copy()
+	count := 0
+	for elemIndex, elem := range snapshot.Elems {
+		// the last element can have bits set past the end of the array.
+		bitsInElem := snapshot.Bits - elemIndex*64
+		if bitsInElem < 64 {
+			elem &= (uint64(1) << bitsInElem) - 1
+		}
+		count += mathbits.OnesCount64(elem)
+	}
+	return count
 }
 
 // requestedParts returns the parts we already requested from any peer.
