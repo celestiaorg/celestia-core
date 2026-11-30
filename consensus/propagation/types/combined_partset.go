@@ -150,6 +150,15 @@ func (cps *CombinedPartSet) FallBackToOriginals() {
 	cps.catchup = true
 }
 
+// TakesPart reports whether the set can store the part at the given index. A
+// set without parity only takes original parts.
+func (cps *CombinedPartSet) TakesPart(index uint32) bool {
+	cps.mtx.Lock()
+	defer cps.mtx.Unlock()
+	isOriginal := index < cps.original.Total()
+	return isOriginal || cps.parity.Total() > 0
+}
+
 // BuildParity encodes the parity of complete originals, as the proposer did,
 // and keeps it only if it matches the committed parity root. It encodes
 // outside the lock so parts stay servable meanwhile.

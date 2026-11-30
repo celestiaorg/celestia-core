@@ -363,6 +363,44 @@ func TestFailedDecodeFallsBackToRequestingOriginals(t *testing.T) {
 	require.Eventually(t, victimParts.IsComplete, 2*time.Second, 10*time.Millisecond, "the victim never fetched the missing original")
 }
 
+// TestParityHavesAreNotRequestedAfterFallback checks that a node whose part set
+// fell back to originals does not request the parity parts a peer advertises,
+// since it would drop them on arrival.
+func TestParityHavesAreNotRequestedAfterFallback(t *testing.T) {
+	reactors, switches := createTestReactors(2, defaultTestP2PConf(), false, "")
+	stopSwitchesOnCleanup(t, switches)
+	node, advertiser := reactors[0], reactors[1]
+	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
+	t.Cleanup(func() { cleanup(t) })
+
+	compactBlock, ps, _, _ := testCompactBlock(t, sm, pv, 1, 0)
+	require.True(t, node.AddProposal(compactBlock))
+	_, parts, _, has := node.getAllState(1, 0, false)
+	require.True(t, has)
+	parts.FallBackToOriginals()
+
+	originalIndex := 0
+	parityIndex := int(ps.Total())
+	advertise := func(index int) {
+		node.handleHaves(advertiser.self, &proptypes.HaveParts{
+			Height: 1,
+			Round:  0,
+			Parts:  []proptypes.PartMetaData{{Index: uint32(index), Hash: compactBlock.PartsHashes[index]}},
+		})
+	}
+
+	// haves are handled in order, so once the original is requested the
+	// parity have before it was handled too.
+	advertise(parityIndex)
+	advertise(originalIndex)
+
+	peer := node.getPeer(advertiser.self)
+	require.Eventually(t, func() bool {
+		return peer.Requested(1, 0, uint32(originalIndex))
+	}, 2*time.Second, 10*time.Millisecond, "the original part was never requested")
+	require.False(t, peer.Requested(1, 0, uint32(parityIndex)), "the parity part must not be requested")
+}
+
 // TestMempoolRecoveryServesParkedWants checks that a want parked for a part
 // is served when that part is later rebuilt from the mempool.
 func TestMempoolRecoveryServesParkedWants(t *testing.T) {

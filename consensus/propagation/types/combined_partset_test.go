@@ -221,6 +221,8 @@ func TestFallBackToOriginals(t *testing.T) {
 		require.False(t, cps.HasPart(index), "parity %d", index)
 	}
 	require.Equal(t, []int{lastOriginal}, cps.MissingOriginal().GetTrueIndices())
+	require.True(t, cps.TakesPart(uint32(lastOriginal)))
+	require.False(t, cps.TakesPart(uint32(total)), "parity parts are not taken")
 
 	// parity parts are no longer taken.
 	parityIndex := total + 1

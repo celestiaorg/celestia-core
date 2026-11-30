@@ -191,6 +191,11 @@ func (blockProp *Reactor) requestFromPeer(ps *PeerState) {
 					continue
 				}
 
+				// don't request a parity part that would be dropped on arrival
+				if !parts.TakesPart(have.index) {
+					continue
+				}
+
 				// don't request a part that has already hit the request limit
 				if fullReqs.GetIndex(int(have.index)) {
 					continue
@@ -552,7 +557,7 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 		return
 	}
 	// catchup entries hold no parity set to add to.
-	if part.Index >= parts.Original().Total() && parts.Parity().Total() == 0 {
+	if !parts.TakesPart(part.Index) {
 		return
 	}
 
