@@ -12,7 +12,7 @@ Proposed
 
 Today, celestia-core limits peer traffic one connection at a time and one reactor at a time. Nothing limits the node as a whole.
 
-- **Sending.** Each channel's send queue is capped by the number of messages, not by their size. The node reads a response from disk and encodes it before it checks whether the queue has room.
+- **Sending.** Each channel's send queue is capped by the number of messages. A few channels also have a byte cap (#3836), but every cap is local to one channel on one connection. The node still reads a response from disk and encodes it before it checks whether the queue has room.
 - **Rate.** Each connection has its own send and receive rate. The app sets this rate to 200 MiB/s so that 32 MiB blocks spread within the block time.
 - **Receiving.** Each reactor has one queue, shared by all peers. When the queue is full, every peer waits.
 - **Admission.** There are 40 inbound and 10 outbound slots. Inbound peers are never evicted. Bans are tied to node IDs.
@@ -82,7 +82,7 @@ Each reservation counts against three limits:
 
 **Live block parts use the ledger too.**
 
-- For known peers and peers we dialled, the ledger only counts and never refuses. So it cannot slow down block propagation between configured nodes.
+- For known peers and peers we dialled, live parts skip the rate limits, so the ledger cannot slow down block propagation between configured nodes. They still count against `W_conn`: if such a peer's queue is full, the part waits, and a peer that stays stuck is closed by the stall check (C).
 - Unknown peers get about one block's worth of parts per host and height, and at most `K_live` blocks' worth per height across the whole node. `K_live` is set so that this only kicks in when the network card is already full.
 
 ### B. Per-peer intake
@@ -92,7 +92,8 @@ Each reservation counts against three limits:
 - Receiving never blocks. When a peer's queue is full, that peer's newest message is dropped before it is decoded.
 - Every message records when it arrived. Messages from a peer that has left are discarded.
 - In blocksync and statesync, the worker skips a peer that already has as much reserved as it is allowed. This follows Bitcoin's rule without stopping reads on the connection.
-- The consensus reactor's shared queue gets the same per-peer shape.
+- The consensus reactor's shared queue gets the same per-peer shape, with one difference. A consensus sender marks a vote as delivered once it is queued and does not send it again in that round, so a dropped vote would be lost. Consensus messages are therefore never dropped. Their per-peer queue is sized from protocol limits (validators × rounds kept), and a peer that overflows it is disconnected with a neutral reason, which resets the gossip state on both sides.
+- Other reactors already recover from a dropped message: propagation re-requests missing parts, blocksync and statesync retry on timeout, evidence is re-sent periodically, and mempool gossip is best effort.
 
 ### C. Stall close
 
@@ -116,7 +117,7 @@ Serve no more than the peer asked for and could need. Accept only responses to r
 
 ### Settings
 
-There are about eight settings: `W_conn`, `R_bulk`, `R_anon`, `K_live`, the disk-read cap, `T`, the intake size per peer, and the per-host cap. The node computes each one at startup from consensus parameters (block size, block time, number of validators) and one operator setting, the upload bandwidth. If the memory needed does not fit, the node refuses to start.
+There are about eight settings: `W_conn`, `R_bulk`, `R_anon`, `K_live`, the disk-read cap, `T`, the intake size per peer, and the per-host cap. The node computes each one from consensus parameters (block size, block time, number of validators) and one operator setting, the upload bandwidth. It computes them at startup and again whenever a committed block changes those parameters or the validator set. Limits never drop below what honest traffic needs. If a change no longer fits the memory budget, the node accepts fewer unknown inbound peers and raises an alert; it never refuses honest traffic. At startup, a config whose memory needs do not fit refuses to start.
 
 ### MConnection changes
 
