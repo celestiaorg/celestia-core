@@ -191,6 +191,11 @@ func (blockProp *Reactor) requestFromPeer(ps *PeerState) {
 					continue
 				}
 
+				// don't request a parity part that would be dropped on arrival
+				if !parts.TakesPart(have.index) {
+					continue
+				}
+
 				// don't request a part that has already hit the request limit
 				if fullReqs.GetIndex(int(have.index)) {
 					continue
@@ -542,6 +547,11 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 	if parts.HasPart(int(part.Index)) || parts.IsComplete() {
 		return
 	}
+	// a set without parity, like one that fell back to originals, takes no
+	// parity parts.
+	if !parts.TakesPart(part.Index) {
+		return
+	}
 
 	// todo: add these defensive checks in a better way
 	if cb == nil {
@@ -623,7 +633,12 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 
 		err := parts.Decode()
 		if err != nil {
-			blockProp.Logger.Error("failed to decode parts", "peer", peer, "height", part.Height, "round", part.Round, "error", err)
+			// the parity data or the last part length that the proposer signed is
+			// wrong, so the parity parts are useless. Without this, the parity
+			// parts keep counting as progress and the missing originals are never
+			// requested.
+			blockProp.Logger.Error("failed to decode parts, falling back to requesting originals", "peer", peer, "height", part.Height, "round", part.Round, "error", err)
+			parts.FallBackToOriginals()
 			return
 		}
 

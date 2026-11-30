@@ -120,6 +120,28 @@ func (cps *CombinedPartSet) CanDecode() bool {
 		!cps.catchup
 }
 
+// FallBackToOriginals drops the parity parts and disables decoding. Call it
+// after a failed decode, so the set only counts and accepts original parts.
+func (cps *CombinedPartSet) FallBackToOriginals() {
+	cps.mtx.Lock()
+	defer cps.mtx.Unlock()
+	originalTotal := int(cps.original.Total())
+	for index := originalTotal; index < cps.totalMap.Size(); index++ {
+		cps.totalMap.SetIndex(index, false)
+	}
+	cps.parity = &types.PartSet{}
+	cps.catchup = true
+}
+
+// TakesPart reports whether the set can store the part at the given index. A
+// set without parity only takes original parts.
+func (cps *CombinedPartSet) TakesPart(index uint32) bool {
+	cps.mtx.Lock()
+	defer cps.mtx.Unlock()
+	isOriginal := index < cps.original.Total()
+	return isOriginal || cps.parity.Total() > 0
+}
+
 func (cps *CombinedPartSet) Decode() error {
 	cps.mtx.Lock()
 	defer cps.mtx.Unlock()
@@ -150,6 +172,12 @@ func (cps *CombinedPartSet) AddPart(part *RecoveryPart, proof merkle.Proof) (boo
 			cps.totalMap.SetIndex(int(part.Index), true)
 		}
 		return added, err
+	}
+
+	// a set without parity, like one that fell back to originals, takes no
+	// parity parts.
+	if cps.parity.Total() == 0 {
+		return false, nil
 	}
 
 	// Adjust the index to be relative to the parity set.
