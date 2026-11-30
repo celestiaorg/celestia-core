@@ -256,8 +256,13 @@ func NewCLI() *CLI {
 
 	cli.root.AddCommand(&cobra.Command{
 		Use:   "logs",
-		Short: "Shows the testnet logs",
+		Short: "Shows the testnet container states and logs",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// The states show a container that exited or never started, which
+			// its logs alone do not.
+			if err := docker.ExecComposeVerbose(context.Background(), cli.testnet.Dir, "ps", "--all"); err != nil {
+				return err
+			}
 			return docker.ExecComposeVerbose(context.Background(), cli.testnet.Dir, "logs")
 		},
 	})
