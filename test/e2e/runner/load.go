@@ -18,6 +18,11 @@ import (
 
 const workerPoolSize = 16
 
+// loadRequestTimeout bounds one broadcast request. Without it, a request whose
+// reply is lost (the partition perturbation drops all packets of a node) blocks
+// the worker of that node for good, and the load stalls on a healthy network.
+var loadRequestTimeout = 5 * time.Second
+
 // Load generates transactions against the network until the given context is
 // canceled.
 func Load(ctx context.Context, testnet *e2e.Testnet) error {
@@ -147,7 +152,10 @@ func loadProcess(ctx context.Context, txCh <-chan types.Tx, chSuccess chan<- str
 				continue
 			}
 		}
-		if _, err = client.BroadcastTxSync(ctx, tx); err != nil {
+		reqCtx, cancel := context.WithTimeout(ctx, loadRequestTimeout)
+		_, err = client.BroadcastTxSync(reqCtx, tx)
+		cancel()
+		if err != nil {
 			continue
 		}
 		chSuccess <- s
