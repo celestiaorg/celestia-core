@@ -1935,3 +1935,26 @@ func TestPausedCreditKeepsHeldRate(t *testing.T) {
 	require.Zero(t, fresh.HeldRate())
 	require.WithinDuration(t, time.Now(), fresh.LastCredit(), time.Second)
 }
+
+// TestUnservedStrikeOncePerAsk asserts that claims at two entries expiring unserved in one
+// scan count as one unserved expiry, and that a claim asked after it is a second.
+func TestUnservedStrikeOncePerAsk(t *testing.T) {
+	f := newClaimFixture(t, 1, 16, 0, 1, 2, 3)
+	next := f.height + 1
+	addCatchupEntry(f.r, next, 0, f.parts.Header())
+	ps, total := f.ps(0), 2*int(f.parts.Total())
+	ps.AddRequests(f.height, 0, createBitArray(total, []int{0, 1}))
+	ps.AddRequests(next, 0, createBitArray(total, []int{0, 1}))
+	setHeldRate(ps, 40, 10*time.Second)
+	f.age(0, f.height, 3*f.r.catchupTimeout)
+	f.age(0, next, 3*f.r.catchupTimeout)
+	f.r.scan()
+	require.False(t, ps.Claim(f.height, 0).expired.IsEmpty(), "both claims expired")
+	require.False(t, ps.Claim(next, 0).expired.IsEmpty())
+	require.Equal(t, 40, ps.HeldRate(), "one scan's expiries are one strike")
+
+	ps.AddRequests(next, 0, createBitArray(total, []int{2}))
+	f.age(0, next, 3*f.r.catchupTimeout)
+	f.r.scan()
+	require.Zero(t, ps.HeldRate(), "a claim asked after it is a second")
+}

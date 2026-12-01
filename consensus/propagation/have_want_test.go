@@ -274,6 +274,9 @@ func ageRequests(ps *PeerState, height int64, round int32, d time.Duration) {
 	if ps.lastCreditAt.After(time.Now().Add(-d)) {
 		ps.lastCreditAt = time.Now().Add(-d) // and the peer silent for d
 	}
+	if ps.strikeAt.After(time.Now().Add(-d)) {
+		ps.strikeAt = ps.strikeAt.Add(-d) // still before the aged ask
+	}
 	for i := range ps.credits {
 		if ps.credits[i].at.After(time.Now().Add(-d)) {
 			ps.credits[i].at = time.Now().Add(-d)

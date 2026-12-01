@@ -98,8 +98,10 @@ type PeerState struct {
 	lastCreditAt time.Time
 	credits      [rateSamples]credit
 	nCredits     int
-	// unserved counts the catch-up claims that expired unserved since the last credit.
+	// unserved counts the catch-up claims that expired unserved since the last credit, and
+	// strikeAt is when the last of them was counted.
 	unserved int
+	strikeAt time.Time
 }
 
 type partData struct {
@@ -951,8 +953,10 @@ func (d *PeerState) ExpireClaim(height int64, round int32, clock time.Time, mark
 		rdata.refused = refused
 	}
 	// unserved: the peer sent no requested part anywhere since. The second such expiry in a
-	// row voids its rate; one alone may be a lost want.
-	if mark && !d.lastCreditAt.After(clock) {
+	// row voids its rate; one alone may be a lost want. Claims asked before the last counted
+	// expiry count with it, as one scan expires them together.
+	if mark && !d.lastCreditAt.After(clock) && rdata.requestedAt.After(d.strikeAt) {
+		d.strikeAt = time.Now()
 		if d.unserved++; d.unserved >= 2 {
 			d.nCredits = 0
 		}
