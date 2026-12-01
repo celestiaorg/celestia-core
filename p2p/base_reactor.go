@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/cometbft/cometbft/internal/codec"
 	"github.com/cometbft/cometbft/libs/trace"
 
 	"github.com/cometbft/cometbft/libs/service"
@@ -296,6 +297,21 @@ func (br *BaseReactor) queueUnprocessedEnvelopeBlocking(e UnprocessedEnvelope) {
 	case <-br.ctx.Done():
 	case br.incoming <- res:
 		queued = true
+		br.drainIfStopped()
+	}
+}
+
+// drainIfStopped releases what is left in the incoming queue if the reactor
+// stopped while a message was being queued: the processor may have drained
+// the queue and exited before the message reached it.
+func (br *BaseReactor) drainIfStopped() {
+	if br.recvMemory == nil {
+		return
+	}
+	select {
+	case <-br.ctx.Done():
+		drainIncoming(br.incoming)
+	default:
 	}
 }
 
@@ -348,6 +364,7 @@ func (br *BaseReactor) TryQueueUnprocessedEnvelope(e UnprocessedEnvelope) {
 	case <-br.ctx.Done():
 	case br.incoming <- res:
 		queued = true
+		br.drainIfStopped()
 	default:
 	}
 }
@@ -378,6 +395,7 @@ func (br *BaseReactor) TryQueueEnvelope(e UnprocessedEnvelope) (bool, error) {
 		return false, nil
 	case br.incoming <- decoded:
 		queued = true
+		br.drainIfStopped()
 		return true, nil
 	default:
 		return false, nil
@@ -419,7 +437,7 @@ func (br *BaseReactor) unmarshalEnvelope(e UnprocessedEnvelope, reservation *Rec
 	}
 	if reservation != nil && br.recvMemoryFactor > minShrinkFactor {
 		// Hold only the estimated decoded size.
-		reservation.Shrink(decodedSize(msg, reservation.Size()))
+		reservation.Shrink(codec.DecodedSize(msg, reservation.Size()))
 	}
 	res.Msg = msg
 	res.reservation = reservation

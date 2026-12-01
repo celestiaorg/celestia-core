@@ -1,4 +1,4 @@
-package p2p
+package codec
 
 import (
 	"math"
@@ -58,7 +58,7 @@ func TestDecodedSizeTracksRetainedHeap(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			msg, heap := retained(t, tc.root, tc.wire, tc.n)
-			est := decodedSize(msg, math.MaxInt64)
+			est := DecodedSize(msg, math.MaxInt64)
 			if heap > 4096 {
 				require.GreaterOrEqual(t, float64(est), 0.8*float64(heap), "underestimate")
 				require.LessOrEqual(t, float64(est), 2*float64(heap), "overestimate")
@@ -68,7 +68,7 @@ func TestDecodedSizeTracksRetainedHeap(t *testing.T) {
 }
 
 func TestDecodedSizeStopsAtLimit(t *testing.T) {
-	require.Equal(t, int64(1000), decodedSize(signedCommit(1000), 1000))
+	require.Equal(t, int64(1000), DecodedSize(signedCommit(1000), 1000))
 }
 
 func signedCommit(n int) *cmtproto.Commit {

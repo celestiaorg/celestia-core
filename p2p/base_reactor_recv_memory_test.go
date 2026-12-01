@@ -20,6 +20,8 @@ type recvMemoryReactor struct {
 	unblock   chan struct{}
 	received  chan struct{}
 	prechecks atomic.Int32
+	// onPrecheck, if set, runs while a message is being decoded.
+	onPrecheck func()
 }
 
 func newRecvMemoryReactor(t *testing.T, perPeer, total int64, opts ...ReactorOptions) *recvMemoryReactor {
@@ -46,6 +48,9 @@ func (r *recvMemoryReactor) GetChannels() []*conn.ChannelDescriptor {
 		MessageType:         &p2pproto.PexAddrs{},
 		RecvMessagePrecheck: func(b []byte) error {
 			r.prechecks.Add(1)
+			if r.onPrecheck != nil {
+				r.onPrecheck()
+			}
 			if len(b) > 0 && b[len(b)-1] == 'R' {
 				return errors.New("rejected")
 			}
@@ -154,6 +159,33 @@ func TestBaseReactorRecvMemoryStopReleasesEverything(t *testing.T) {
 	requireDone(t, waiting, true)
 	close(r.unblock)
 	require.Eventually(t, func() bool { return r.recvMemory.Used() == 0 }, time.Second, 5*time.Millisecond)
+}
+
+func TestBaseReactorRecvMemoryReleasesMessagesQueuedAfterStop(t *testing.T) {
+	for name, queue := range map[string]func(*recvMemoryReactor, UnprocessedEnvelope){
+		"blocking": func(r *recvMemoryReactor, e UnprocessedEnvelope) { r.QueueUnprocessedEnvelope(e) },
+		"try":      func(r *recvMemoryReactor, e UnprocessedEnvelope) { r.TryQueueUnprocessedEnvelope(e) },
+		"try envelope": func(r *recvMemoryReactor, e UnprocessedEnvelope) {
+			_, err := r.TryQueueEnvelope(e)
+			require.NoError(t, err)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Once stopped, the final select may either queue the message
+			// or give up, so repeat to cover the queued case.
+			for i := 0; i < 50; i++ {
+				r := newRecvMemoryReactor(t, 10_000, 10_000)
+				r.onPrecheck = func() {
+					require.NoError(t, r.Stop())
+					// Let the processor drain the queue and exit first.
+					time.Sleep(time.Millisecond)
+				}
+				queue(r, UnprocessedEnvelope{Src: newRecvMemoryPeer(), Message: addrs(t, 100, 'x'), ChannelID: recvMemoryChannel})
+				require.Zero(t, r.recvMemory.Used())
+				require.Empty(t, r.incoming)
+			}
+		})
+	}
 }
 
 // quitPeer is a test peer whose Quit channel the test closes.

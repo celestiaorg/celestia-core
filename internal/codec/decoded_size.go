@@ -1,4 +1,4 @@
-package p2p
+package codec
 
 import (
 	"reflect"
@@ -9,10 +9,10 @@ import (
 // allocation.
 const allocOverhead = 16
 
-// decodedSize estimates the heap bytes reachable from a decoded message. It
+// DecodedSize estimates the heap bytes reachable from a decoded message. It
 // stops as soon as the estimate exceeds limit and then returns limit, so its
 // cost is bounded by what the caller already reserved.
-func decodedSize(msg any, limit int64) int64 {
+func DecodedSize(msg any, limit int64) int64 {
 	w := sizeWalker{limit: limit}
 	v := reflect.ValueOf(msg)
 	if v.Kind() == reflect.Ptr && !v.IsNil() {
