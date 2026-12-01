@@ -185,7 +185,7 @@ func TestExpireRequestsCountsFromLastPart(t *testing.T) {
 	ps.AddRequests(1, 0, createBitArray(4, []int{1, 2}))
 	ps.state[1][0].requestedAt = time.Now().Add(-time.Hour)
 
-	ps.ReceivedPart(1, 0, 1)
+	ps.ReceivedPart(1, 0, 1, time.Time{})
 	got, has := ps.OutstandingRequests(1, 0)
 	require.True(t, has, "a peer still sending keeps its requests")
 	require.Equal(t, []int{2}, got.GetTrueIndices(), "a received part is not outstanding")

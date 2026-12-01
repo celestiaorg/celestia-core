@@ -264,7 +264,8 @@ func TestMultipleRequestsPerPart(t *testing.T) {
 	assert.True(t, haves.GetIndex(0))
 }
 
-// ageRequests moves the peer's last request and last received part back by d.
+// ageRequests moves the peer's last request and last received part back by d, and its
+// credited parts at least as far.
 func ageRequests(ps *PeerState, height int64, round int32, d time.Duration) {
 	ps.mtx.Lock()
 	defer ps.mtx.Unlock()
@@ -272,6 +273,11 @@ func ageRequests(ps *PeerState, height int64, round int32, d time.Duration) {
 	ps.state[height][round].lastPartAt = time.Now().Add(-d)
 	if ps.lastCreditAt.After(time.Now().Add(-d)) {
 		ps.lastCreditAt = time.Now().Add(-d) // and the peer silent for d
+	}
+	for i := range ps.credits {
+		if ps.credits[i].at.After(time.Now().Add(-d)) {
+			ps.credits[i].at = time.Now().Add(-d)
+		}
 	}
 }
 

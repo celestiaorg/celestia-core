@@ -1047,6 +1047,9 @@ func TestCachedCompactBlockRetryAsksOnlyMissing(t *testing.T) {
 		_, err := entry.block.AddOriginalPart(parts.GetPart(i))
 		require.NoError(t, err)
 	}
+	for _, rp := range peers {
+		setRate(r.getPeer(rp.ID()), 100)
+	}
 	r.pmtx.Lock()
 	entry.catchup = true
 	r.pmtx.Unlock()

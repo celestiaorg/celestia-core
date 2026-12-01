@@ -52,9 +52,10 @@ const (
 	// RetryScanInterval is how often unfinished entries expire and claim requests.
 	RetryScanInterval = 250 * time.Millisecond
 
-	// RetryWindow is the most catch-up parts asked of one peer per entry, 4 MiB of 64 KiB
-	// parts.
-	RetryWindow = 64
+	// RetryWindowMin and RetryWindowMax clamp the catch-up parts asked of one peer per
+	// entry to one second of its rate, 2 to 16 MiB of 64 KiB parts.
+	RetryWindowMin = 32
+	RetryWindowMax = 256
 
 	// RetryClaimants is the most peers holding requests at one catch-up entry.
 	RetryClaimants = 1
@@ -98,14 +99,15 @@ type Reactor struct {
 	// requestTimeout and catchupTimeout are how long tip and catch-up requests to a peer
 	// stay outstanding while it sends no requested part.
 	requestTimeout, catchupTimeout time.Duration
-	// window and claimants bound the catch-up requests per peer and entry.
-	window, claimants int
+	// windowMin, windowMax and claimants bound the catch-up requests per peer and entry.
+	windowMin, windowMax, claimants int
 	// claimMtx serializes choosing unclaimed parts with sending their wants.
 	claimMtx sync.Mutex
 	// tipHandoff hands an idle tip entry nobody is asked for to the claim pass; tests turn it off.
 	tipHandoff atomic.Bool
-	// lastScan is when the last scan ended, in Unix nanoseconds, or zero.
-	lastScan atomic.Int64
+	// lastScan is when the last scan ended, and stallEnd when the last one skipping expiry
+	// after a stall ran, in Unix nanoseconds, or zero.
+	lastScan, stallEnd atomic.Int64
 
 	// mempool access to read the transactions by hash from the mempool
 	// and eventually remove it.
@@ -160,7 +162,8 @@ func NewReactor(
 		storedPartsBudget: newTokenBucket(StoredPartsPerSecond, float64(types.MaxBlockPartsCount)),
 		requestTimeout:    RequestTimeout,
 		catchupTimeout:    CatchupRequestTimeout,
-		window:            RetryWindow,
+		windowMin:         RetryWindowMin,
+		windowMax:         RetryWindowMax,
 		claimants:         RetryClaimants,
 	}
 	reactor.tipHandoff.Store(true)

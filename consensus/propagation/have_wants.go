@@ -933,7 +933,7 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 		return
 	}
 	if p != nil {
-		p.ReceivedPart(part.Height, part.Round, part.Index)
+		p.ReceivedPart(part.Height, part.Round, part.Index, blockProp.busyFrom())
 	}
 
 	// tell the other peers we have the pushed part, so they can request it.
@@ -1014,7 +1014,7 @@ func (blockProp *Reactor) creditCopy(p *PeerState, cb *proptypes.CompactBlock, p
 	}
 	held, ok := parts.GetPart(part.Index)
 	if ok && bytes.Equal(held.Bytes, part.Data) || !ok && provenBy(cb, part) {
-		p.ReceivedPart(part.Height, part.Round, part.Index)
+		p.ReceivedPart(part.Height, part.Round, part.Index, blockProp.busyFrom())
 	}
 }
 

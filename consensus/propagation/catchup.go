@@ -53,6 +53,8 @@ func (blockProp *Reactor) scan() {
 				blockProp.expireRequests(peer, prop.compactBlock.Proposal.Height, prop.compactBlock.Proposal.Round, credits)
 			}
 		}
+	} else {
+		blockProp.stallEnd.Store(time.Now().UnixNano())
 	}
 	blockProp.claimMtx.Lock()
 	defer blockProp.claimMtx.Unlock()
@@ -64,6 +66,15 @@ func (blockProp *Reactor) scan() {
 func (blockProp *Reactor) stalled() bool {
 	last := blockProp.lastScan.Load()
 	return last != 0 && time.Since(time.Unix(0, last)) > blockProp.requestTimeout
+}
+
+// busyFrom returns the earliest a peer's busy time may start: the end of our last stall, or
+// now while the scan has not yet seen one, so a peer is not charged for our own pause.
+func (blockProp *Reactor) busyFrom() time.Time {
+	if blockProp.stalled() {
+		return time.Now()
+	}
+	return time.Unix(0, blockProp.stallEnd.Load())
 }
 
 // isCurrentTip reports whether prop is the entry at the current height and round and
@@ -208,7 +219,7 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 }
 
 // candidates returns the peers at or above the entry's height, without the ones refused
-// there unless all are, existing claimants first, the others in random order.
+// there unless all are, existing claimants first, then the others by held rate, fastest first.
 func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 	var eligible, accepted []*PeerState
 	for _, peer := range shuffle(append([]*PeerState(nil), peers...)) {
@@ -223,10 +234,26 @@ func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 	if len(accepted) == 0 {
 		accepted = eligible
 	}
+	rates := make(map[*PeerState]int, len(accepted))
+	for _, peer := range accepted {
+		rates[peer] = peer.HeldRate()
+	}
 	sort.SliceStable(accepted, func(i, j int) bool {
-		return ec.claims[accepted[i]].outstanding() > 0 && ec.claims[accepted[j]].outstanding() == 0
+		a, b := ec.claims[accepted[i]].outstanding() > 0, ec.claims[accepted[j]].outstanding() > 0
+		return a && !b || !a && !b && rates[accepted[i]] > rates[accepted[j]]
 	})
 	return accepted
+}
+
+// heldRate returns the peer's held rate up to windowMax, as its window reads it.
+func (blockProp *Reactor) heldRate(peer *PeerState) int {
+	return min(peer.HeldRate(), blockProp.windowMax)
+}
+
+// window returns how many catch-up parts one peer may have outstanding at an entry: one
+// second of its held rate, clamped to the reactor's window bounds.
+func (blockProp *Reactor) window(peer *PeerState) int {
+	return max(blockProp.heldRate(peer), blockProp.windowMin)
 }
 
 // claimPass asks peers for the unclaimed parts of the catch-up entries, in order. An entry
@@ -267,12 +294,12 @@ func (ec *entryClaims) expiredAtAll(cands []*PeerState) *bits.BitArray {
 	return all
 }
 
-// claimFor asks peer for the lowest unclaimed parts of the entry, up to the window, once half
+// claimFor asks peer for the lowest unclaimed parts of the entry, up to its window, once half
 // its window there arrived; a new claimant only if newClaimant and the entry has room. Parts
 // expired at the peer only if in expiredAll.
 func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll *bits.BitArray, newClaimant bool) {
 	c := ec.claims[peer]
-	outstanding, window := c.outstanding(), blockProp.window
+	outstanding, window := c.outstanding(), blockProp.window(peer)
 	if outstanding > window/2 {
 		return
 	}
@@ -353,7 +380,7 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 		return
 	}
 	c := peer.Claim(height, round)
-	if c.refused || c.outstanding() == 0 || c.outstanding() > blockProp.window/2 {
+	if c.refused || c.outstanding() == 0 || c.outstanding() > blockProp.window(peer)/2 {
 		return
 	}
 	blockProp.claimMtx.Lock()

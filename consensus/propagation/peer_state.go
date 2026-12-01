@@ -42,6 +42,9 @@ const (
 	// MaxServesPerPart is how many times one part of a cached proposal is
 	// sent to one peer. It is above one so that honest retries still work.
 	MaxServesPerPart = 3
+
+	// rateSamples is how many of a peer's last credited parts its rate is measured over.
+	rateSamples = 32
 )
 
 type request struct {
@@ -87,13 +90,23 @@ type PeerState struct {
 	// function. Limited to MaxUnverifiedProposals entries, keeping lowest heights.
 	unverifiedProposals map[int64]*proptypes.CompactBlock
 
-	// lastCreditAt is when the peer last sent a requested part at any entry.
+	// lastCreditAt is when the peer last sent a requested part at any entry, and credits the
+	// last rateSamples of those parts, the nth at credits[n%rateSamples], of nCredits.
 	lastCreditAt time.Time
+	credits      [rateSamples]credit
+	nCredits     int
 }
 
 type partData struct {
 	height int64
 	round  int32
+}
+
+// credit is a requested part the peer sent at, busy for the time since the later of its
+// entry's last ask and the peer's previous credited part.
+type credit struct {
+	at   time.Time
+	busy time.Duration
 }
 
 // newPeerState initializes and returns a new PeerState. This should be
@@ -867,6 +880,23 @@ func (d *PeerState) LastCredit() time.Time {
 	return d.lastCreditAt
 }
 
+// HeldRate returns the parts per second the peer sends while serving us: its last rateSamples
+// credited parts over the time they kept it busy, however long ago, and at most its credits.
+func (d *PeerState) HeldRate() int {
+	d.mtx.RLock()
+	defer d.mtx.RUnlock()
+	n := min(d.nCredits, rateSamples)
+	if n == 0 {
+		return 0
+	}
+	var busy time.Duration
+	for _, c := range d.credits[:n] {
+		busy += c.busy
+	}
+	// the parts of one read share a gap, so a burst reads no more than the parts it delivered.
+	return min(int(float64(n)/max(busy, time.Millisecond).Seconds()), d.nCredits)
+}
+
 // ExpireClaim clears the requests at height and round unless they were refreshed after
 // clock, and returns them, or nil. With mark, they are remembered as expired here and
 // refused records whether the peer sent parts at another entry meanwhile.
@@ -943,9 +973,9 @@ func (d *PeerState) OutstandingRequests(height int64, round int32) (*bits.BitArr
 }
 
 // ReceivedPart records a part the peer sent for any request, even an expired one. The
-// first copy of each part keeps its other requests outstanding and clears refused there.
-// Requests cleared on expiry stay cleared.
-func (d *PeerState) ReceivedPart(height int64, round int32, index uint32) {
+// first copy of each part keeps its other requests outstanding, clears refused there and
+// counts toward its rate, busy from at the earliest. Requests cleared on expiry stay cleared.
+func (d *PeerState) ReceivedPart(height int64, round int32, index uint32, from time.Time) {
 	d.mtx.Lock()
 	defer d.mtx.Unlock()
 	rdata := d.state[height][round]
@@ -958,5 +988,22 @@ func (d *PeerState) ReceivedPart(height int64, round int32, index uint32) {
 	}
 	rdata.credited.SetIndex(int(index), true)
 	now := time.Now()
-	rdata.lastPartAt, rdata.refused, d.lastCreditAt = now, false, now
+	rdata.lastPartAt, rdata.refused = now, false
+	d.creditLocked(now, rdata.requestedAt, from)
+}
+
+// creditLocked records a credited part at now, of an entry last asked at askedAt, toward the
+// peer's rate, busy since the latest of askedAt, from and its last credit. The caller must
+// hold mtx.
+func (d *PeerState) creditLocked(now, askedAt, from time.Time) {
+	since := d.lastCreditAt
+	if askedAt.After(since) {
+		since = askedAt
+	}
+	if from.After(since) {
+		since = from
+	}
+	d.credits[d.nCredits%rateSamples] = credit{at: now, busy: now.Sub(since)}
+	d.nCredits++
+	d.lastCreditAt = now
 }

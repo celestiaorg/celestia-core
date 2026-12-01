@@ -31,7 +31,7 @@ func newClaimFixture(t *testing.T, peers, window int, missing ...int) *claimFixt
 	stopSwitchesOnCleanup(t, switches)
 	r := reactors[0]
 	r.ticker.Stop()
-	r.window, r.claimants = window, max(peers, 1)
+	r.windowMin, r.windowMax, r.claimants = window, window, max(peers, 1)
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
 	prop, parts, _, _ := createTestProposal(t, sm, pv, 1, 0, 2, 1000000)
@@ -90,6 +90,34 @@ func (f *claimFixture) age(peer int, height int64, d time.Duration) {
 	ageRequests(f.ps(peer), height, 0, d)
 }
 
+// setRate makes n both the peer's rate and its held rate, see fillRate.
+func setRate(ps *PeerState, n int) {
+	ps.mtx.Lock()
+	defer ps.mtx.Unlock()
+	fillRate(ps, n, time.Now())
+}
+
+// fillRate replaces the peer's credited parts by rateSamples, or n if fewer, each 1/n s after
+// the one before, the last at last, as if it had sent n. The caller must hold mtx.
+func fillRate(ps *PeerState, n int, last time.Time) {
+	ps.nCredits = 0
+	if n == 0 {
+		return
+	}
+	gap := time.Second / time.Duration(n)
+	for i := range min(n, rateSamples) {
+		ps.credits[i] = credit{at: last.Add(-time.Duration(min(n, rateSamples)-1-i) * gap), busy: gap}
+	}
+	ps.nCredits = n
+}
+
+// creditAt credits the peer for a part of an entry asked at askedAt, sent at at.
+func creditAt(ps *PeerState, askedAt, at time.Time) {
+	ps.mtx.Lock()
+	defer ps.mtx.Unlock()
+	ps.creditLocked(at, askedAt, time.Time{})
+}
+
 func requireDisjoint(t *testing.T, a, b []int) {
 	t.Helper()
 	for _, x := range a {
@@ -135,10 +163,11 @@ func TestClaimantsHoldDisjointSlices(t *testing.T) {
 	require.Len(t, all, 16)
 }
 
-// TestCatchupDefaults asserts the shipped catch-up bounds: windows of 64 parts, one
-// claimant and a 2 s claim timeout.
+// TestCatchupDefaults asserts the shipped catch-up bounds: adaptive windows of 32 to 256
+// parts, 8 claimants and a 2 s claim timeout.
 func TestCatchupDefaults(t *testing.T) {
-	require.Equal(t, 64, RetryWindow)
+	require.Equal(t, 32, RetryWindowMin)
+	require.Equal(t, 256, RetryWindowMax)
 	require.Equal(t, 1, RetryClaimants)
 	require.Equal(t, 2*time.Second, CatchupRequestTimeout)
 }
@@ -158,6 +187,34 @@ func TestRefillAtHalfWindow(t *testing.T) {
 	f.deliver(0, 1)
 	require.Eventually(t, func() bool { return f.peers[0].sentWants() == 2 }, time.Second, 5*time.Millisecond)
 	require.Equal(t, []int{2, 3, 4, 5}, f.asked(0, f.height))
+}
+
+// TestAdaptiveWindowFollowsRate asserts that the window is one second of the peer's
+// credited rate, clamped to the window bounds.
+func TestAdaptiveWindowFollowsRate(t *testing.T) {
+	f := newClaimFixture(t, 3, 4)
+	f.r.windowMin, f.r.windowMax = 4, 8
+	setRate(f.ps(0), 6)
+	setRate(f.ps(1), 100)
+	require.Equal(t, 6, f.r.window(f.ps(0)))
+	require.Equal(t, 8, f.r.window(f.ps(1)), "capped at the maximum")
+	require.Equal(t, 4, f.r.window(f.ps(2)), "an unmeasured peer starts at the minimum")
+
+	// the rate is of the time the peer was busy: idle before an ask does not count.
+	ps, asked := f.ps(2), time.Now().Add(-time.Minute)
+	for i := 1; i <= 7; i++ {
+		creditAt(ps, asked, asked.Add(time.Duration(i)*time.Second/7))
+	}
+	require.Equal(t, 7, f.r.window(ps), "7 parts over the second after the ask")
+	asked = time.Now().Add(-10 * time.Second)
+	creditAt(ps, asked, asked.Add(time.Second/7))
+	require.Equal(t, 7, f.r.window(ps), "a part 50 s later, 1/7 s after its ask")
+
+	f.r.claimants = 1
+	f.ps(1).SetConsensusPeerState(&MockPeerStateEditor{height: 0})
+	f.ps(2).SetConsensusPeerState(&MockPeerStateEditor{height: 0})
+	f.r.retryWants()
+	require.Len(t, f.asked(0, f.height), 6)
 }
 
 // TestSortedUnfinishedAscending asserts that the scan visits entries by ascending height,
@@ -189,7 +246,8 @@ func TestHigherEntryWaitsForLowerClaims(t *testing.T) {
 	require.Equal(t, []int{0, 1, 2, 3}, f.asked(0, f.height))
 	require.Empty(t, f.asked(0, next), "the lower entry still has unclaimed parts")
 
-	f.r.window = 64
+	f.r.windowMin, f.r.windowMax = 64, 64
+	setRate(f.ps(0), 100) // a backlog above both entries
 	f.r.retryWants()
 	require.Len(t, f.asked(0, f.height), int(f.parts.Total()))
 	require.Len(t, f.asked(0, next), int(f.parts.Total()), "the lower entry is fully claimed")
@@ -256,7 +314,7 @@ func TestRefusedOnlyWhenDeliveringElsewhere(t *testing.T) {
 	// peer 0 serves a higher entry, peer 1 delivers nothing, peer 2 delivers here.
 	busy := f.ps(0)
 	busy.AddRequests(next, 0, createBitArray(int(f.parts.Total())*2, []int{0}))
-	busy.ReceivedPart(next, 0, 0)
+	busy.ReceivedPart(next, 0, 0, time.Time{})
 	f.deliver(2, f.asked(2, f.height)[0])
 
 	silent, busyAsked := f.asked(1, f.height), f.asked(0, f.height)
@@ -378,6 +436,9 @@ func TestIdleTipHandedToClaimPass(t *testing.T) {
 	r.scan()
 	require.Empty(t, others(), "a part arrived within the timeout")
 
+	for _, rp := range peers[1:] {
+		setHeldRate(r.getPeer(rp.ID()), 20, time.Second) // a backlog above the missing parts
+	}
 	setTipProgress(r, h, round, r.requestTimeout)
 	r.scan()
 	asked := map[uint32]bool{}
@@ -486,7 +547,7 @@ func TestHavesSkipAskedParts(t *testing.T) {
 	t.Run("cached compact block", func(t *testing.T) {
 		r, peers, cb := setup(t)
 		h, round := cb.Proposal.Height, cb.Proposal.Round
-		r.claimants, r.window = 1, 4
+		r.claimants, r.windowMin, r.windowMax = 1, 4, 4
 		entry := tipEntry(r, h, round)
 		r.pmtx.Lock()
 		entry.catchup = true
@@ -525,8 +586,8 @@ func TestRefillSkipsRemovedPeer(t *testing.T) {
 	f := newClaimFixture(t, 1, 4)
 	f.r.retryWants()
 	ps := f.ps(0)
-	ps.ReceivedPart(f.height, 0, 0)
-	ps.ReceivedPart(f.height, 0, 1)
+	ps.ReceivedPart(f.height, 0, 0, time.Time{})
+	ps.ReceivedPart(f.height, 0, 1, time.Time{})
 	f.r.RemovePeer(f.peers[0], nil)
 	f.r.refill(ps, f.height, 0)
 	require.Equal(t, 1, f.peers[0].sentWants())
@@ -536,13 +597,7 @@ func TestRefillSkipsRemovedPeer(t *testing.T) {
 func credits(ps *PeerState) (time.Time, int) {
 	ps.mtx.RLock()
 	defer ps.mtx.RUnlock()
-	n := 0
-	for _, rounds := range ps.state {
-		for _, rdata := range rounds {
-			n += len(rdata.credited.GetTrueIndices())
-		}
-	}
-	return ps.lastCreditAt, n
+	return ps.lastCreditAt, ps.nCredits
 }
 
 // TestPrunedPartCreditsNothing asserts that a part asked of a peer at an entry pruned since
@@ -646,6 +701,14 @@ func TestDeliveredPartCredits(t *testing.T) {
 			}
 		}
 	})
+}
+
+// setHeldRate makes n the peer's held rate, its last part ago old, see fillRate.
+func setHeldRate(ps *PeerState, n int, ago time.Duration) {
+	ps.mtx.Lock()
+	defer ps.mtx.Unlock()
+	fillRate(ps, n, time.Now().Add(-ago))
+	ps.lastCreditAt = time.Now().Add(-ago)
 }
 
 // TestLoneClaimExpiresAtTimeout asserts that a catch-up claim expires after the timeout
@@ -763,5 +826,111 @@ func TestPartExpiredAtEveryPeerIsAskedAgain(t *testing.T) {
 		f.r.scan()
 		require.True(t, f.peers[1-asked].HasRequests(h, 0), "T=%v: then of the other peer", timeout)
 		require.False(t, f.peers[asked].HasRequests(h, 0))
+	}
+}
+
+// TestFastPeerAskedShortfallAfterSmallAsk covers a pause: a fast peer served a small ask just
+// before a pause. Its rate is of the time it was busy, not its last second's count, so on
+// resume it is asked the whole shortfall, not a trickler's share.
+func TestFastPeerAskedShortfallAfterSmallAsk(t *testing.T) {
+	missing := make([]int, 29)
+	for i := range missing {
+		missing[i] = i
+	}
+	f := newClaimFixture(t, 2, 16, missing...)
+	f.r.windowMin, f.r.windowMax = 16, 128
+	fast, trickler := f.ps(0), f.ps(1)
+	asked := time.Now().Add(-12 * time.Second)
+	for i := 1; i <= 32; i++ {
+		creditAt(fast, asked, asked.Add(time.Duration(i)*25*time.Millisecond))
+	}
+	small := asked.Add(1500 * time.Millisecond)
+	creditAt(fast, small, small.Add(25*time.Millisecond))
+	creditAt(fast, small, small.Add(50*time.Millisecond))
+	for i := 1; i <= 4; i++ {
+		creditAt(trickler, asked, asked.Add(time.Duration(i)*250*time.Millisecond))
+	}
+
+	f.r.scan()
+	require.Len(t, f.asked(0, f.height), len(missing), "the fast peer is asked the shortfall")
+	require.Empty(t, f.asked(1, f.height), "the trickler is not")
+}
+
+// TestOwnStallNotChargedToPeer covers our own pause: a fast peer asked just before our 10 s pause
+// sends its parts after the resume, read before or after the first scan. The pause is not its
+// busy time, so it still outranks a trickler reading 8/s and is asked the shortfall.
+func TestOwnStallNotChargedToPeer(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		lastScan, stalled time.Duration // ago; stalled 0: no scan since the resume
+	}{
+		{"read before the first scan", 10 * time.Second, 0},
+		{"read after the first scan", 50 * time.Millisecond, 50 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			missing := make([]int, 29)
+			for i := range missing {
+				missing[i] = i
+			}
+			f := newClaimFixture(t, 2, 16, missing...)
+			f.r.windowMin, f.r.windowMax = 16, 128
+			fast, trickler := f.ps(0), f.ps(1)
+			setHeldRate(fast, 40, 10200*time.Millisecond)
+			setHeldRate(trickler, 8, 100*time.Millisecond)
+			fast.AddRequests(f.height, 0, createBitArray(2*len(missing), []int{0, 1, 2, 3}))
+			f.age(0, f.height, 10100*time.Millisecond)
+			f.r.lastScan.Store(time.Now().Add(-tc.lastScan).UnixNano())
+			if tc.stalled > 0 {
+				f.r.stallEnd.Store(time.Now().Add(-tc.stalled).UnixNano())
+			}
+			for i := range 4 {
+				f.deliver(0, i)
+			}
+			require.Greater(t, fast.HeldRate(), 2*trickler.HeldRate())
+
+			f.r.scan()
+			require.Len(t, f.asked(0, f.height), len(missing)-4, "the fast peer is asked the shortfall")
+			require.Empty(t, f.asked(1, f.height), "the trickler is not")
+		})
+	}
+}
+
+// TestCandidatesFastestFirst asserts that an entry with room for one claimant is asked of
+// the drained peer of the highest held rate, not of a shuffled one.
+func TestCandidatesFastestFirst(t *testing.T) {
+	for range 20 {
+		f := newClaimFixture(t, 2, 16)
+		f.r.claimants = 1
+		setHeldRate(f.ps(0), 5, 1500*time.Millisecond)
+		setHeldRate(f.ps(1), 30, 1500*time.Millisecond)
+		f.r.retryWants()
+		require.Empty(t, f.asked(0, f.height), "the slow peer is not asked first")
+		require.Len(t, f.asked(1, f.height), 16)
+	}
+}
+
+// TestBurstDoesNotOutrankSteadyPeer asserts that parts arriving in one read count no more
+// than their number: a peer sending 32 at once within a round trip of the ask holds 32, so
+// a steady 45/s peer is asked first, and a 4-part probe answered at once reads 4.
+func TestBurstDoesNotOutrankSteadyPeer(t *testing.T) {
+	for range 20 { // candidates are shuffled
+		f := newClaimFixture(t, 3, 16)
+		f.r.claimants = 1
+		burst, steady, probed := f.ps(0), f.ps(1), f.ps(2)
+		asked := time.Now().Add(-time.Second)
+		read := asked.Add(50 * time.Millisecond)
+		for i := range 32 {
+			creditAt(burst, asked, read.Add(time.Duration(i)*time.Millisecond))
+		}
+		for range 4 {
+			creditAt(probed, asked, read)
+		}
+		setRate(steady, 45)
+		require.Equal(t, 32, burst.HeldRate())
+		require.Equal(t, 4, probed.HeldRate())
+		require.Equal(t, 45, steady.HeldRate())
+		f.r.retryWants()
+		require.Empty(t, f.asked(0, f.height), "the burst is not asked first")
+		require.Len(t, f.asked(1, f.height), 16)
 	}
 }
