@@ -503,6 +503,7 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen map[*PeerState]bool) {
 	now := time.Now()
 	askedBy := now.Add(-blockProp.requestTimeout)
+	idleBy := now.Add(-blockProp.catchupTimeout)
 	claimed := ec.singleClaimed(askedBy, now, blockProp.windowMax)
 	for _, thief := range cands {
 		if len(claimed) == 0 {
@@ -513,7 +514,7 @@ func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen m
 			ec.claimantCount >= ec.maxClaimants {
 			continue
 		}
-		single := victimFor(claimed, thief.HeldRate()) // uncapped, unlike heldRate
+		single := victimFor(claimed, thief.HeldRate(), idleBy, c.expired) // uncapped, unlike heldRate
 		if single == nil {
 			continue
 		}
@@ -536,12 +537,12 @@ func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen m
 	}
 }
 
-// singleClaim is a claimant's missing parts no other peer was asked for, and its rate now
-// and held rate capped at windowMax.
+// singleClaim is a claimant's missing parts no other peer was asked for, its rate now, held
+// rate capped at windowMax, and when it was last asked or sent a part there.
 type singleClaim struct {
 	parts      *bits.BitArray
-	count      int
 	rate, held int
+	active     time.Time
 }
 
 // singleClaimed returns the claims of the claimants last asked by askedBy that hold missing
@@ -558,32 +559,46 @@ func (ec *entryClaims) singleClaimed(askedBy, now time.Time, windowMax int) []si
 				single = single.Sub(oc.requests)
 			}
 		}
-		if n := len(single.GetTrueIndices()); n > 0 {
-			claimed = append(claimed, singleClaim{parts: single, count: n,
-				rate: peer.Rate(now), held: min(peer.HeldRate(), windowMax)})
+		if !single.IsEmpty() {
+			active := c.askedAt
+			if c.lastPartAt.After(active) {
+				active = c.lastPartAt
+			}
+			claimed = append(claimed, singleClaim{parts: single, rate: peer.Rate(now),
+				held: min(peer.HeldRate(), windowMax), active: active})
 		}
 	}
 	return claimed
 }
 
-// victimFor returns the parts of the claim a thief of held rate thiefRate takes over, or nil:
-// of the claimants sending at under half that rate now and under a third of it held, the
-// slowest now, then the one holding the most.
-func victimFor(claimed []singleClaim, thiefRate int) *bits.BitArray {
-	var best *singleClaim
-	for i := range claimed {
-		v := &claimed[i]
-		if 2*v.rate >= thiefRate || 3*v.held >= thiefRate {
+// victimFor returns the parts, without those expired at the thief, of the claim a thief of
+// held rate thiefRate takes over, or nil. Of the claimants idle there since idleBy, or else
+// sending at under half that rate now and under a third of it held, the slowest now, then
+// the one holding the most.
+func victimFor(claimed []singleClaim, thiefRate int, idleBy time.Time, expired *bits.BitArray) *bits.BitArray {
+	var (
+		best      *bits.BitArray
+		bestRate  int
+		bestCount int
+	)
+	for _, v := range claimed {
+		// a claim with no part for the catch-up timeout is stalled, whatever the rates.
+		if v.active.After(idleBy) && (2*v.rate >= thiefRate || 3*v.held >= thiefRate) {
 			continue
 		}
-		if best == nil || v.rate < best.rate || v.rate == best.rate && v.count > best.count {
-			best = v
+		parts := v.parts
+		if expired != nil {
+			parts = parts.Sub(expired)
+		}
+		n := len(parts.GetTrueIndices())
+		if n == 0 {
+			continue
+		}
+		if best == nil || v.rate < bestRate || v.rate == bestRate && n > bestCount {
+			best, bestRate, bestCount = parts, v.rate, n
 		}
 	}
-	if best == nil {
-		return nil
-	}
-	return best.parts
+	return best
 }
 
 // AddBlock stores a complete block that has a polka or commit at (height, round), so peers'

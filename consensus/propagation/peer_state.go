@@ -857,9 +857,9 @@ type claim struct {
 	requests *bits.BitArray // outstanding requests, nil if never asked
 	expired  *bits.BitArray // requests that expired and were not asked elsewhere since
 	refused  bool
-	// clock is when the requests were last refreshed, see claimClockLocked, and askedAt
-	// when requests were last added.
-	clock, askedAt time.Time
+	// clock is when the requests were last refreshed, see claimClockLocked, askedAt when
+	// requests were last added, and lastPartAt when a requested part last arrived here.
+	clock, askedAt, lastPartAt time.Time
 }
 
 // outstanding returns the number of outstanding requests.
@@ -879,11 +879,12 @@ func (d *PeerState) Claim(height int64, round int32) claim {
 		return claim{}
 	}
 	return claim{
-		requests: rdata.requests.Copy(),
-		expired:  rdata.expired.Copy(),
-		refused:  rdata.refused,
-		clock:    d.claimClockLocked(height, round),
-		askedAt:  rdata.requestedAt,
+		requests:   rdata.requests.Copy(),
+		expired:    rdata.expired.Copy(),
+		refused:    rdata.refused,
+		clock:      d.claimClockLocked(height, round),
+		askedAt:    rdata.requestedAt,
+		lastPartAt: rdata.lastPartAt,
 	}
 }
 

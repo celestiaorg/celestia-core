@@ -1999,3 +1999,37 @@ func TestTakeOverVictimByRate(t *testing.T) {
 		require.Equal(t, []int{6, 7}, f.asked(2, f.height))
 	})
 }
+
+// TestStalledClaimTakenOverAtAnyRate asserts that a claim with no part for the catch-up
+// timeout is taken over whatever the rates: the victim sends fast at round 0, which keeps
+// its untouched round 1 claim from expiring. The thief is not asked parts expired at it.
+func TestStalledClaimTakenOverAtAnyRate(t *testing.T) {
+	f := newClaimFixture(t, 2, 16)
+	for i := 0; i < int(f.parts.Total()); i++ {
+		_, err := f.entry.block.AddOriginalPart(f.parts.GetPart(i))
+		require.NoError(t, err)
+	}
+	round1 := addCatchupEntry(f.r, f.height, 1, f.parts.Header())
+	for i := 8; i < int(f.parts.Total()); i++ {
+		_, err := round1.block.AddOriginalPart(f.parts.GetPart(i))
+		require.NoError(t, err)
+	}
+	victim, thief := f.ps(0), f.ps(1)
+	total := 2 * int(f.parts.Total())
+	victim.AddRequests(f.height, 1, createBitArray(total, []int{0, 1, 2, 3, 4, 5, 6, 7}))
+	ageRequests(victim, f.height, 1, f.r.catchupTimeout)
+	victim.AddRequests(f.height, 0, createBitArray(total, []int{0, 1, 2, 3}))
+	for i := range 4 {
+		victim.ReceivedPart(f.height, 0, uint32(i), time.Time{}, false)
+	}
+	setRate(victim, 40)
+	setHeldRate(thief, 10, time.Second)
+	thief.AddRequests(f.height, 1, createBitArray(total, []int{6, 7}))
+	require.NotNil(t, thief.ExpireClaim(f.height, 1, thief.Claim(f.height, 1).clock, true, false))
+
+	f.r.scan()
+	reqs, _ := victim.OutstandingRequests(f.height, 1)
+	require.Len(t, reqs.GetTrueIndices(), 8, "the victim's claim is fresh")
+	reqs, _ = thief.OutstandingRequests(f.height, 1)
+	require.Equal(t, []int{0, 1, 2, 3, 4, 5}, reqs.GetTrueIndices())
+}
