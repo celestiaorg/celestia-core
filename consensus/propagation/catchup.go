@@ -2,6 +2,7 @@ package propagation
 
 import (
 	"bytes"
+	"math"
 	"math/rand"
 	"sort"
 	"time"
@@ -245,7 +246,7 @@ func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 	return accepted
 }
 
-// heldRate returns the peer's held rate up to windowMax, as its window reads it.
+// heldRate returns the peer's held rate up to windowMax, as its window and backlog read it.
 func (blockProp *Reactor) heldRate(peer *PeerState) int {
 	return min(peer.HeldRate(), blockProp.windowMax)
 }
@@ -254,6 +255,40 @@ func (blockProp *Reactor) heldRate(peer *PeerState) int {
 // second of its held rate, clamped to the reactor's window bounds.
 func (blockProp *Reactor) window(peer *PeerState) int {
 	return max(blockProp.heldRate(peer), blockProp.windowMin)
+}
+
+// backlog returns the original parts asked of the peer and not arrived at incomplete entries
+// above the committed height, and the most it may hold: RetryPeerBacklog of its held rate, at
+// most windowMax, and at least RetryBacklogMin.
+func (blockProp *Reactor) backlog(peer *PeerState) (live, limit int) {
+	rate := blockProp.heldRate(peer)
+	limit = max(RetryBacklogMin, int(math.Ceil(RetryPeerBacklog.Seconds()*float64(rate))))
+	requests := peer.AllRequests()
+	asked := make(map[*proposalData]*bits.BitArray, len(requests))
+	blockProp.pmtx.Lock()
+	committed := int64(0)
+	if blockProp.store != nil {
+		committed = blockProp.store.Height()
+	}
+	for key, parts := range requests {
+		if prop := blockProp.proposals[key.height][key.round]; prop != nil && key.height > committed {
+			asked[prop] = parts
+		}
+	}
+	blockProp.pmtx.Unlock()
+	// a decode holds the part set's lock, so completeness is checked without pmtx.
+	for prop, parts := range asked {
+		if prop.block.IsComplete() {
+			continue
+		}
+		originals := int(prop.block.Original().Total())
+		for _, index := range parts.GetTrueIndices() {
+			if index < originals {
+				live++
+			}
+		}
+	}
+	return live, limit
 }
 
 // claimPass asks peers for the unclaimed parts of the catch-up entries, in order. An entry
@@ -270,7 +305,10 @@ func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState,
 			cands := ec.candidates(peers)
 			expiredAll := ec.expiredAtAll(cands)
 			for _, peer := range cands {
-				blockProp.claimFor(ec, peer, expiredAll, !lowerUnclaimed)
+				blockProp.claimFor(ec, peer, expiredAll, !lowerUnclaimed, false)
+			}
+			if ec.claimantCount == 0 && !lowerUnclaimed {
+				blockProp.claimFloor(ec, cands, expiredAll)
 			}
 		}
 		lowerUnclaimed = lowerUnclaimed || !ec.unclaimed.IsEmpty()
@@ -294,10 +332,22 @@ func (ec *entryClaims) expiredAtAll(cands []*PeerState) *bits.BitArray {
 	return all
 }
 
-// claimFor asks peer for the lowest unclaimed parts of the entry, up to its window, once half
-// its window there arrived; a new claimant only if newClaimant and the entry has room. Parts
-// expired at the peer only if in expiredAll.
-func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll *bits.BitArray, newClaimant bool) {
+// claimFloor asks the first candidate, of the highest held rate as none claims, for
+// RetryBacklogMin parts of an entry nobody claims while no lower entry has unclaimed parts,
+// whatever its backlog: a backlog bound at every candidate must not stall catch-up.
+func (blockProp *Reactor) claimFloor(ec *entryClaims, cands []*PeerState, expiredAll *bits.BitArray) {
+	for _, peer := range cands {
+		blockProp.claimFor(ec, peer, expiredAll, true, true)
+		if ec.claimantCount > 0 {
+			return
+		}
+	}
+}
+
+// claimFor asks peer for the lowest unclaimed parts of the entry, up to its window and backlog
+// (RetryBacklogMin if floor), once half its window there arrived; a new claimant only if
+// newClaimant and the entry has room. Parts expired at the peer only if in expiredAll.
+func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll *bits.BitArray, newClaimant, floor bool) {
 	c := ec.claims[peer]
 	outstanding, window := c.outstanding(), blockProp.window(peer)
 	if outstanding > window/2 {
@@ -319,6 +369,14 @@ func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll 
 	}
 	if len(indices) == 0 {
 		return
+	}
+	if floor {
+		indices = indices[:min(len(indices), RetryBacklogMin)]
+	} else if live, limit := blockProp.backlog(peer); len(indices) > limit-live {
+		indices = indices[:max(limit-live, 0)]
+		if len(indices) == 0 {
+			return
+		}
 	}
 	asked := bits.NewBitArray(parts.Size())
 	for _, index := range indices {
@@ -393,7 +451,7 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 	if _, ok := ec.claims[peer]; !ok {
 		return
 	}
-	blockProp.claimFor(ec, peer, ec.expiredAtAll(ec.candidates(blockProp.getPeers())), true)
+	blockProp.claimFor(ec, peer, ec.expiredAtAll(ec.candidates(blockProp.getPeers())), true, false)
 }
 
 // AddBlock stores a complete block that has a polka or commit at (height, round), so peers'

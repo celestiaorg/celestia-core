@@ -24,14 +24,14 @@ type claimFixture struct {
 	height int64
 }
 
-// newClaimFixture returns a fixture with a fixed window and the given peers, each of which
-// may claim, holding every part but missing.
+// newClaimFixture returns a fixture with a fixed window and the given peers, holding
+// every part but missing.
 func newClaimFixture(t *testing.T, peers, window int, missing ...int) *claimFixture {
 	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
 	stopSwitchesOnCleanup(t, switches)
 	r := reactors[0]
 	r.ticker.Stop()
-	r.windowMin, r.windowMax, r.claimants = window, window, max(peers, 1)
+	r.windowMin, r.windowMax = window, window
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
 	prop, parts, _, _ := createTestProposal(t, sm, pv, 1, 0, 2, 1000000)
@@ -168,7 +168,7 @@ func TestClaimantsHoldDisjointSlices(t *testing.T) {
 func TestCatchupDefaults(t *testing.T) {
 	require.Equal(t, 32, RetryWindowMin)
 	require.Equal(t, 256, RetryWindowMax)
-	require.Equal(t, 1, RetryClaimants)
+	require.Equal(t, 8, RetryClaimants)
 	require.Equal(t, 2*time.Second, CatchupRequestTimeout)
 }
 
@@ -395,7 +395,6 @@ func newTipFixtureSized(t *testing.T, peers, txSize int) (*Reactor, []*recording
 	stopSwitchesOnCleanup(t, switches)
 	r := reactors[0]
 	r.ticker.Stop()
-	r.claimants = max(peers, 1) // every peer may claim
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
 	prop, parts, _, metaData := createTestProposal(t, sm, pv, 1, 0, 2, txSize)
@@ -601,7 +600,7 @@ func credits(ps *PeerState) (time.Time, int) {
 }
 
 // TestPrunedPartCreditsNothing asserts that a part asked of a peer at an entry pruned since
-// credits nothing and keeps none of its claims.
+// counts in none of its backlog, credits nothing and keeps none of its claims.
 func TestPrunedPartCreditsNothing(t *testing.T) {
 	f := newClaimFixture(t, 2, 4)
 	next := f.height + 1
@@ -610,6 +609,8 @@ func TestPrunedPartCreditsNothing(t *testing.T) {
 	ps.AddRequests(f.height, 0, createBitArray(2*total, []int{0, 1, 2}))
 	ps.AddRequests(next, 0, createBitArray(2*total, []int{0, 1, 2, 3}))
 	f.r.Prune(next)
+	live, _ := f.r.backlog(ps)
+	require.Equal(t, 4, live, "only the asks at the tracked entry")
 
 	f.age(0, next, 3*CatchupRequestTimeout)
 	f.deliver(0, 0)
@@ -741,6 +742,45 @@ func TestUnservedExpiriesResetRateAtTwo(t *testing.T) {
 	})
 }
 
+// TestBacklogBoundsSlowPeer asserts that the catch-up parts outstanding at a peer across
+// entries are bounded by RetryPeerBacklog of its rate, at least RetryBacklogMin, at claim
+// and at refill, which binds a slow peer and not a fast one.
+func TestBacklogBoundsSlowPeer(t *testing.T) {
+	t.Run("claim", func(t *testing.T) {
+		missing := make([]int, 20)
+		for i := range missing {
+			missing[i] = i
+		}
+		f := newClaimFixture(t, 2, 16, missing...)
+		next := f.height + 1
+		addCatchupEntry(f.r, next, 0, f.parts.Header())
+		setRate(f.ps(0), 1)
+		setRate(f.ps(1), 50)
+		f.r.retryWants()
+		require.Len(t, append(f.asked(0, f.height), f.asked(0, next)...), RetryBacklogMin, "max(4, 2 s x 1/s)")
+		require.Len(t, f.asked(1, f.height), 16)
+		require.Len(t, f.asked(1, next), 16, "the fast peer's backlog has room for both entries")
+	})
+	t.Run("refill", func(t *testing.T) {
+		f := newClaimFixture(t, 1, 16)
+		slow := f.ps(0)
+		setRate(slow, 3)
+		f.r.retryWants()
+		require.Len(t, f.asked(0, f.height), 6, "2 s x 3/s")
+		setRate(slow, 1000)
+		_, limit := f.r.backlog(slow)
+		require.Equal(t, 32, limit, "2 s x windowMax")
+		setRate(slow, 3)
+		for range 3 {
+			f.deliver(0, f.asked(0, f.height)[0])
+		}
+		setRate(slow, 3) // parts served at once read as fast
+		f.r.refill(slow, f.height, 0)
+		require.Len(t, f.asked(0, f.height), 6, "a refill tops up to the backlog only")
+		require.Equal(t, 2, f.peers[0].sentWants())
+	})
+}
+
 // TestLoneClaimExpiresAtTimeout asserts that a catch-up claim expires after the timeout
 // though no peer delivered when no other peer holds requests at the entry, and waits for
 // twice it when one does.
@@ -817,6 +857,121 @@ func newPauseFixture(t *testing.T, peers int) *pauseFixture {
 		f.peers = append(f.peers, ps)
 	}
 	return f
+}
+
+// commit completes and commits the entry at the fixture's height, pruning below it.
+func (f *pauseFixture) commit(t *testing.T, entry *proposalData) {
+	for i := 0; i < int(f.parts.Total()); i++ {
+		_, err := entry.block.AddOriginalPart(f.parts.GetPart(i))
+		require.NoError(t, err)
+	}
+	f.r.store.SaveBlock(f.block, f.parts, testCommit(f.block, f.parts))
+	f.r.Prune(f.height)
+}
+
+// next adds the catch-up entry above the fixture's height, missing only part 0.
+func (f *pauseFixture) next(t *testing.T) *proposalData {
+	entry := addCatchupEntry(f.r, f.height+1, 0, f.parts.Header())
+	for i := 1; i < int(f.parts.Total()); i++ {
+		_, err := entry.block.AddOriginalPart(f.parts.GetPart(i))
+		require.NoError(t, err)
+	}
+	return entry
+}
+
+// asked reports whether the part is outstanding at any peer at height.
+func (f *pauseFixture) asked(height int64, index int) bool {
+	for _, ps := range f.peers {
+		if ps.HasRequests(height, 0) {
+			reqs, _ := ps.OutstandingRequests(height, 0)
+			if reqs.GetIndex(index) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// TestBacklogAtRateZeroAfterPause asserts that peers holding more than the floor at rate
+// zero after a pause still let an expiry or a claim through: live claims expire and are
+// asked again, and requests at a committed height do not count.
+func TestBacklogAtRateZeroAfterPause(t *testing.T) {
+	t.Run("live claims expire", func(t *testing.T) {
+		f := newClaimFixture(t, 2, 16)
+		for peer := range f.peers {
+			f.ps(peer).AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{8*peer + 0, 8*peer + 1, 8*peer + 2,
+				8*peer + 3, 8*peer + 4, 8*peer + 5, 8*peer + 6, 8*peer + 7}))
+			f.age(peer, f.height, 10*time.Second)
+		}
+		f.r.scan()
+		n, all := f.claimants(f.height)
+		require.Equal(t, 2, n, "both peers are asked again")
+		require.Len(t, all, 2*RetryBacklogMin, "each up to the floor")
+	})
+	t.Run("committed requests", func(t *testing.T) {
+		f := newPauseFixture(t, 2)
+		entry := addCatchupEntry(f.r, f.height, 0, f.parts.Header())
+		for i, ps := range f.peers {
+			ps.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{8*i + 0, 8*i + 1, 8*i + 2, 8*i + 3,
+				8*i + 4, 8*i + 5, 8*i + 6, 8*i + 7}))
+		}
+		// committed but still incomplete here: Prune would fill the entry from the store, so
+		// only the committed-height guard, not completeness, keeps these out of the backlog.
+		f.r.store.SaveBlock(f.block, f.parts, testCommit(f.block, f.parts))
+		require.False(t, entry.block.IsComplete())
+		f.next(t)
+		for _, ps := range f.peers {
+			ageRequests(ps, f.height, 0, 10*time.Second)
+		}
+		f.r.scan()
+		require.True(t, f.asked(f.height+1, 0), "requests at the committed height do not block the next one")
+	})
+	t.Run("parity requests", func(t *testing.T) {
+		f := newClaimFixture(t, 1, 16)
+		total := int(f.parts.Total())
+		f.ps(0).AddRequests(f.height, 0, createBitArray(2*total, []int{total, total + 1, total + 2, total + 3, total + 4, total + 5}))
+		f.r.retryWants()
+		var originals []int
+		for _, i := range f.asked(0, f.height) {
+			if i < total {
+				originals = append(originals, i)
+			}
+		}
+		require.Len(t, originals, RetryBacklogMin, "parity requests leave the backlog to originals")
+	})
+}
+
+// TestBacklogAfterTipHandoffPauseResume reproduces a wedge: tip requests expire and are
+// requeued, the idle tip is handed off, claimed and committed, the node pauses, and on
+// resume the one part missing at the next height must still be asked.
+func TestBacklogAfterTipHandoffPauseResume(t *testing.T) {
+	f := newPauseFixture(t, 2)
+	h, total := f.height, int(f.parts.Total())
+	require.True(t, f.r.AddProposal(f.cb))
+	tipAsks := [][]int{{0, 1, 2, 3, total, total + 1, total + 2, total + 3}, {4, 5, 6, 7, total + 4, total + 5, total + 6, total + 7}}
+	for i, ps := range f.peers {
+		ps.AddRequests(h, 0, createBitArray(2*total, tipAsks[i]))
+		ageRequests(ps, h, 0, 3*f.r.requestTimeout)
+	}
+	setTipProgress(f.r, h, 0, 3*f.r.requestTimeout)
+	f.r.scan()
+	f.r.pmtx.Lock()
+	entry := f.r.proposals[h][0]
+	f.r.pmtx.Unlock()
+	require.True(t, entry.catchup, "the idle tip was handed off")
+	for i, ps := range f.peers {
+		require.True(t, ps.HasRequests(h, 0), "peer %d claimed at the handed-off entry", i)
+		ps.AddRequests(h, 0, createBitArray(2*total, tipAsks[i])) // the requeued haves ask again
+	}
+
+	f.commit(t, entry)
+	f.next(t)
+	for _, ps := range f.peers {
+		ageRequests(ps, h, 0, 10*time.Second) // paused: no part, no credit, rate 0
+		require.Zero(t, ps.HeldRate())
+	}
+	f.r.scan()
+	require.True(t, f.asked(h+1, 0), "the next height's missing part is asked on resume")
 }
 
 // TestPartExpiredAtEveryPeerIsAskedAgain reproduces a stall after a pause: both peers'
@@ -922,6 +1077,68 @@ func TestOwnStallNotChargedToPeer(t *testing.T) {
 			require.Len(t, f.asked(0, f.height), len(missing)-4, "the fast peer is asked the shortfall")
 			require.Empty(t, f.asked(1, f.height), "the trickler is not")
 		})
+	}
+}
+
+// TestFastPeerNotLockedOut asserts that a fast peer with no rate, never measured or voided by
+// two unserved expiries, beside a slow claimant, is probed for RetryBacklogMin parts on the
+// next scan, then asked twice what it has served on each scan, up to a full window.
+func TestFastPeerNotLockedOut(t *testing.T) {
+	f := newClaimFixture(t, 2, 16)
+	slow, fast, total := f.ps(0), f.ps(1), int(f.parts.Total())
+	slow.AddRequests(f.height, 0, createBitArray(2*total, []int{0, 1, 2, 3}))
+	setRate(slow, 2)
+	require.Zero(t, fast.HeldRate())
+
+	f.r.scan()
+	probe := f.asked(1, f.height)
+	require.Len(t, probe, RetryBacklogMin, "the fast peer is probed")
+	for _, i := range probe {
+		f.deliver(1, i)
+	}
+	for _, n := range []int{8, total - 16} { // then the rest, 15, under a window
+		f.r.scan()
+		asked := f.asked(1, f.height)
+		require.Len(t, asked, n, "then asked twice what it served, up to a window")
+		for _, i := range asked {
+			f.deliver(1, i)
+		}
+	}
+}
+
+// TestBacklogFloorAdmitsBestCandidate reproduces the post-pause wedge with every candidate
+// over its backlog with live asks: the lowest entry nobody claims still asks the candidate
+// with the highest held rate for RetryBacklogMin parts, and an entry above it waits.
+func TestBacklogFloorAdmitsBestCandidate(t *testing.T) {
+	for range 6 { // candidates are shuffled
+		f := newClaimFixture(t, 3, 16)
+		next := f.height + 1
+		addCatchupEntry(f.r, next, 0, f.parts.Header())
+		total := int(f.parts.Total())
+		tip := addCatchupEntry(f.r, next+1, 0, f.parts.Header())
+		f.r.pmtx.Lock()
+		tip.catchup = false
+		f.r.pmtx.Unlock()
+		asks := make([]int, 30)
+		for i := range asks {
+			asks[i] = i
+		}
+		for i, rate := range []int{2, 9, 5} {
+			ps := f.ps(i)
+			setRate(ps, rate)
+			ps.AddRequests(next+1, 0, createBitArray(2*total, asks)) // over max(4, 2 s x rate)
+			live, limit := f.r.backlog(ps)
+			require.GreaterOrEqual(t, live, limit)
+		}
+		f.r.retryWants()
+		require.Equal(t, []int{0, 1, 2, 3}, f.asked(1, f.height), "the fastest candidate gets the floor")
+		require.Empty(t, f.asked(0, f.height))
+		require.Empty(t, f.asked(2, f.height))
+		n, _ := f.claimants(next)
+		require.Zero(t, n, "the entry above waits for the lower one")
+
+		f.r.retryWants()
+		require.Equal(t, []int{0, 1, 2, 3}, f.asked(1, f.height), "a claimed entry gets no second floor")
 	}
 }
 

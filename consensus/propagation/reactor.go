@@ -58,7 +58,12 @@ const (
 	RetryWindowMax = 256
 
 	// RetryClaimants is the most peers holding requests at one catch-up entry.
-	RetryClaimants = 1
+	RetryClaimants = 8
+
+	// RetryPeerBacklog bounds the parts asked of one peer that have not arrived, across
+	// entries, to this long at its held rate, and at least RetryBacklogMin.
+	RetryPeerBacklog = 2 * time.Second
+	RetryBacklogMin  = 4
 
 	// StoredPartsPerSecond is how many block parts per second this node loads
 	// from the block store to serve catchup wants, across all peers. At 64 KiB
