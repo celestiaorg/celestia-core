@@ -380,9 +380,9 @@ func TestHandedOffTipLeavesCatchingUpOnceComplete(t *testing.T) {
 	}
 }
 
-// TestBehindNeedsSeveralPeers asserts that the node counts as behind only once enough peers,
-// two of several and a third, report a height above the entry: one peer's height is
-// unverified.
+// TestBehindNeedsSeveralPeers asserts that the node counts as behind only once enough peers
+// of known height, two of several and a third, report a height above the entry: one peer's
+// height is unverified.
 func TestBehindNeedsSeveralPeers(t *testing.T) {
 	for _, tc := range []struct {
 		peers, ahead int
@@ -406,6 +406,22 @@ func TestBehindNeedsSeveralPeers(t *testing.T) {
 			r.getPeer(rp.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 1})
 		}
 		require.Equal(t, tc.want, r.behind(entry, r.getPeers(), time.Now()), "%d of %d peers one height ahead", tc.ahead, tc.peers)
+	}
+
+	// peers that reported no height yet are not counted.
+	for _, tc := range []struct {
+		peers, unknown int
+	}{{peers: 3, unknown: 1}, {peers: 7, unknown: 5}} {
+		r, peers, cb, _ := newTipFixture(t, tc.peers)
+		h, round := cb.Proposal.Height, cb.Proposal.Round
+		for i, rp := range peers {
+			height := h + 2
+			if i < tc.unknown {
+				height = 0
+			}
+			r.getPeer(rp.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: height})
+		}
+		require.True(t, r.behind(tipEntry(r, h, round), r.getPeers(), time.Now()), "%d of %d peers without a height", tc.unknown, tc.peers)
 	}
 
 	// one peer announcing a far height does not turn the tip into a catch-up entry.
