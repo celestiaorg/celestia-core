@@ -549,15 +549,16 @@ func newTipFixtureSized(t *testing.T, peers, txSize int) (*Reactor, []*recording
 	return r, rps, cb, parts
 }
 
-// setTipProgress moves the entry's last progress back by d.
+// setTipProgress starts the entry's progress window d ago.
 func setTipProgress(r *Reactor, height int64, round int32, d time.Duration) {
 	r.claimMtx.Lock()
 	defer r.claimMtx.Unlock()
-	r.proposals[height][round].lastProgress = time.Now().Add(-d)
+	r.proposals[height][round].windowAt = time.Now().Add(-d)
 }
 
-// TestIdleTipHandedToClaimPass asserts that a tip entry nobody holds a request at and
-// that gained no part for the request timeout is asked for by the claim pass, with proofs.
+// TestIdleTipHandedToClaimPass asserts that a tip entry that gained no part in a window of
+// the request timeout is asked for by the claim pass, with proofs, though a peer holds a
+// request there, and not before the window ends.
 func TestIdleTipHandedToClaimPass(t *testing.T) {
 	r, peers, cb, total := newTipFixture(t, 3)
 	h, round := cb.Proposal.Height, cb.Proposal.Round
@@ -565,19 +566,14 @@ func TestIdleTipHandedToClaimPass(t *testing.T) {
 	others := func() (wants []*propproto.WantParts) {
 		return append(peers[1].sentWantMsgs(), peers[2].sentWantMsgs()...)
 	}
-
-	setTipProgress(r, h, round, time.Hour)
-	r.scan()
-	require.Empty(t, others(), "a request is outstanding")
-
-	r.RemovePeer(peers[0], nil)
-	setTipProgress(r, h, round, 0)
-	r.scan()
-	require.Empty(t, others(), "a part arrived within the timeout")
-
 	for _, rp := range peers[1:] {
 		setHeldRate(r.getPeer(rp.ID()), 20, time.Second) // a backlog above the missing parts
 	}
+
+	setTipProgress(r, h, round, r.requestTimeout/2)
+	r.scan()
+	require.Empty(t, others(), "the window has not ended")
+
 	setTipProgress(r, h, round, r.requestTimeout)
 	r.scan()
 	asked := map[uint32]bool{}
@@ -589,13 +585,13 @@ func TestIdleTipHandedToClaimPass(t *testing.T) {
 			asked[uint32(i)] = true
 		}
 	}
-	require.True(t, asked[5])
+	require.True(t, asked[5], "though a request is outstanding")
 }
 
 // handOffFixture is a mempool miss: a tip entry holding no part that nobody was asked for,
 // idle for the request timeout, and three peers of held rates 20, 40 and 30, the first the
 // sender of its compact block if sender.
-func handOffFixture(t *testing.T, sender bool) (*Reactor, []*recordingPeer, *proptypes.CompactBlock, []int) {
+func handOffFixture(t *testing.T, sender bool) (*Reactor, []*recordingPeer, *proptypes.CompactBlock, []int, *types.PartSet) {
 	r, peers, cb, parts := newTipFixtureParts(t, 3)
 	r.windowMin, r.windowMax = 32, 32 // above the missing parts
 	for i, rate := range []int{20, 40, 30} {
@@ -609,7 +605,7 @@ func handOffFixture(t *testing.T, sender bool) (*Reactor, []*recordingPeer, *pro
 	for i := range all {
 		all[i] = i
 	}
-	return r, peers, cb, all
+	return r, peers, cb, all, parts
 }
 
 // TestHandOffAsksSenderAndFastest asserts that an idle tip handed to the claim pass asks
@@ -617,7 +613,7 @@ func handOffFixture(t *testing.T, sender bool) (*Reactor, []*recordingPeer, *pro
 // no third peer; with no sender, the two fastest.
 func TestHandOffAsksSenderAndFastest(t *testing.T) {
 	t.Run("sender", func(t *testing.T) {
-		r, peers, _, all := handOffFixture(t, true)
+		r, peers, _, all, _ := handOffFixture(t, true)
 		r.scan()
 		require.Equal(t, all, askedIndices(peers[0]), "the sender")
 		require.Equal(t, all, askedIndices(peers[1]), "the fastest other peer")
@@ -625,7 +621,7 @@ func TestHandOffAsksSenderAndFastest(t *testing.T) {
 		require.Empty(t, askedIndices(peers[2]), "no third peer")
 	})
 	t.Run("no sender", func(t *testing.T) {
-		r, peers, _, all := handOffFixture(t, false)
+		r, peers, _, all, _ := handOffFixture(t, false)
 		r.scan()
 		require.Empty(t, askedIndices(peers[0]))
 		require.Equal(t, all, askedIndices(peers[1]))
@@ -637,7 +633,7 @@ func TestHandOffAsksSenderAndFastest(t *testing.T) {
 // entry the node has moved past, claim each part once, fastest first, whoever sent them.
 func TestCatchupEntriesDoNotFanOut(t *testing.T) {
 	t.Run("behind", func(t *testing.T) {
-		r, peers, cb, all := handOffFixture(t, true)
+		r, peers, cb, all, _ := handOffFixture(t, true)
 		setPeerHeights(r, cb.Proposal.Height+2)
 		r.scan()
 		require.True(t, tipEntry(r, cb.Proposal.Height, cb.Proposal.Round).behind)
@@ -646,7 +642,7 @@ func TestCatchupEntriesDoNotFanOut(t *testing.T) {
 		require.Empty(t, askedIndices(peers[2]))
 	})
 	t.Run("below the current height", func(t *testing.T) {
-		r, peers, cb, all := handOffFixture(t, true)
+		r, peers, cb, all, _ := handOffFixture(t, true)
 		r.catchUpTip(tipEntry(r, cb.Proposal.Height, cb.Proposal.Round), false)
 		r.pmtx.Lock()
 		r.height++
@@ -2032,4 +2028,195 @@ func TestStalledClaimTakenOverAtAnyRate(t *testing.T) {
 	require.Len(t, reqs.GetTrueIndices(), 8, "the victim's claim is fresh")
 	reqs, _ = thief.OutstandingRequests(f.height, 1)
 	require.Equal(t, []int{0, 1, 2, 3, 4, 5}, reqs.GetTrueIndices())
+}
+
+// deliverTip hands the reactor part i of cb's entry from rp.
+func deliverTip(r *Reactor, rp *recordingPeer, cb *proptypes.CompactBlock, parts *types.PartSet, i int) {
+	part := parts.GetPart(i)
+	r.handleRecoveryPart(rp.ID(), &proptypes.RecoveryPart{Height: cb.Proposal.Height, Round: cb.Proposal.Round,
+		Index: part.Index, Data: part.Bytes, Proof: &part.Proof})
+}
+
+// handedOff reports whether cb's entry was handed to the claim pass.
+func handedOff(r *Reactor, cb *proptypes.CompactBlock) bool {
+	r.pmtx.Lock()
+	defer r.pmtx.Unlock()
+	return r.proposals[cb.Proposal.Height][cb.Proposal.Round].handedOff
+}
+
+// soleAnnouncer is a tip of a 4 MB block sent by peers[0], asked of it for every part.
+func soleAnnouncer(t *testing.T, peers int) (*Reactor, []*recordingPeer, *proptypes.CompactBlock, *types.PartSet) {
+	r, rps, cb, parts := newTipFixtureSized(t, peers, 2000000)
+	r.processValidatedCompactBlock(cb, rps[0].ID(), true)
+	total := parts.Total()
+	r.getPeer(rps[0].ID()).AddRequests(cb.Proposal.Height, cb.Proposal.Round, createBitArray(2*int(total), allOriginal(total)))
+	return r, rps, cb, parts
+}
+
+// TestSoleAnnouncerHandedOff asserts that a tip whose sole announcer trickles a part every
+// 500 ms, or sends none, is handed to the claim pass within two request timeouts, though
+// the announcer holds requests.
+func TestSoleAnnouncerHandedOff(t *testing.T) {
+	for _, trickle := range []bool{true, false} {
+		r, peers, cb, parts := soleAnnouncer(t, 2)
+		start, sent := time.Now(), 0
+		for !handedOff(r, cb) {
+			elapsed := time.Since(start)
+			require.Less(t, elapsed, 2*r.requestTimeout, "trickle %v", trickle)
+			for trickle && sent <= int(elapsed/(500*time.Millisecond)) {
+				deliverTip(r, peers[0], cb, parts, sent)
+				sent++
+			}
+			r.scan()
+			time.Sleep(RetryScanInterval)
+		}
+	}
+}
+
+// TestHonestTipNotHandedOff asserts that a tip gaining RetryBacklogMin parts a second or more
+// stays a tip.
+func TestHonestTipNotHandedOff(t *testing.T) {
+	r, peers, cb, parts := soleAnnouncer(t, 2)
+	require.Greater(t, int(parts.Total()), 25)
+	start, sent := time.Now(), 0
+	for time.Since(start) < 3*r.requestTimeout {
+		for sent <= int(time.Since(start)/(150*time.Millisecond)) {
+			deliverTip(r, peers[0], cb, parts, sent)
+			sent++
+		}
+		r.scan()
+		require.False(t, handedOff(r, cb), "after %d parts", sent)
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestHandOffWidensWithoutProgress asserts that a handed-off tip its sender and the fastest
+// peer both trickle is asked of a third peer within a window, which completes it.
+func TestHandOffWidensWithoutProgress(t *testing.T) {
+	r, peers, cb, all, parts := handOffFixture(t, true)
+	r.scan()
+	require.Equal(t, all, askedIndices(peers[0]))
+	require.Equal(t, all, askedIndices(peers[1]))
+	require.Empty(t, askedIndices(peers[2]))
+
+	start, sent := time.Now(), 0
+	for len(askedIndices(peers[2])) == 0 {
+		elapsed := time.Since(start)
+		require.Less(t, elapsed, r.requestTimeout+4*RetryScanInterval, "a third peer within a window")
+		// each sends a part a second, half a second in: together under RetryBacklogMin.
+		for sent <= int((elapsed-500*time.Millisecond)/time.Second) && elapsed >= 500*time.Millisecond {
+			deliverTip(r, peers[0], cb, parts, all[sent])
+			deliverTip(r, peers[1], cb, parts, all[len(all)-1-sent])
+			sent++
+		}
+		time.Sleep(RetryScanInterval)
+		r.scan()
+	}
+	entry := tipEntry(r, cb.Proposal.Height, cb.Proposal.Round)
+	require.Eventually(t, func() bool {
+		for _, i := range askedIndices(peers[2]) {
+			deliverTip(r, peers[2], cb, parts, i)
+		}
+		r.scan()
+		return entry.block.IsComplete()
+	}, 5*time.Second, 50*time.Millisecond)
+}
+
+// TestHandOffSenderRequestsNotCounted asserts that the sender's tip requests from before the
+// hand-off take no fan-out slot: the two fastest other peers are still asked.
+func TestHandOffSenderRequestsNotCounted(t *testing.T) {
+	r, peers, cb, parts := newTipFixtureParts(t, 4)
+	r.windowMin, r.windowMax = 32, 32 // above the missing parts
+	for i, rate := range []int{20, 20, 40, 30} {
+		setHeldRate(r.getPeer(peers[i].ID()), rate, time.Second)
+	}
+	r.processValidatedCompactBlock(cb, peers[0].ID(), true)
+	all := allOriginal(parts.Total())
+	r.getPeer(peers[0].ID()).AddRequests(cb.Proposal.Height, cb.Proposal.Round, createBitArray(2*len(all), all))
+	setTipProgress(r, cb.Proposal.Height, cb.Proposal.Round, r.requestTimeout)
+	r.scan()
+	require.True(t, handedOff(r, cb))
+	require.Len(t, askedIndices(peers[2]), len(all))
+	require.Len(t, askedIndices(peers[3]), len(all))
+	require.Empty(t, askedIndices(peers[1]))
+	r.scan()
+	require.Empty(t, askedIndices(peers[1]), "two others fill the fan-out")
+}
+
+// TestHandOffWidenBoundedByClaimants asserts that windows without progress widen a fan-out
+// to at most the claimant bound.
+func TestHandOffWidenBoundedByClaimants(t *testing.T) {
+	r, peers, cb, _, _ := handOffFixture(t, true)
+	r.claimants = 3
+	for range 5 {
+		setTipProgress(r, cb.Proposal.Height, cb.Proposal.Round, r.requestTimeout)
+		r.scan()
+	}
+	entry := tipEntry(r, cb.Proposal.Height, cb.Proposal.Round)
+	r.pmtx.Lock()
+	widen := entry.widen
+	r.pmtx.Unlock()
+	require.Equal(t, r.claimants-RetryHandOffPeers, widen)
+	for _, rp := range peers {
+		require.NotEmpty(t, askedIndices(rp))
+	}
+}
+
+// TestDroppedPushAsksSenderAndFastest asserts that a cached compact block of one part, whose
+// sender's push was dropped, is asked of its sender, though slowest, and the fastest peer.
+func TestDroppedPushAsksSenderAndFastest(t *testing.T) {
+	r, peers, cb, parts := newTipFixtureSized(t, 10, 1000)
+	require.EqualValues(t, 1, parts.Total())
+	for i, rp := range peers {
+		setHeldRate(r.getPeer(rp.ID()), 5+10*i, time.Second) // the sender, peers[0], slowest
+	}
+	require.True(t, r.handleCachedCompactBlock(cb, peers[0].ID()))
+	require.Eventually(t, func() bool {
+		return len(askedIndices(peers[0])) > 0 && len(askedIndices(peers[9])) > 0
+	}, time.Second, 5*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	for _, rp := range peers[1:9] {
+		require.Empty(t, askedIndices(rp))
+	}
+}
+
+// TestFewMissingWithClaimantDoNotFanOut asserts that a 100-part entry at the current height
+// missing 3 parts a peer holds requests for claims them once, while unclaimed it fans out.
+func TestFewMissingWithClaimantDoNotFanOut(t *testing.T) {
+	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
+	stopSwitchesOnCleanup(t, switches)
+	r := reactors[0]
+	r.ticker.Stop()
+	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
+	t.Cleanup(func() { cleanup(t) })
+	prop, parts, _, _ := createTestProposal(t, sm, pv, 1, 0, 2, 3300000)
+	require.GreaterOrEqual(t, int(parts.Total()), 100)
+	entry := addCatchupEntry(r, prop.Height, 0, parts.Header())
+	for i := 3; i < int(parts.Total()); i++ {
+		_, err := entry.block.AddOriginalPart(parts.GetPart(i))
+		require.NoError(t, err)
+	}
+	r.pmtx.Lock()
+	r.height = prop.Height
+	r.pmtx.Unlock()
+	peers := make([]*PeerState, 0, 3)
+	for range 3 {
+		rp := addRecordingPeer(t, r, 0)
+		ps := r.getPeer(rp.ID())
+		ps.SetConsensusPeerState(&MockPeerStateEditor{height: prop.Height})
+		setHeldRate(ps, 20, time.Second)
+		peers = append(peers, ps)
+	}
+	r.claimMtx.Lock()
+	require.True(t, r.loadClaims(entry, r.getPeers()).fanOut, "unclaimed")
+	r.claimMtx.Unlock()
+
+	peers[0].AddRequests(prop.Height, 0, createBitArray(2*int(parts.Total()), []int{0, 1, 2}))
+	r.claimMtx.Lock()
+	require.False(t, r.loadClaims(entry, r.getPeers()).fanOut, "a live claimant")
+	r.claimMtx.Unlock()
+	r.retryWants()
+	for _, ps := range peers[1:] {
+		require.False(t, ps.HasRequests(prop.Height, 0))
+	}
 }

@@ -20,16 +20,20 @@ type proposalData struct {
 	// forwarded is set once this entry's proposal has been handed to
 	// consensus, so each proposal is forwarded at most once.
 	forwarded bool
-	// partCount is the part count the scan last saw and lastProgress when it changed or
-	// the entry was created; the scan reads and writes them under claimMtx.
-	partCount    uint32
-	lastProgress time.Time
+	// windowAt is when the scan last measured the entry's progress and windowCount its part
+	// count then; the scan reads and writes them under claimMtx.
+	windowAt    time.Time
+	windowCount uint32
 	// created is when the entry was added; behind marks a tip entry the claim pass alone
 	// fetches because the network moved past it.
 	created time.Time
 	behind  bool
-	// handedOff marks a tip entry the claim pass took over because it was idle, not behind.
+	// handedOff marks a tip entry the claim pass took over because it was idle, not behind,
+	// at handedAt, and widen is how many more peers it fans out to for each window without
+	// progress since.
 	handedOff bool
+	handedAt  time.Time
+	widen     int
 	// committed marks the entry AddCommitment named as the height's committed block.
 	committed bool
 	// from is the peer that sent the entry's compact block, if any.
@@ -43,8 +47,8 @@ func newProposalData(cb *proptypes.CompactBlock, block *proptypes.CombinedPartSe
 		compactBlock: cb,
 		block:        block,
 		maxRequests:  bits.NewBitArray(int(block.Total())),
-		partCount:    block.Count(),
-		lastProgress: now,
+		windowAt:     now,
+		windowCount:  block.Count(),
 		created:      now,
 	}
 }

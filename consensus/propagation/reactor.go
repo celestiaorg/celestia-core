@@ -61,7 +61,9 @@ const (
 	RetryClaimants = 8
 
 	// RetryHandOffPeers is how many peers are asked at once for every missing part of a
-	// catch-up entry at the current height, its sender first: only it may hold them.
+	// catch-up entry at the current height, its sender first: only it may hold them. A
+	// handed-off tip asks one more for each request timeout it gains too few parts, up to
+	// RetryClaimants.
 	RetryHandOffPeers = 2
 
 	// RetryPeerBacklog bounds the original parts asked of one peer and still missing, across

@@ -62,7 +62,7 @@ func (blockProp *Reactor) scan() {
 	}
 	blockProp.claimMtx.Lock()
 	defer blockProp.claimMtx.Unlock()
-	blockProp.handOffIdleTip(entries, peers)
+	blockProp.handOffIdleTip(entries)
 	blockProp.claimPass(entries, peers, func(*proposalData) bool { return true }, stolen)
 }
 
@@ -97,28 +97,33 @@ func (blockProp *Reactor) isCurrentTipLocked(prop *proposalData) bool {
 		height == blockProp.height && round == blockProp.round
 }
 
-// handOffIdleTip makes the current tip a catch-up entry once no peer holds a request there
-// and it gained no part for requestTimeout: nothing else asks for it when its requester
-// left, a want failed to send or no peer announced it. The caller must hold claimMtx.
-func (blockProp *Reactor) handOffIdleTip(entries []*proposalData, peers []*PeerState) {
+// handOffIdleTip measures each entry's progress over windows of requestTimeout. The current
+// tip, if it gained fewer than RetryBacklogMin parts, or than it misses, becomes a catch-up
+// entry whatever its requests: its announcers may trickle, withhold it or be gone. A
+// handed-off entry that still gains too few fans out to one more peer. The caller must
+// hold claimMtx.
+func (blockProp *Reactor) handOffIdleTip(entries []*proposalData) {
 	now := time.Now()
 	for _, prop := range entries {
-		if count := prop.block.Count(); count != prop.partCount {
-			prop.partCount, prop.lastProgress = count, now
-		}
-		height, round := prop.compactBlock.Proposal.Height, prop.compactBlock.Proposal.Round
-		if !blockProp.tipHandoff.Load() || now.Sub(prop.lastProgress) < blockProp.requestTimeout ||
-			!blockProp.isCurrentTip(prop) || prop.block.IsComplete() {
+		if now.Sub(prop.windowAt) < blockProp.requestTimeout {
 			continue
 		}
-		outstanding := 0
-		for _, peer := range peers {
-			outstanding += peer.Claim(height, round).outstanding()
-		}
-		if outstanding > 0 {
+		count := prop.block.Count()
+		gained := int(count) - int(prop.windowCount)
+		prop.windowAt, prop.windowCount = now, count
+		missing := len(prop.block.MissingOriginal().GetTrueIndices())
+		if gained >= min(RetryBacklogMin, missing) || prop.block.IsComplete() {
 			continue
 		}
-		blockProp.catchUpTip(prop, false)
+		if blockProp.tipHandoff.Load() && blockProp.isCurrentTip(prop) {
+			blockProp.catchUpTip(prop, false)
+			continue
+		}
+		blockProp.pmtx.Lock()
+		if prop.handedOff && RetryHandOffPeers+prop.widen < blockProp.claimants {
+			prop.widen++
+		}
+		blockProp.pmtx.Unlock()
 	}
 }
 
@@ -165,6 +170,9 @@ func (blockProp *Reactor) catchUpTip(prop *proposalData, behind bool) {
 	tip := blockProp.isCurrentTipLocked(prop)
 	if tip {
 		prop.catchup, prop.behind, prop.handedOff = true, behind, !behind
+		if !behind {
+			prop.handedAt = time.Now()
+		}
 	}
 	blockProp.pmtx.Unlock()
 	if !tip {
@@ -197,6 +205,7 @@ type entryClaims struct {
 	claimantCount int
 	// at a fan-out entry each of up to maxClaimants claimants, from first, is asked for
 	// every missing part; elsewhere parts are claimed once, by up to blockProp.claimants.
+	// The sender's requests from before the hand-off do not count as a claimant.
 	fanOut       bool
 	from         *PeerState
 	maxClaimants int
@@ -212,26 +221,24 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 	// skip an entry another block replaced since it was picked, and tip entries.
 	blockProp.pmtx.Lock()
 	current := blockProp.proposals[height][round] == prop && prop.catchup
-	// an idle tip handed off at the current height fans out: the sender may alone hold it.
-	fanOut := current && prop.handedOff && height == blockProp.height
-	from := prop.from
+	atHeight := height == blockProp.height
+	handedOff, handedAt, behind, from := prop.handedOff, prop.handedAt, prop.behind, prop.from
+	maxFanOut := min(RetryHandOffPeers+prop.widen, blockProp.claimants)
 	blockProp.pmtx.Unlock()
 	if !current {
 		return nil
 	}
 	ec := &entryClaims{prop: prop, height: height, round: round, claims: make(map[*PeerState]claim, len(peers)),
-		fanOut: fanOut, maxClaimants: blockProp.claimants}
-	if fanOut {
-		ec.maxClaimants = min(RetryHandOffPeers, blockProp.claimants)
-	}
+		maxClaimants: blockProp.claimants}
+	var sender *PeerState
 	for _, peer := range peers {
 		c := peer.Claim(height, round)
 		ec.claims[peer] = c
 		if c.outstanding() > 0 {
 			ec.claimantCount++
 		}
-		if fanOut && from != "" && peer.peer.ID() == from {
-			ec.from = peer
+		if from != "" && peer.peer.ID() == from {
+			sender = peer
 		}
 	}
 	// only original parts are requested, not parity parts. Read after the claims, a part
@@ -241,6 +248,15 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 	for _, c := range ec.claims {
 		if c.outstanding() > 0 {
 			ec.unclaimed = ec.unclaimed.Sub(c.requests)
+		}
+	}
+	// at the current height an idle tip handed off fans out, as the sender may alone hold
+	// it, and so do the few parts nobody claims, as of a dropped push.
+	few := ec.claimantCount == 0 && !behind && len(ec.missing.GetTrueIndices()) <= RetryBacklogMin
+	if ec.fanOut = atHeight && (handedOff || few); ec.fanOut {
+		ec.from, ec.maxClaimants = sender, maxFanOut
+		if c := ec.claims[sender]; sender != nil && c.outstanding() > 0 && c.askedAt.Before(handedAt) {
+			ec.claimantCount--
 		}
 	}
 	return ec

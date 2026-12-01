@@ -592,7 +592,8 @@ func (blockProp *Reactor) expireRequests(ps *PeerState, height int64, round int3
 	if !catchup {
 		ps.DecreaseConcurrentReqs(int64(len(cleared.GetTrueIndices())))
 	}
-	if !catchup || handedOff {
+	// not while another claimant holds a handed-off entry's parts, so none is asked thrice.
+	if !catchup || handedOff && !othersHold(credits, ps, height, round) {
 		blockProp.requeueExpired(ps, height, round, cleared.Sub(prop.block.BitArray()))
 	}
 }
