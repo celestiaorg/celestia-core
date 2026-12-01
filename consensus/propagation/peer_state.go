@@ -247,16 +247,15 @@ func (d *PeerState) GetRemainingRequests(height int64, round int32) int {
 	return d.remainingRequests[height][round]
 }
 
+// DecreaseConcurrentReqs lowers the concurrent request count by sub, to zero at least. It
+// may run concurrently with other updates of the count.
 func (d *PeerState) DecreaseConcurrentReqs(sub int64) {
-	concurrentReqs := d.concurrentReqs.Load()
-	if concurrentReqs == 0 {
-		return
+	for {
+		current := d.concurrentReqs.Load()
+		if current == 0 || d.concurrentReqs.CompareAndSwap(current, max(current-sub, 0)) {
+			return
+		}
 	}
-	if concurrentReqs < sub {
-		d.concurrentReqs.Store(0)
-		return
-	}
-	d.concurrentReqs.Store(d.concurrentReqs.Load() - sub)
 }
 
 // AddHaves sets the haves for a given height and round.
