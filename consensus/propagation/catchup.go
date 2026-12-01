@@ -3,6 +3,8 @@ package propagation
 import (
 	"bytes"
 	"math/rand"
+	"sort"
+	"time"
 
 	proptypes "github.com/cometbft/cometbft/consensus/propagation/types"
 	"github.com/cometbft/cometbft/libs/bits"
@@ -12,86 +14,326 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
-// retryWants ensure that all data for all unpruned compact blocks is requested.
+// retryWants asks for the unclaimed missing parts of every unfinished catch-up entry.
 func (blockProp *Reactor) retryWants() {
+	blockProp.retry(nil)
+}
+
+// retry runs a claim pass that asks for the unclaimed parts of only, or of every
+// unfinished catch-up entry if only is nil.
+func (blockProp *Reactor) retry(only *proposalData) {
 	if !blockProp.started.Load() {
 		return
 	}
-	data := blockProp.unfinishedHeights()
 	peers := blockProp.getPeers()
-	for _, prop := range data {
-		height, round := prop.compactBlock.Proposal.Height, prop.compactBlock.Proposal.Round
+	blockProp.claimMtx.Lock()
+	defer blockProp.claimMtx.Unlock()
+	blockProp.claimPass(blockProp.sortedUnfinished(), peers, func(prop *proposalData) bool {
+		return only == nil || prop == only
+	})
+}
 
-		if prop.block.IsComplete() {
-			continue
-		}
-		// only re-request original parts that are missing, not parity parts.
-		missing := prop.block.MissingOriginal()
-		if missing.IsEmpty() {
-			blockProp.Logger.Error("no missing parts yet block is incomplete", "height", height, "round", round)
-			continue
-		}
-
-		schema.WriteRetries(blockProp.traceClient, height, round, missing.String())
-
-		// make requests from different peers
-		peers = shuffle(peers)
-
-		for _, peer := range peers {
-			if peer.consensusPeerState.GetHeight() < height-1 {
-				blockProp.Logger.Debug("retryWants: skipping peer")
-				continue
-			}
-			mc := missing.Copy()
-
-			// A peer may drop a request, for example when its send queue is
-			// full or its stored parts budget is used up. Let old requests
-			// expire so that they can be sent to this peer again.
-			peer.ExpireRequests(height, round, blockProp.requestTimeout)
-			// requests expire after requestTimeout, so a peer that parked the want or sent
-			// another block's parts is asked again.
-			reqs, has := peer.GetRequests(height, round)
-			if has {
-				mc = mc.Sub(reqs)
-			}
-
-			if mc.IsEmpty() {
-				continue
-			}
-
-			missingPartsCount := countRemainingParts(int(prop.block.Total()), len(prop.block.BitArray().GetTrueIndices()))
-			if missingPartsCount == 0 {
-				continue
-			}
-			e := p2p.Envelope{
-				ChannelID: WantChannel,
-				Message: &protoprop.WantParts{
-					Parts:             *mc.ToProto(),
-					Height:            height,
-					Round:             round,
-					Prove:             true,
-					MissingPartsCount: missingPartsCount,
-				},
-			}
-
-			if !peer.RequestParts(height, round, mc, e) {
-				blockProp.Logger.Error("failed to send want part", "peer", peer.peer.ID(), "height", height, "round", round)
-				continue
-			}
-
-			schema.WriteCatchupRequest(blockProp.traceClient, height, round, mc.String(), string(peer.peer.ID()))
-
-			// subtract the parts we just requested. The count includes this
-			// peer's request, hence > rather than >=.
-			for _, partIndex := range mc.GetTrueIndices() {
-				reqLimit := ReqLimit(int(prop.block.Total()))
-				reqsCount := blockProp.countRequests(height, round, partIndex)
-				if len(reqsCount) > reqLimit {
-					missing.SetIndex(partIndex, false)
-				}
+// scan expires requests of every unfinished entry, then claims the unclaimed parts of
+// catch-up entries.
+func (blockProp *Reactor) scan() {
+	if !blockProp.started.Load() {
+		return
+	}
+	defer func() { blockProp.lastScan.Store(time.Now().UnixNano()) }()
+	entries := blockProp.sortedUnfinished()
+	peers := blockProp.getPeers()
+	// after a stall, such as a paused process, expiry waits a scan: the heights and parts
+	// peers sent meanwhile are not read yet.
+	if !blockProp.stalled() {
+		credits := lastCredits(peers)
+		for _, prop := range entries {
+			for _, peer := range peers {
+				blockProp.expireRequests(peer, prop.compactBlock.Proposal.Height, prop.compactBlock.Proposal.Round, credits)
 			}
 		}
 	}
+	blockProp.claimMtx.Lock()
+	defer blockProp.claimMtx.Unlock()
+	blockProp.handOffIdleTip(entries, peers)
+	blockProp.claimPass(entries, peers, func(*proposalData) bool { return true })
+}
+
+// stalled reports whether no scan ended within requestTimeout, as after a paused process.
+func (blockProp *Reactor) stalled() bool {
+	last := blockProp.lastScan.Load()
+	return last != 0 && time.Since(time.Unix(0, last)) > blockProp.requestTimeout
+}
+
+// isCurrentTip reports whether prop is the entry at the current height and round and
+// not a catch-up entry.
+func (blockProp *Reactor) isCurrentTip(prop *proposalData) bool {
+	blockProp.pmtx.Lock()
+	defer blockProp.pmtx.Unlock()
+	return blockProp.isCurrentTipLocked(prop)
+}
+
+// isCurrentTipLocked is isCurrentTip for a caller holding pmtx.
+func (blockProp *Reactor) isCurrentTipLocked(prop *proposalData) bool {
+	height, round := prop.compactBlock.Proposal.Height, prop.compactBlock.Proposal.Round
+	return blockProp.proposals[height][round] == prop && !prop.catchup &&
+		height == blockProp.height && round == blockProp.round
+}
+
+// handOffIdleTip makes the current tip a catch-up entry once no peer holds a request there
+// and it gained no part for requestTimeout: nothing else asks for it when its requester
+// left, a want failed to send or no peer announced it. The caller must hold claimMtx.
+func (blockProp *Reactor) handOffIdleTip(entries []*proposalData, peers []*PeerState) {
+	now := time.Now()
+	for _, prop := range entries {
+		if count := prop.block.Count(); count != prop.partCount {
+			prop.partCount, prop.lastProgress = count, now
+		}
+		height, round := prop.compactBlock.Proposal.Height, prop.compactBlock.Proposal.Round
+		if !blockProp.tipHandoff.Load() || now.Sub(prop.lastProgress) < blockProp.requestTimeout ||
+			!blockProp.isCurrentTip(prop) || prop.block.IsComplete() {
+			continue
+		}
+		outstanding := 0
+		for _, peer := range peers {
+			outstanding += peer.Claim(height, round).outstanding()
+		}
+		if outstanding > 0 {
+			continue
+		}
+		blockProp.catchUpTip(prop)
+	}
+}
+
+// catchUpTip makes prop, if still the current tip entry, a catch-up entry.
+func (blockProp *Reactor) catchUpTip(prop *proposalData) {
+	blockProp.pmtx.Lock()
+	tip := blockProp.isCurrentTipLocked(prop)
+	if tip {
+		prop.catchup = true
+	}
+	blockProp.pmtx.Unlock()
+	if !tip {
+		return
+	}
+	missing := prop.block.MissingOriginal()
+	for _, index := range missing.And(prop.maxRequests).GetTrueIndices() {
+		prop.maxRequests.SetIndex(index, false)
+	}
+}
+
+// sortedUnfinished returns the unfinished entries by ascending height, then round.
+func (blockProp *Reactor) sortedUnfinished() []*proposalData {
+	entries := blockProp.unfinishedHeights()
+	sort.Slice(entries, func(i, j int) bool {
+		a, b := entries[i].compactBlock.Proposal, entries[j].compactBlock.Proposal
+		return a.Height < b.Height || (a.Height == b.Height && a.Round < b.Round)
+	})
+	return entries
+}
+
+// entryClaims is the request state of every peer at one catch-up entry.
+type entryClaims struct {
+	prop          *proposalData
+	height        int64
+	round         int32
+	claims        map[*PeerState]claim
+	unclaimed     *bits.BitArray
+	claimantCount int
+}
+
+// loadClaims returns the claims at prop if it is a current, incomplete catch-up entry.
+// The caller must hold claimMtx.
+func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *entryClaims {
+	height, round := prop.compactBlock.Proposal.Height, prop.compactBlock.Proposal.Round
+	if prop.block.IsComplete() {
+		return nil
+	}
+	// skip an entry another block replaced since it was picked, and tip entries.
+	blockProp.pmtx.Lock()
+	current := blockProp.proposals[height][round] == prop && prop.catchup
+	blockProp.pmtx.Unlock()
+	if !current {
+		return nil
+	}
+	ec := &entryClaims{prop: prop, height: height, round: round, claims: make(map[*PeerState]claim, len(peers))}
+	for _, peer := range peers {
+		c := peer.Claim(height, round)
+		ec.claims[peer] = c
+		if c.outstanding() > 0 {
+			ec.claimantCount++
+		}
+	}
+	// only original parts are requested, not parity parts. Read after the claims, a part
+	// delivered meanwhile is held here, as its request is cleared only once it is added.
+	ec.unclaimed = prop.block.MissingOriginal()
+	for _, c := range ec.claims {
+		if c.outstanding() > 0 {
+			ec.unclaimed = ec.unclaimed.Sub(c.requests)
+		}
+	}
+	return ec
+}
+
+// candidates returns the peers at or above the entry's height, without the ones refused
+// there unless all are, existing claimants first, the others in random order.
+func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
+	var eligible, accepted []*PeerState
+	for _, peer := range shuffle(append([]*PeerState(nil), peers...)) {
+		if peer.consensusPeerState.GetHeight() < ec.height {
+			continue
+		}
+		eligible = append(eligible, peer)
+		if !ec.claims[peer].refused {
+			accepted = append(accepted, peer)
+		}
+	}
+	if len(accepted) == 0 {
+		accepted = eligible
+	}
+	sort.SliceStable(accepted, func(i, j int) bool {
+		return ec.claims[accepted[i]].outstanding() > 0 && ec.claims[accepted[j]].outstanding() == 0
+	})
+	return accepted
+}
+
+// claimPass asks peers for the unclaimed parts of the catch-up entries, in order. An entry
+// gains claimants only while no lower entry has unclaimed parts. Only entries for which
+// send reports true are asked.
+func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState, send func(*proposalData) bool) {
+	lowerUnclaimed := false
+	for _, prop := range entries {
+		ec := blockProp.loadClaims(prop, peers)
+		if ec == nil {
+			continue
+		}
+		if send(prop) {
+			cands := ec.candidates(peers)
+			expiredAll := ec.expiredAtAll(cands)
+			for _, peer := range cands {
+				blockProp.claimFor(ec, peer, expiredAll, !lowerUnclaimed)
+			}
+		}
+		lowerUnclaimed = lowerUnclaimed || !ec.unclaimed.IsEmpty()
+	}
+}
+
+// expiredAtAll returns the parts that expired at every candidate, or nil.
+func (ec *entryClaims) expiredAtAll(cands []*PeerState) *bits.BitArray {
+	var all *bits.BitArray
+	for i, peer := range cands {
+		expired := ec.claims[peer].expired
+		if expired == nil {
+			return nil
+		}
+		if i == 0 {
+			all = expired.Copy() // a BitArray op on itself would lock it twice
+		} else {
+			all = all.And(expired)
+		}
+	}
+	return all
+}
+
+// claimFor asks peer for the lowest unclaimed parts of the entry, up to the window, once half
+// its window there arrived; a new claimant only if newClaimant and the entry has room. Parts
+// expired at the peer only if in expiredAll.
+func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll *bits.BitArray, newClaimant bool) {
+	c := ec.claims[peer]
+	outstanding, window := c.outstanding(), blockProp.window
+	if outstanding > window/2 {
+		return
+	}
+	if outstanding == 0 && (!newClaimant || ec.claimantCount >= blockProp.claimants) {
+		return
+	}
+	parts := ec.unclaimed
+	if excluded := c.expired; excluded != nil {
+		if expiredAll != nil {
+			excluded = excluded.Sub(expiredAll)
+		}
+		parts = parts.Sub(excluded)
+	}
+	indices := parts.GetTrueIndices()
+	if len(indices) > window-outstanding {
+		indices = indices[:window-outstanding]
+	}
+	if len(indices) == 0 {
+		return
+	}
+	asked := bits.NewBitArray(parts.Size())
+	for _, index := range indices {
+		asked.SetIndex(index, true)
+	}
+	if !blockProp.askParts(ec, peer, asked) {
+		return
+	}
+	if outstanding == 0 {
+		ec.claimantCount++
+	}
+	ec.unclaimed = ec.unclaimed.Sub(asked)
+}
+
+// askParts sends peer a catch-up want for parts at the entry and records the claim.
+func (blockProp *Reactor) askParts(ec *entryClaims, peer *PeerState, parts *bits.BitArray) bool {
+	block := ec.prop.block
+	missingPartsCount := countRemainingParts(int(block.Total()), len(block.BitArray().GetTrueIndices()))
+	if missingPartsCount == 0 {
+		return false
+	}
+	e := p2p.Envelope{
+		ChannelID: WantChannel,
+		Message: &protoprop.WantParts{
+			Parts:             *parts.ToProto(),
+			Height:            ec.height,
+			Round:             ec.round,
+			Prove:             true,
+			MissingPartsCount: missingPartsCount,
+		},
+	}
+	if !peer.RequestParts(ec.height, ec.round, parts, e) {
+		blockProp.Logger.Error("failed to send want part", "peer", peer.peer.ID(), "height", ec.height, "round", ec.round)
+		return false
+	}
+	schema.WriteCatchupRequest(blockProp.traceClient, ec.height, ec.round, parts.String(), string(peer.peer.ID()))
+	c := ec.claims[peer]
+	if c.requests == nil {
+		c.requests = parts.Copy()
+	} else {
+		c.requests = c.requests.Or(parts)
+	}
+	ec.claims[peer] = c
+	for other := range ec.claims {
+		if other != peer {
+			other.ClearExpired(ec.height, ec.round, parts)
+		}
+	}
+	return true
+}
+
+// refill asks peer for the next unclaimed parts of a catch-up entry it holds requests at,
+// once half its window there arrived.
+func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
+	blockProp.pmtx.Lock()
+	prop := blockProp.proposals[height][round]
+	blockProp.pmtx.Unlock()
+	if prop == nil {
+		return
+	}
+	c := peer.Claim(height, round)
+	if c.refused || c.outstanding() == 0 || c.outstanding() > blockProp.window/2 {
+		return
+	}
+	blockProp.claimMtx.Lock()
+	defer blockProp.claimMtx.Unlock()
+	ec := blockProp.loadClaims(prop, blockProp.getPeers())
+	if ec == nil {
+		return
+	}
+	// the peer may have been removed since its part arrived.
+	if _, ok := ec.claims[peer]; !ok {
+		return
+	}
+	blockProp.claimFor(ec, peer, ec.expiredAtAll(ec.candidates(blockProp.getPeers())), true)
 }
 
 // AddBlock stores a complete block that has a polka or commit at (height, round), so peers'
@@ -112,11 +354,10 @@ func (blockProp *Reactor) addBlock(height int64, round int32, parts *types.PartS
 		return
 	}
 	psh := parts.Header()
-	entry := &proposalData{
-		compactBlock: &proptypes.CompactBlock{Proposal: types.Proposal{Height: height, Round: round}},
-		block:        proptypes.NewCombinedPartSetFromOriginal(parts, true),
-		maxRequests:  bits.NewBitArray(int(psh.Total * 2)),
-	}
+	entry := newProposalData(
+		&proptypes.CompactBlock{Proposal: types.Proposal{Height: height, Round: round}},
+		proptypes.NewCombinedPartSetFromOriginal(parts, true),
+	)
 	blockProp.pmtx.Lock()
 	defer blockProp.pmtx.Unlock()
 	if blockProp.proposals[height] == nil {
@@ -162,9 +403,9 @@ func (blockProp *Reactor) AddCommitment(height int64, round int32, psh *types.Pa
 		existingPSH := blockProp.proposals[height][round].block.Original().Header()
 		if existingPSH.Total == psh.Total && bytes.Equal(existingPSH.Hash, psh.Hash) {
 			// a proposal we hold only partly may be committed after we moved on to a later round.
+			// Its parts may still be arriving, so the scan, not an immediate retry, re-requests it.
 			if existing := blockProp.proposals[height][round]; !existing.catchup && !existing.block.IsComplete() {
 				existing.catchup = true
-				go blockProp.retryWants()
 			}
 			return
 		}
@@ -181,23 +422,14 @@ func (blockProp *Reactor) AddCommitment(height int64, round int32, psh *types.Pa
 
 	// built only now: an entry that already holds this part set needs none.
 	combinedSet := proptypes.NewCombinedPartSetFromOriginal(types.NewPartSetFromHeader(*psh, types.BlockPartSizeBytes), true)
-	blockProp.proposals[height][round] = &proposalData{
-		compactBlock: &proptypes.CompactBlock{
-			Proposal: types.Proposal{
-				Height: height,
-				Round:  round,
-			},
-		},
-		catchup:     true,
-		block:       combinedSet,
-		maxRequests: bits.NewBitArray(int(psh.Total * 2)), // this assumes that the parity parts are the same size
-	}
+	entry := newProposalData(&proptypes.CompactBlock{Proposal: types.Proposal{Height: height, Round: round}}, combinedSet)
+	entry.catchup = true
+	blockProp.proposals[height][round] = entry
 
 	// increment the local copies of the height and round
 	blockProp.height = height
 	blockProp.round = 0
-	blockProp.ticker.Reset(RetryTime)
-	go blockProp.retryWants()
+	go blockProp.retry(entry)
 }
 
 // serveCommitted fills incomplete entries of the committed block from the store and
@@ -350,7 +582,7 @@ func (blockProp *Reactor) handleCachedCompactBlock(cb *proptypes.CompactBlock) b
 		blockProp.Logger.Debug("cached proposal already exists", "height", cb.Proposal.Height, "round", cb.Proposal.Round)
 	}
 
-	propFound := false
+	var entry *proposalData
 	conflict := false
 	forward := false
 	blockProp.pmtx.Lock()
@@ -359,7 +591,7 @@ func (blockProp *Reactor) handleCachedCompactBlock(cb *proptypes.CompactBlock) b
 			if sameProposalIdentity(prop, cb) {
 				// catchup keeps it in unfinishedHeights: parts are fetched and delayed precommit is skipped.
 				prop.catchup = true
-				propFound = true
+				entry = prop
 				// forward the proposal to consensus only if it has not been
 				// forwarded already.
 				forward = !prop.forwarded
@@ -376,7 +608,7 @@ func (blockProp *Reactor) handleCachedCompactBlock(cb *proptypes.CompactBlock) b
 			"block_id", cb.Proposal.BlockID.String())
 		return false
 	}
-	if !propFound {
+	if entry == nil {
 		return false
 	}
 
@@ -384,8 +616,7 @@ func (blockProp *Reactor) handleCachedCompactBlock(cb *proptypes.CompactBlock) b
 	// consensus holds its locks, and the consumer of proposalChan and partChan
 	// feeds that same routine. Never block here: hand the proposal and any
 	// parts recovered from the mempool to consensus from a separate goroutine.
-	blockProp.ticker.Reset(RetryTime)
-	go blockProp.deliverCachedCompactBlock(cb, forward)
+	go blockProp.deliverCachedCompactBlock(cb, entry, forward)
 	return true
 }
 
@@ -393,7 +624,7 @@ func (blockProp *Reactor) handleCachedCompactBlock(cb *proptypes.CompactBlock) b
 // consensus (if forward is true), recovers its parts from the mempool, and
 // requests the remaining parts. It may block on proposalChan and partChan, so
 // it must not run on the consensus receive routine.
-func (blockProp *Reactor) deliverCachedCompactBlock(cb *proptypes.CompactBlock, forward bool) {
+func (blockProp *Reactor) deliverCachedCompactBlock(cb *proptypes.CompactBlock, entry *proposalData, forward bool) {
 	if forward {
 		select {
 		case <-blockProp.ctx.Done():
@@ -409,7 +640,7 @@ func (blockProp *Reactor) deliverCachedCompactBlock(cb *proptypes.CompactBlock, 
 	blockProp.recoverPartsFromMempool(cb)
 
 	// Immediately trigger part requests (like AddCommitment)
-	blockProp.retryWants()
+	blockProp.retry(entry)
 }
 
 // sameProposalIdentity reports whether an existing proposal entry refers to the

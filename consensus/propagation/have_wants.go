@@ -1,9 +1,11 @@
 package propagation
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	mathbits "math/bits"
+	"time"
 
 	"github.com/cometbft/cometbft/crypto/merkle"
 	"github.com/cometbft/cometbft/proto/tendermint/crypto"
@@ -139,6 +141,7 @@ func (blockProp *Reactor) requestFromPeer(ps *PeerState) {
 				return
 			}
 			waitingForParts = false
+			blockProp.refill(ps, part.height, part.round)
 			if !blockProp.safeRelevant(part.height, part.round) {
 				continue
 			}
@@ -155,7 +158,9 @@ func (blockProp *Reactor) requestFromPeer(ps *PeerState) {
 				wants    *proptypes.WantParts
 				parts    *proptypes.CombinedPartSet
 				fullReqs *bits.BitArray
+				catchup  bool
 			)
+		haves:
 			for i := min(canSend, int64(len(ps.receivedHaves))); i > 0; {
 				if len(ps.receivedHaves) == 0 {
 					break
@@ -183,6 +188,11 @@ func (blockProp *Reactor) requestFromPeer(ps *PeerState) {
 						blockProp.Logger.Error("couldn't find proposal when filtering requests", "height", have.height, "round", have.round)
 						break
 					}
+					catchup = blockProp.isCatchup(have.height, have.round)
+				}
+				// a peer that committed the height serves it from its store, which holds no parity.
+				if have.index >= parts.Original().Total() && ps.consensusPeerState.GetHeight() > have.height {
+					continue
 				}
 
 				missingPartsCount := countRemainingParts(int(parts.Total()), len(parts.BitArray().GetTrueIndices()))
@@ -213,13 +223,16 @@ func (blockProp *Reactor) requestFromPeer(ps *PeerState) {
 					fullReqs.SetIndex(int(have.index), true)
 					continue
 				}
+				// at a catch-up entry the claim pass alone asks again for a part already asked.
+				if catchup && len(reqs) > 0 {
+					continue
+				}
 
 				// don't request the part from this peer if we've already requested it
 				// from them.
 				for _, p := range reqs {
-					// p == peer means we have already requested the part from this peer.
 					if p == ps.peer.ID() {
-						continue
+						continue haves
 					}
 				}
 
@@ -489,6 +502,8 @@ func (blockProp *Reactor) sendWant(ps *PeerState, want *proptypes.WantParts) {
 		Message:   want.ToProto(),
 	}
 
+	// clear expired requests first, so adding new ones does not revive them.
+	blockProp.expireRequests(ps, want.Height, want.Round, nil)
 	if !ps.RequestParts(want.Height, want.Round, want.Parts, e) {
 		blockProp.Logger.Error("failed to send part state", "peer", ps.peer.ID(), "height", want.Height, "round", want.Round)
 		return
@@ -508,11 +523,11 @@ func (blockProp *Reactor) sendWant(ps *PeerState, want *proptypes.WantParts) {
 	ps.IncreaseConcurrentReqs(int64(len(want.Parts.GetTrueIndices())))
 }
 
-// countRequests returns the number of requests for a given part.
+// countRequests returns the peers with an outstanding request for a given part.
 func (blockProp *Reactor) countRequests(height int64, round int32, part int) []p2p.ID {
 	peers := make([]p2p.ID, 0)
 	for _, peer := range blockProp.getPeers() {
-		reqs, has := peer.GetRequests(height, round)
+		reqs, has := peer.OutstandingRequests(height, round)
 		if has {
 			index := reqs.GetIndex(part)
 			if index {
@@ -521,6 +536,116 @@ func (blockProp *Reactor) countRequests(height int64, round int32, part int) []p
 		}
 	}
 	return peers
+}
+
+// lastCredits returns when each peer last sent a requested part.
+func lastCredits(peers []*PeerState) map[*PeerState]time.Time {
+	credits := make(map[*PeerState]time.Time, len(peers))
+	for _, peer := range peers {
+		credits[peer] = peer.LastCredit()
+	}
+	return credits
+}
+
+// expireRequests clears ps's requests at height and round once it sent no requested part at
+// or below them for the timeout while another peer in credits did (or, at a catch-up entry,
+// no other peer holds requests there), else for twice that, and reopens the request limit.
+func (blockProp *Reactor) expireRequests(ps *PeerState, height int64, round int32, credits map[*PeerState]time.Time) {
+	c := ps.Claim(height, round)
+	if c.requests == nil || c.requests.IsEmpty() {
+		return
+	}
+	blockProp.pmtx.Lock()
+	prop := blockProp.proposals[height][round]
+	catchup := prop != nil && prop.catchup
+	blockProp.pmtx.Unlock()
+	timeout, now := blockProp.requestTimeout, time.Now()
+	if catchup {
+		timeout = blockProp.catchupTimeout
+	}
+	if now.Sub(c.clock) < timeout {
+		return
+	}
+	if credits == nil {
+		credits = lastCredits(blockProp.getPeers())
+	}
+	otherDelivered := false
+	for peer, at := range credits {
+		if peer != ps && at.After(c.clock) {
+			otherDelivered = true
+			break
+		}
+	}
+	// nobody else waiting at a catch-up entry means the others are idle, not stalled.
+	othersIdle := catchup && !othersHold(credits, ps, height, round)
+	if !otherDelivered && !othersIdle && now.Sub(c.clock) < 2*timeout {
+		return
+	}
+	refused := ps.LastCredit().After(c.clock)
+	cleared := ps.ExpireClaim(height, round, c.clock, catchup, refused)
+	if cleared == nil || prop == nil {
+		return
+	}
+	blockProp.reopenMaxRequests(prop, height, round, cleared)
+	if !catchup {
+		ps.DecreaseConcurrentReqs(int64(len(cleared.GetTrueIndices())))
+		blockProp.requeueExpired(ps, height, round, cleared.Sub(prop.block.BitArray()))
+	}
+}
+
+// othersHold reports whether a peer in peers other than ps holds requests at height and round.
+func othersHold(peers map[*PeerState]time.Time, ps *PeerState, height int64, round int32) bool {
+	for peer := range peers {
+		if peer != ps && peer.HasRequests(height, round) {
+			return true
+		}
+	}
+	return false
+}
+
+// reopenMaxRequests lets haves request again the parts in cleared that were at the
+// request limit and no longer are.
+func (blockProp *Reactor) reopenMaxRequests(prop *proposalData, height int64, round int32, cleared *bits.BitArray) {
+	limit := ReqLimit(int(prop.block.Total()))
+	for _, index := range cleared.And(prop.maxRequests).GetTrueIndices() {
+		if len(blockProp.countRequests(height, round, index)) < limit {
+			prop.maxRequests.SetIndex(index, false)
+		}
+	}
+}
+
+// requeueExpired queues expired tip requests to ps as haves of every other peer that
+// announced them, or of ps if no other did, so the have path asks again.
+func (blockProp *Reactor) requeueExpired(ps *PeerState, height int64, round int32, parts *bits.BitArray) {
+	if parts.IsEmpty() {
+		return
+	}
+	var announcers []*PeerState
+	self := false
+	for _, peer := range blockProp.getPeers() {
+		haves, has := peer.GetHaves(height, round)
+		if !has || haves.And(parts).IsEmpty() {
+			continue
+		}
+		if peer == ps {
+			self = true
+			continue
+		}
+		announcers = append(announcers, peer)
+	}
+	if len(announcers) == 0 && self {
+		announcers = append(announcers, ps)
+	}
+	for _, peer := range announcers {
+		haves, _ := peer.GetHaves(height, round)
+		for _, index := range haves.And(parts).GetTrueIndices() {
+			select {
+			case peer.receivedHaves <- request{height: height, round: round, index: uint32(index)}:
+			default:
+			}
+		}
+		peer.RequestsReady()
+	}
 }
 
 // broadcastHaves gossips the provided have msg to all peers except to the
@@ -734,6 +859,9 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 	// Only an incomplete cached entry can use a part, so never read the store here.
 	cb, parts, has, _ := blockProp.getCachedState(part.Height, part.Round, part.Proof != nil)
 	if !has {
+		if p != nil {
+			blockProp.creditLate(p, part)
+		}
 		blockProp.Logger.Debug("received part for unknown proposal", "peer", peer, "height", part.Height, "round", part.Round)
 		// blockProp.Switch.StopPeerForError(p.peer, errors.New("received recovery part for unknown proposal"))
 		return
@@ -743,10 +871,12 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 	// allowance. A part is still taken after the originals complete: it was
 	// requested, and peers may want it because the request advertised it.
 	if parts.HasPart(int(part.Index)) {
+		blockProp.creditCopy(p, cb, parts, part)
 		return
 	}
 	// catchup entries hold no parity set to add to.
 	if !parts.TakesPart(part.Index) {
+		blockProp.creditCopy(p, cb, parts, part)
 		return
 	}
 
@@ -796,10 +926,14 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 		}
 	}
 
-	// if the part was not added and there was no error, the part has already
-	// been seen, and therefore doesn't need to be cleared.
+	// if the part was not added and there was no error, another copy or a decode added it
+	// since HasPart: it needs no clearing, but the peer still sent it.
 	if !added {
+		blockProp.creditCopy(p, cb, parts, part)
 		return
+	}
+	if p != nil {
+		p.ReceivedPart(part.Height, part.Round, part.Index)
 	}
 
 	// tell the other peers we have the pushed part, so they can request it.
@@ -862,6 +996,42 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 	}
 	blockProp.publishLocalParts(part.Height, part.Round, recovered)
 	go blockProp.buildParity(cb, parts)
+}
+
+// creditLate credits p for a part of an entry the node moved past while it is cached.
+func (blockProp *Reactor) creditLate(p *PeerState, part *proptypes.RecoveryPart) {
+	if cb, parts, cached, _ := blockProp.getCachedState(part.Height, part.Round, true); cached {
+		blockProp.creditCopy(p, cb, parts, part)
+	}
+}
+
+// creditCopy credits p, once, for a part ever asked of it, even after its request expired,
+// if it matches the part the entry holds or else the block's proof.
+func (blockProp *Reactor) creditCopy(p *PeerState, cb *proptypes.CompactBlock, parts *proptypes.CombinedPartSet, part *proptypes.RecoveryPart) {
+	// before the compare or proof, so an unasked copy costs nothing.
+	if p == nil || !p.Requested(part.Height, part.Round, part.Index) {
+		return
+	}
+	held, ok := parts.GetPart(part.Index)
+	if ok && bytes.Equal(held.Bytes, part.Data) || !ok && provenBy(cb, part) {
+		p.ReceivedPart(part.Height, part.Round, part.Index)
+	}
+}
+
+// provenBy reports whether cb's proof for the part's index verifies its data.
+func provenBy(cb *proptypes.CompactBlock, part *proptypes.RecoveryPart) bool {
+	if cb == nil {
+		return false
+	}
+	proof := cb.GetProof(part.Index)
+	if proof == nil {
+		return false
+	}
+	root := cb.Proposal.BlockID.PartSetHeader.Hash
+	if part.Index >= cb.Proposal.BlockID.PartSetHeader.Total {
+		root = cb.BpHash
+	}
+	return proof.Verify(root, part.Data) == nil
 }
 
 // buildParity encodes the parity of a complete block, serves the wants parked

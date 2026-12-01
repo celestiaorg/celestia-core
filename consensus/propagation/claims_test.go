@@ -1,0 +1,767 @@
+package propagation
+
+import (
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	proptypes "github.com/cometbft/cometbft/consensus/propagation/types"
+	"github.com/cometbft/cometbft/libs/bits"
+	propproto "github.com/cometbft/cometbft/proto/tendermint/propagation"
+	"github.com/cometbft/cometbft/state"
+	"github.com/cometbft/cometbft/types"
+)
+
+// claimFixture is a catch-up entry for a real block with peers at its height and the
+// retry scan stopped.
+type claimFixture struct {
+	r      *Reactor
+	peers  []*recordingPeer
+	parts  *types.PartSet
+	entry  *proposalData
+	height int64
+}
+
+// newClaimFixture returns a fixture with a fixed window and the given peers, each of which
+// may claim, holding every part but missing.
+func newClaimFixture(t *testing.T, peers, window int, missing ...int) *claimFixture {
+	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
+	stopSwitchesOnCleanup(t, switches)
+	r := reactors[0]
+	r.ticker.Stop()
+	r.window, r.claimants = window, max(peers, 1)
+	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
+	t.Cleanup(func() { cleanup(t) })
+	prop, parts, _, _ := createTestProposal(t, sm, pv, 1, 0, 2, 1000000)
+	f := &claimFixture{r: r, parts: parts, height: prop.Height}
+	f.entry = addCatchupEntry(r, prop.Height, 0, parts.Header())
+	if missing != nil {
+		skip := make(map[int]bool)
+		for _, i := range missing {
+			skip[i] = true
+		}
+		for i := 0; i < int(parts.Total()); i++ {
+			if !skip[i] {
+				_, err := f.entry.block.AddOriginalPart(parts.GetPart(i))
+				require.NoError(t, err)
+			}
+		}
+	}
+	for i := 0; i < peers; i++ {
+		f.addPeer(t, 10)
+	}
+	return f
+}
+
+func (f *claimFixture) addPeer(t *testing.T, height int64) *PeerState {
+	rp := addRecordingPeer(t, f.r, 0)
+	ps := f.r.getPeer(rp.ID())
+	ps.SetConsensusPeerState(&MockPeerStateEditor{height: height})
+	f.peers = append(f.peers, rp)
+	return ps
+}
+
+func (f *claimFixture) ps(peer int) *PeerState { return f.r.getPeer(f.peers[peer].ID()) }
+
+// asked returns the parts outstanding at the peer at height.
+func (f *claimFixture) asked(peer int, height int64) []int {
+	reqs, has := f.ps(peer).OutstandingRequests(height, 0)
+	if !has {
+		return nil
+	}
+	return reqs.GetTrueIndices()
+}
+
+// deliver hands the reactor part i of the entry from the given peer.
+func (f *claimFixture) deliver(peer, i int) {
+	f.deliverAt(peer, f.height, i)
+}
+
+// deliverAt hands the reactor part i of the entry at height from the given peer.
+func (f *claimFixture) deliverAt(peer int, height int64, i int) {
+	part := f.parts.GetPart(i)
+	f.r.handleRecoveryPart(f.peers[peer].ID(), &proptypes.RecoveryPart{Height: height, Round: 0, Index: part.Index, Data: part.Bytes, Proof: &part.Proof})
+}
+
+// age moves the peer's last request and requested part at height back by d.
+func (f *claimFixture) age(peer int, height int64, d time.Duration) {
+	ageRequests(f.ps(peer), height, 0, d)
+}
+
+func requireDisjoint(t *testing.T, a, b []int) {
+	t.Helper()
+	for _, x := range a {
+		require.NotContains(t, b, x)
+	}
+}
+
+// claimants returns the peers holding requests at height and every part asked of them.
+func (f *claimFixture) claimants(height int64) (n int, all []int) {
+	for i := range f.peers {
+		if asked := f.asked(i, height); len(asked) > 0 {
+			n++
+			all = append(all, asked...)
+		}
+	}
+	return n, all
+}
+
+// TestClaimWindowBoundsWant asserts that a catch-up want asks one peer for at most its
+// window of the lowest missing parts.
+func TestClaimWindowBoundsWant(t *testing.T) {
+	f := newClaimFixture(t, 1, 4)
+	require.Greater(t, int(f.parts.Total()), 4)
+	f.r.retryWants()
+	require.Equal(t, []int{0, 1, 2, 3}, f.asked(0, f.height))
+	require.Equal(t, 1, f.peers[0].sentWants())
+}
+
+// TestClaimantsHoldDisjointSlices asserts that at most the claimant limit of peers hold
+// requests at an entry, each a disjoint window.
+func TestClaimantsHoldDisjointSlices(t *testing.T) {
+	f := newClaimFixture(t, 6, 4)
+	f.r.claimants = 4
+	require.Greater(t, int(f.parts.Total()), 6*4)
+	f.r.retryWants()
+	n, all := f.claimants(f.height)
+	require.Equal(t, 4, n)
+	require.ElementsMatch(t, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, all)
+
+	f.r.retryWants()
+	n, all = f.claimants(f.height)
+	require.Equal(t, 4, n, "full windows are not topped up")
+	require.Len(t, all, 16)
+}
+
+// TestCatchupDefaults asserts the shipped catch-up bounds: windows of 64 parts, one
+// claimant and a 2 s claim timeout.
+func TestCatchupDefaults(t *testing.T) {
+	require.Equal(t, 64, RetryWindow)
+	require.Equal(t, 1, RetryClaimants)
+	require.Equal(t, 2*time.Second, CatchupRequestTimeout)
+}
+
+// TestRefillAtHalfWindow asserts that a claimant is asked for the next unclaimed parts
+// once half its window arrived, up to its window.
+func TestRefillAtHalfWindow(t *testing.T) {
+	f := newClaimFixture(t, 1, 4)
+	go f.r.requestFromPeer(f.ps(0))
+	f.r.retryWants()
+	require.Equal(t, []int{0, 1, 2, 3}, f.asked(0, f.height))
+
+	f.deliver(0, 0)
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, 1, f.peers[0].sentWants(), "three of four outstanding is above half")
+
+	f.deliver(0, 1)
+	require.Eventually(t, func() bool { return f.peers[0].sentWants() == 2 }, time.Second, 5*time.Millisecond)
+	require.Equal(t, []int{2, 3, 4, 5}, f.asked(0, f.height))
+}
+
+// TestSortedUnfinishedAscending asserts that the scan visits entries by ascending height,
+// then round, although the cache is a map.
+func TestSortedUnfinishedAscending(t *testing.T) {
+	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
+	stopSwitchesOnCleanup(t, switches)
+	r := reactors[0]
+	r.ticker.Stop()
+	for _, h := range []int64{7, 3, 5, 1, 6, 2, 4} {
+		addCatchupEntry(r, h, 0, types.PartSetHeader{Total: 4, Hash: []byte{byte(h)}})
+	}
+	addCatchupEntry(r, 4, 2, types.PartSetHeader{Total: 4, Hash: []byte{42}})
+	entries := r.sortedUnfinished()
+	got := make([][2]int64, 0, len(entries))
+	for _, prop := range entries {
+		got = append(got, [2]int64{prop.compactBlock.Proposal.Height, int64(prop.compactBlock.Proposal.Round)})
+	}
+	require.Equal(t, [][2]int64{{1, 0}, {2, 0}, {3, 0}, {4, 0}, {4, 2}, {5, 0}, {6, 0}, {7, 0}}, got)
+}
+
+// TestHigherEntryWaitsForLowerClaims asserts that an entry gains claimants only once no
+// lower entry has unclaimed parts.
+func TestHigherEntryWaitsForLowerClaims(t *testing.T) {
+	f := newClaimFixture(t, 1, 4)
+	next := f.height + 1
+	addCatchupEntry(f.r, next, 0, f.parts.Header())
+	f.r.retryWants()
+	require.Equal(t, []int{0, 1, 2, 3}, f.asked(0, f.height))
+	require.Empty(t, f.asked(0, next), "the lower entry still has unclaimed parts")
+
+	f.r.window = 64
+	f.r.retryWants()
+	require.Len(t, f.asked(0, f.height), int(f.parts.Total()))
+	require.Len(t, f.asked(0, next), int(f.parts.Total()), "the lower entry is fully claimed")
+}
+
+// TestClaimExpiresOnlyIfAnotherPeerDelivered asserts that a claim expires after the
+// timeout only if another peer sent a requested part meanwhile, else after twice it.
+func TestClaimExpiresOnlyIfAnotherPeerDelivered(t *testing.T) {
+	timeout := CatchupRequestTimeout
+	t.Run("another peer delivered", func(t *testing.T) {
+		f := newClaimFixture(t, 2, 4)
+		f.r.retryWants()
+		first := f.asked(0, f.height)
+		f.age(0, f.height, 3*timeout/2)
+		f.r.scan()
+		require.Equal(t, first, f.asked(0, f.height), "no peer delivered: the link may be stalled")
+
+		f.deliver(1, f.asked(1, f.height)[0])
+		f.r.scan()
+		requireDisjoint(t, f.asked(0, f.height), first)
+	})
+	t.Run("global stall", func(t *testing.T) {
+		f := newClaimFixture(t, 2, 4)
+		f.r.retryWants()
+		first := f.asked(0, f.height)
+		f.age(0, f.height, 2*timeout)
+		f.r.scan()
+		requireDisjoint(t, f.asked(0, f.height), first)
+		require.False(t, f.ps(0).Claim(f.height, 0).refused)
+	})
+}
+
+// TestRefillNeverAsksDeliveredPart asserts that a refill does not ask for a part another
+// claimant delivered while the refill read the claims: added, then its request cleared.
+func TestRefillNeverAsksDeliveredPart(t *testing.T) {
+	f := newClaimFixture(t, 2, 16, 0, 1)
+	claimant, refiller, total := f.ps(0), f.ps(1), int(f.parts.Total())
+	claimant.AddRequests(f.height, 0, createBitArray(2*total, []int{0}))
+	refiller.AddRequests(f.height, 0, createBitArray(2*total, []int{1}))
+	claimant.mtx.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.r.refill(refiller, f.height, 0)
+	}()
+	time.Sleep(100 * time.Millisecond) // the refill waits to read the claimant's claim
+	_, err := f.entry.block.AddOriginalPart(f.parts.GetPart(0))
+	require.NoError(t, err)
+	claimant.state[f.height][0].requests.SetIndex(0, false)
+	claimant.mtx.Unlock()
+	<-done
+	require.Zero(t, f.peers[1].sentWants(), "part 0 is held")
+}
+
+// TestRefusedOnlyWhenDeliveringElsewhere asserts that an expired peer is refused at an
+// entry only if it sent parts at another entry meanwhile, until a late part arrives.
+func TestRefusedOnlyWhenDeliveringElsewhere(t *testing.T) {
+	f := newClaimFixture(t, 3, 4)
+	f.r.retryWants()
+	next := f.height + 1
+	for _, peer := range []int{0, 1, 2} {
+		f.age(peer, f.height, 3*CatchupRequestTimeout/2)
+	}
+	// peer 0 serves a higher entry, peer 1 delivers nothing, peer 2 delivers here.
+	busy := f.ps(0)
+	busy.AddRequests(next, 0, createBitArray(int(f.parts.Total())*2, []int{0}))
+	busy.ReceivedPart(next, 0, 0)
+	f.deliver(2, f.asked(2, f.height)[0])
+
+	silent, busyAsked := f.asked(1, f.height), f.asked(0, f.height)
+	f.r.scan()
+	require.Empty(t, f.asked(0, f.height))
+	require.True(t, busy.Claim(f.height, 0).refused)
+	require.Equal(t, 1, f.peers[0].sentWants(), "a refused peer gets no new parts while others have room")
+	require.False(t, f.ps(1).Claim(f.height, 0).refused)
+	require.NotEmpty(t, f.asked(1, f.height), "an expired peer is asked for other parts")
+	requireDisjoint(t, f.asked(1, f.height), silent)
+
+	// a late part clears refused.
+	f.deliver(0, busyAsked[0])
+	require.False(t, busy.Claim(f.height, 0).refused)
+}
+
+// TestExpiredPartsAskedOfAnotherPeer asserts that parts expired at a peer are asked of a
+// different peer, and of the same peer only when it is alone.
+func TestExpiredPartsAskedOfAnotherPeer(t *testing.T) {
+	for range 8 {
+		f := newClaimFixture(t, 1, 4, 0, 1, 2, 3)
+		f.r.retryWants()
+		require.Equal(t, []int{0, 1, 2, 3}, f.asked(0, f.height))
+		f.addPeer(t, 10)
+		f.age(0, f.height, 2*CatchupRequestTimeout)
+		f.r.scan()
+		require.Equal(t, []int{0, 1, 2, 3}, f.asked(1, f.height))
+		require.Empty(t, f.asked(0, f.height))
+		require.Equal(t, 1, f.peers[0].sentWants())
+	}
+
+	f := newClaimFixture(t, 1, 4, 0, 1, 2, 3)
+	f.r.retryWants()
+	f.age(0, f.height, 2*CatchupRequestTimeout)
+	f.r.scan()
+	require.Equal(t, []int{0, 1, 2, 3}, f.asked(0, f.height), "a lone peer is asked again")
+}
+
+// TestLowerEntryPartsHoldHigherClaim asserts that a peer still sending parts of a lower
+// entry keeps its claim at a higher one, which expires once it stops.
+func TestLowerEntryPartsHoldHigherClaim(t *testing.T) {
+	f := newClaimFixture(t, 2, 4)
+	next := f.height + 1
+	addCatchupEntry(f.r, next, 0, f.parts.Header())
+	ps := f.ps(0)
+	ps.AddRequests(next, 0, createBitArray(int(f.parts.Total())*2, []int{0, 1, 2, 3}))
+	ps.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{0, 1, 2, 3}))
+	f.age(0, next, 3*CatchupRequestTimeout)
+	f.age(0, f.height, 3*CatchupRequestTimeout)
+	f.deliver(0, 0) // still draining the lower entry
+	f.ps(1).AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{4}))
+	f.deliver(1, 4) // another peer delivers
+
+	f.r.scan()
+	require.Equal(t, []int{0, 1, 2, 3}, f.asked(0, next), "the higher claim waits behind the lower one")
+
+	f.age(0, f.height, 2*CatchupRequestTimeout)
+	f.r.scan()
+	require.Empty(t, f.asked(0, next))
+	require.Empty(t, f.asked(0, f.height))
+}
+
+// newTipFixture returns a reactor whose current entry is a tip entry for a real compact
+// block, with recording peers at its height and the scan stopped.
+func newTipFixture(t *testing.T, peers int) (*Reactor, []*recordingPeer, *proptypes.CompactBlock, int) {
+	r, rps, cb, parts := newTipFixtureParts(t, peers)
+	return r, rps, cb, int(parts.Total()) * 2
+}
+
+// newTipFixtureParts is newTipFixture that returns the block's parts.
+func newTipFixtureParts(t *testing.T, peers int) (*Reactor, []*recordingPeer, *proptypes.CompactBlock, *types.PartSet) {
+	return newTipFixtureSized(t, peers, 1000000)
+}
+
+// newTipFixtureSized is newTipFixtureParts for a block of two txs of txSize bytes.
+func newTipFixtureSized(t *testing.T, peers, txSize int) (*Reactor, []*recordingPeer, *proptypes.CompactBlock, *types.PartSet) {
+	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
+	stopSwitchesOnCleanup(t, switches)
+	r := reactors[0]
+	r.ticker.Stop()
+	r.claimants = max(peers, 1) // every peer may claim
+	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
+	t.Cleanup(func() { cleanup(t) })
+	prop, parts, _, metaData := createTestProposal(t, sm, pv, 1, 0, 2, txSize)
+	cb, _ := createCompactBlock(t, prop, parts, metaData)
+	require.True(t, r.AddProposal(cb))
+	rps := make([]*recordingPeer, 0, peers)
+	for i := 0; i < peers; i++ {
+		rp := addRecordingPeer(t, r, 0)
+		r.getPeer(rp.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: prop.Height})
+		rps = append(rps, rp)
+	}
+	return r, rps, cb, parts
+}
+
+// setTipProgress moves the entry's last progress back by d.
+func setTipProgress(r *Reactor, height int64, round int32, d time.Duration) {
+	r.claimMtx.Lock()
+	defer r.claimMtx.Unlock()
+	r.proposals[height][round].lastProgress = time.Now().Add(-d)
+}
+
+// TestIdleTipHandedToClaimPass asserts that a tip entry nobody holds a request at and
+// that gained no part for the request timeout is asked for by the claim pass, with proofs.
+func TestIdleTipHandedToClaimPass(t *testing.T) {
+	r, peers, cb, total := newTipFixture(t, 3)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	r.getPeer(peers[0].ID()).AddRequests(h, round, createBitArray(total, []int{5}))
+	others := func() (wants []*propproto.WantParts) {
+		return append(peers[1].sentWantMsgs(), peers[2].sentWantMsgs()...)
+	}
+
+	setTipProgress(r, h, round, time.Hour)
+	r.scan()
+	require.Empty(t, others(), "a request is outstanding")
+
+	r.RemovePeer(peers[0], nil)
+	setTipProgress(r, h, round, 0)
+	r.scan()
+	require.Empty(t, others(), "a part arrived within the timeout")
+
+	setTipProgress(r, h, round, r.requestTimeout)
+	r.scan()
+	asked := map[uint32]bool{}
+	for _, want := range others() {
+		require.True(t, want.Prove)
+		ba := new(bits.BitArray)
+		ba.FromProto(&want.Parts)
+		for _, i := range ba.GetTrueIndices() {
+			asked[uint32(i)] = true
+		}
+	}
+	require.True(t, asked[5])
+}
+
+// TestRemovedPeerReopensRequestLimit asserts that a part held at the request limit by a
+// removed peer is requested from a fresh have.
+func TestRemovedPeerReopensRequestLimit(t *testing.T) {
+	r, peers, cb, total := newTipFixture(t, 3)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	r.getPeer(peers[0].ID()).AddRequests(h, round, createBitArray(total, []int{5}))
+	_, _, maxRequests, _ := r.getAllState(h, round, false)
+	maxRequests.SetIndex(5, true) // as a second announcer's have at the limit does
+
+	r.RemovePeer(peers[0], nil)
+	require.False(t, maxRequests.GetIndex(5))
+
+	third := r.getPeer(peers[2].ID())
+	t.Cleanup(third.cancel)
+	go r.requestFromPeer(third)
+	r.handleHaves(peers[2].ID(), &proptypes.HaveParts{Height: h, Round: round,
+		Parts: []proptypes.PartMetaData{{Index: 5, Hash: cb.PartsHashes[5]}}})
+	require.Eventually(t, func() bool { return peers[2].sentWants() == 1 }, time.Second, 5*time.Millisecond)
+}
+
+// TestTipWantFailedSendNotRecorded asserts that a tip want whose send fails leaves no request
+// at the peer, so the part is asked of the next peer that announces it.
+func TestTipWantFailedSendNotRecorded(t *testing.T) {
+	r, peers, cb, _ := newTipFixture(t, 2)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	peers[0].refuseWants = true
+	for _, rp := range peers {
+		ps := r.getPeer(rp.ID())
+		t.Cleanup(ps.cancel)
+		go r.requestFromPeer(ps)
+	}
+	have := &proptypes.HaveParts{Height: h, Round: round, Parts: []proptypes.PartMetaData{{Index: 5, Hash: cb.PartsHashes[5]}}}
+	r.handleHaves(peers[0].ID(), have)
+	require.Eventually(t, func() bool {
+		return peers[0].sentWants() == 1 && len(r.countRequests(h, round, 5)) == 0
+	}, time.Second, 5*time.Millisecond, "the failed want left a request")
+	require.False(t, r.getPeer(peers[0].ID()).Requested(h, round, 5))
+
+	r.handleHaves(peers[1].ID(), have)
+	require.Eventually(t, func() bool { return peers[1].sentWants() == 1 }, time.Second, 5*time.Millisecond)
+	require.Equal(t, []int{5}, askedIndices(peers[1]))
+}
+
+// askedIndices returns every part index asked of rp, once per want.
+func askedIndices(rp *recordingPeer) []int {
+	wants := rp.sentWantMsgs()
+	all := make([]int, 0, len(wants))
+	for _, want := range wants {
+		ba := new(bits.BitArray)
+		ba.FromProto(&want.Parts)
+		all = append(all, ba.GetTrueIndices()...)
+	}
+	return all
+}
+
+// TestHavesSkipAskedParts asserts that a have never re-asks a peer for a part asked of it,
+// still asks a tip part of a second peer below ReqLimit 2, and asks no one for a part
+// claimed at a catch-up entry, such as one a cached compact block made.
+func TestHavesSkipAskedParts(t *testing.T) {
+	setup := func(t *testing.T) (*Reactor, []*recordingPeer, *proptypes.CompactBlock) {
+		r, peers, cb, parts := newTipFixtureSized(t, 2, 450000)
+		require.Equal(t, 2, ReqLimit(int(parts.Total())*2))
+		for _, rp := range peers {
+			ps := r.getPeer(rp.ID())
+			t.Cleanup(ps.cancel)
+			go r.requestFromPeer(ps)
+		}
+		return r, peers, cb
+	}
+	have := func(r *Reactor, rp *recordingPeer, cb *proptypes.CompactBlock, indices ...int) {
+		msg := &proptypes.HaveParts{Height: cb.Proposal.Height, Round: cb.Proposal.Round}
+		for _, i := range indices {
+			msg.Parts = append(msg.Parts, proptypes.PartMetaData{Index: uint32(i), Hash: cb.PartsHashes[i]})
+		}
+		r.handleHaves(rp.ID(), msg)
+	}
+	wait := func(t *testing.T, rp *recordingPeer, wants int) {
+		require.Eventually(t, func() bool { return rp.sentWants() == wants }, time.Second, 5*time.Millisecond)
+	}
+
+	t.Run("tip", func(t *testing.T) {
+		r, peers, cb := setup(t)
+		h, round := cb.Proposal.Height, cb.Proposal.Round
+		r.getPeer(peers[0].ID()).AddRequests(h, round, createBitArray(len(cb.PartsHashes), []int{5}))
+		have(r, peers[0], cb, 5, 6)
+		wait(t, peers[0], 1)
+		require.Equal(t, []int{6}, askedIndices(peers[0]), "part 5 is already asked of the peer")
+		have(r, peers[1], cb, 5)
+		wait(t, peers[1], 1)
+		require.Equal(t, []int{5}, askedIndices(peers[1]), "below ReqLimit a second peer is asked")
+	})
+	t.Run("cached compact block", func(t *testing.T) {
+		r, peers, cb := setup(t)
+		h, round := cb.Proposal.Height, cb.Proposal.Round
+		r.claimants, r.window = 1, 4
+		entry := tipEntry(r, h, round)
+		r.pmtx.Lock()
+		entry.catchup = true
+		r.pmtx.Unlock()
+		r.retry(entry)
+		claimant, other := peers[0], peers[1]
+		if claimant.sentWants() == 0 {
+			claimant, other = other, claimant
+		}
+		require.Equal(t, []int{0, 1, 2, 3}, askedIndices(claimant))
+		have(r, claimant, cb, 0, 1, 2, 3, 4)
+		wait(t, claimant, 2)
+		require.Equal(t, []int{0, 1, 2, 3, 4}, askedIndices(claimant), "claimed parts are not asked again")
+		have(r, other, cb, 0, 1, 2, 3, 5)
+		wait(t, other, 1)
+		require.Equal(t, []int{5}, askedIndices(other), "claimed parts are asked of no one else")
+	})
+}
+
+// TestTipExpiryWaitsWhileNoneDeliver asserts that a silent tip request no other peer
+// delivered since is kept past the timeout, for twice it.
+func TestTipExpiryWaitsWhileNoneDeliver(t *testing.T) {
+	r, peers, cb, total := newTipFixture(t, 2)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	ps := r.getPeer(peers[0].ID())
+	ps.AddRequests(h, round, createBitArray(total, []int{5}))
+	ageRequests(ps, h, round, 3*r.requestTimeout/2)
+	r.scan()
+	reqs, _ := ps.OutstandingRequests(h, round)
+	require.Equal(t, []int{5}, reqs.GetTrueIndices())
+}
+
+// TestRefillSkipsRemovedPeer asserts that a part event of a peer removed meanwhile
+// sends it nothing.
+func TestRefillSkipsRemovedPeer(t *testing.T) {
+	f := newClaimFixture(t, 1, 4)
+	f.r.retryWants()
+	ps := f.ps(0)
+	ps.ReceivedPart(f.height, 0, 0)
+	ps.ReceivedPart(f.height, 0, 1)
+	f.r.RemovePeer(f.peers[0], nil)
+	f.r.refill(ps, f.height, 0)
+	require.Equal(t, 1, f.peers[0].sentWants())
+}
+
+// credits returns when the peer was last credited and how many parts it was credited for.
+func credits(ps *PeerState) (time.Time, int) {
+	ps.mtx.RLock()
+	defer ps.mtx.RUnlock()
+	n := 0
+	for _, rounds := range ps.state {
+		for _, rdata := range rounds {
+			n += len(rdata.credited.GetTrueIndices())
+		}
+	}
+	return ps.lastCreditAt, n
+}
+
+// TestPrunedPartCreditsNothing asserts that a part asked of a peer at an entry pruned since
+// credits nothing and keeps none of its claims.
+func TestPrunedPartCreditsNothing(t *testing.T) {
+	f := newClaimFixture(t, 2, 4)
+	next := f.height + 1
+	addCatchupEntry(f.r, next, 0, f.parts.Header())
+	ps, total := f.ps(0), int(f.parts.Total())
+	ps.AddRequests(f.height, 0, createBitArray(2*total, []int{0, 1, 2}))
+	ps.AddRequests(next, 0, createBitArray(2*total, []int{0, 1, 2, 3}))
+	f.r.Prune(next)
+
+	f.age(0, next, 3*CatchupRequestTimeout)
+	f.deliver(0, 0)
+	at, n := credits(ps)
+	require.True(t, at.IsZero())
+	require.Zero(t, n)
+	f.r.scan()
+	requireDisjoint(t, []int{0, 1, 2, 3}, f.asked(0, next)) // the claim there expired
+}
+
+// TestCopyAfterExpiryCreditsOnce asserts that a copy of a held part asked of a peer
+// credits it although its request expired, and only the first copy does.
+func TestCopyAfterExpiryCreditsOnce(t *testing.T) {
+	f := newClaimFixture(t, 2, 4, 0, 1, 2, 3)
+	ps := f.ps(0)
+	ps.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{0, 1, 2, 3}))
+	f.age(0, f.height, 3*CatchupRequestTimeout)
+	require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false))
+	f.ps(1).AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{0}))
+	f.deliver(1, 0)
+
+	f.deliver(0, 0)
+	at, count := credits(ps)
+	require.False(t, at.IsZero(), "the late copy credits the peer")
+	require.Equal(t, 1, count)
+
+	f.deliver(0, 0)
+	again, count := credits(ps)
+	require.Equal(t, at, again, "a second copy credits nothing")
+	require.Equal(t, 1, count)
+}
+
+// TestCreditCopySkipsUnaskedFirst asserts that a copy of a part never asked of the peer is
+// dropped before the entry's part set is read: a nil one here would panic.
+func TestCreditCopySkipsUnaskedFirst(t *testing.T) {
+	f := newClaimFixture(t, 1, 4)
+	part := f.parts.GetPart(0)
+	copyOf := &proptypes.RecoveryPart{Height: f.height, Round: 0, Index: part.Index, Data: part.Bytes}
+	require.NotPanics(t, func() { f.r.creditCopy(f.ps(0), nil, nil, copyOf) })
+	at, _ := credits(f.ps(0))
+	require.True(t, at.IsZero())
+}
+
+// TestDeliveredPartCredits asserts that a part asked of a peer credits it and clears its
+// request whenever it arrives: at an entry the node moved past but still caches, held or
+// proven by the compact block, and in a race with another copy.
+func TestDeliveredPartCredits(t *testing.T) {
+	t.Run("tip part after the height moved on", func(t *testing.T) {
+		r, peers, cb, parts := newTipFixtureParts(t, 2)
+		h, round, total := cb.Proposal.Height, cb.Proposal.Round, int(parts.Total())
+		parity, _, err := types.Encode(parts, types.BlockPartSizeBytes)
+		require.NoError(t, err)
+		held := parts.GetPart(1)
+		r.getPeer(peers[1].ID()).AddRequests(h, round, createBitArray(2*total, []int{1}))
+		r.handleRecoveryPart(peers[1].ID(), &proptypes.RecoveryPart{Height: h, Round: round, Index: 1, Data: held.Bytes, Proof: &held.Proof})
+		require.True(t, tipEntry(r, h, round).block.HasPart(1))
+		ps := r.getPeer(peers[0].ID())
+		ps.AddRequests(h, round, createBitArray(2*total, []int{0, 1, total}))
+		r.pmtx.Lock()
+		r.setHeightAndRoundLocked(h+1, 0)
+		r.pmtx.Unlock()
+
+		for index, part := range map[int]*types.Part{0: parts.GetPart(0), 1: held, total: parity.GetPart(0)} {
+			r.handleRecoveryPart(peers[0].ID(), &proptypes.RecoveryPart{Height: h, Round: round, Index: uint32(index), Data: part.Bytes})
+		}
+		_, count := credits(ps)
+		require.Equal(t, 3, count, "a proven, a held and a proven parity part")
+		reqs, _ := ps.OutstandingRequests(h, round)
+		require.Empty(t, reqs.GetTrueIndices())
+	})
+	t.Run("copy racing another copy", func(t *testing.T) {
+		for range 50 {
+			f := newClaimFixture(t, 2, 4, 0)
+			for peer := range f.peers {
+				f.ps(peer).AddRequests(f.height, 0, createBitArray(2*int(f.parts.Total()), []int{0}))
+			}
+			var wg sync.WaitGroup
+			for peer := range f.peers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					f.deliver(peer, 0)
+				}()
+			}
+			wg.Wait()
+			for peer := range f.peers {
+				_, count := credits(f.ps(peer))
+				require.Equal(t, 1, count, "peer %d sent the part", peer)
+			}
+		}
+	})
+}
+
+// TestLoneClaimExpiresAtTimeout asserts that a catch-up claim expires after the timeout
+// though no peer delivered when no other peer holds requests at the entry, and waits for
+// twice it when one does.
+func TestLoneClaimExpiresAtTimeout(t *testing.T) {
+	for _, othersWaiting := range []bool{false, true} {
+		f := newClaimFixture(t, 2, 4)
+		parts := createBitArray(int(f.parts.Total())*2, []int{0, 1, 2, 3})
+		f.ps(0).AddRequests(f.height, 0, parts)
+		if othersWaiting {
+			f.ps(1).AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{4}))
+			f.age(1, f.height, 3*CatchupRequestTimeout/2)
+		}
+		f.age(0, f.height, 3*CatchupRequestTimeout/2)
+		f.r.scan()
+		if othersWaiting {
+			require.Equal(t, []int{0, 1, 2, 3}, f.asked(0, f.height), "a peer still waits there: the link may be stalled")
+			continue
+		}
+		requireDisjoint(t, f.asked(0, f.height), []int{0, 1, 2, 3})
+		require.Subset(t, f.asked(1, f.height), []int{0, 1, 2, 3}, "the expired parts are asked of the other peer")
+	}
+}
+
+// TestRequestTimeoutDefault asserts that catch-up claims stay outstanding for two seconds
+// of silence by default, and tip requests for one.
+func TestRequestTimeoutDefault(t *testing.T) {
+	require.Equal(t, time.Second, RequestTimeout)
+	require.Equal(t, 2*time.Second, CatchupRequestTimeout)
+	f := newClaimFixture(t, 2, 4)
+	require.Equal(t, time.Second, f.r.requestTimeout)
+	require.Equal(t, 2*time.Second, f.r.catchupTimeout)
+	f.r.retryWants()
+	asked := f.asked(0, f.height)
+	f.deliver(1, f.asked(1, f.height)[0])
+	f.age(0, f.height, 1500*time.Millisecond)
+	f.r.scan()
+	require.Equal(t, asked, f.asked(0, f.height), "1.5 s of silence is within the catch-up timeout")
+
+	r, peers, cb, total := newTipFixture(t, 2)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	ps := r.getPeer(peers[0].ID())
+	ps.AddRequests(h, round, createBitArray(total, []int{5}))
+	ageRequests(ps, h, round, 2500*time.Millisecond)
+	r.scan()
+	reqs, _ := ps.OutstandingRequests(h, round)
+	require.Empty(t, reqs.GetTrueIndices(), "a silent tip request expires after twice the tip timeout")
+}
+
+// pauseFixture is a reactor with recording peers one height above it that never sent a
+// part, a real block at height and its parts, and the scan stopped.
+type pauseFixture struct {
+	r      *Reactor
+	peers  []*PeerState
+	block  *types.Block
+	parts  *types.PartSet
+	cb     *proptypes.CompactBlock
+	height int64
+}
+
+func newPauseFixture(t *testing.T, peers int) *pauseFixture {
+	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
+	stopSwitchesOnCleanup(t, switches)
+	r := reactors[0]
+	r.ticker.Stop()
+	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
+	t.Cleanup(func() { cleanup(t) })
+	prop, parts, block, metaData := createTestProposal(t, sm, pv, 1, 0, 2, 1000000)
+	cb, _ := createCompactBlock(t, prop, parts, metaData)
+	f := &pauseFixture{r: r, block: block, parts: parts, cb: cb, height: prop.Height}
+	for i := 0; i < peers; i++ {
+		rp := addRecordingPeer(t, r, 0)
+		ps := r.getPeer(rp.ID())
+		ps.SetConsensusPeerState(&MockPeerStateEditor{height: prop.Height + 1})
+		f.peers = append(f.peers, ps)
+	}
+	return f
+}
+
+// TestPartExpiredAtEveryPeerIsAskedAgain reproduces a stall after a pause: both peers'
+// tip requests for the one missing part expire in one scan after the height commits; the
+// part is asked again of one, then of the other once that expires, whatever the timeout.
+func TestPartExpiredAtEveryPeerIsAskedAgain(t *testing.T) {
+	for _, timeout := range []time.Duration{time.Second, 2 * time.Second} {
+		f := newPauseFixture(t, 2)
+		f.r.catchupTimeout = timeout
+		h, total := f.height, int(f.parts.Total())
+		require.True(t, f.r.AddProposal(f.cb))
+		f.r.pmtx.Lock()
+		entry := f.r.proposals[h][0]
+		f.r.pmtx.Unlock()
+		for i := 1; i < total; i++ {
+			_, err := entry.block.AddOriginalPart(f.parts.GetPart(i))
+			require.NoError(t, err)
+		}
+		for _, ps := range f.peers {
+			ps.AddRequests(h, 0, createBitArray(2*total, []int{0}))
+		}
+		psh := f.parts.Header()
+		f.r.AddCommitment(h, 0, &psh)
+		for _, ps := range f.peers {
+			ageRequests(ps, h, 0, 3*timeout)
+		}
+		f.r.scan()
+		asked := -1
+		for i, ps := range f.peers {
+			if ps.HasRequests(h, 0) {
+				asked = i
+			}
+		}
+		require.NotEqual(t, -1, asked, "T=%v: the part expired at every peer is asked again", timeout)
+
+		ageRequests(f.peers[asked], h, 0, 2*timeout)
+		f.r.scan()
+		require.True(t, f.peers[1-asked].HasRequests(h, 0), "T=%v: then of the other peer", timeout)
+		require.False(t, f.peers[asked].HasRequests(h, 0))
+	}
+}

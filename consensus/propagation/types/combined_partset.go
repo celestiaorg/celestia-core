@@ -111,6 +111,13 @@ func (cps *CombinedPartSet) Total() uint32 {
 	return uint32(size)
 }
 
+// Count returns the number of original and parity parts held.
+func (cps *CombinedPartSet) Count() uint32 {
+	cps.mtx.Lock()
+	defer cps.mtx.Unlock()
+	return cps.original.Count() + cps.parity.Count()
+}
+
 func (cps *CombinedPartSet) IsComplete() bool {
 	cps.mtx.Lock()
 	defer cps.mtx.Unlock()
