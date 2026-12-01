@@ -927,6 +927,15 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 		return
 	}
 
+	// if the part was not added and there was no error, another copy or a decode added it
+	// since HasPart: it needs no clearing, but the peer still sent it.
+	if !added {
+		blockProp.creditCopy(p, cb, parts, part)
+	} else if p != nil {
+		p.ReceivedPart(part.Height, part.Round, part.Index)
+	}
+
+	// after its request is cleared, so a refill does not count the part as outstanding.
 	if p := blockProp.getPeer(peer); p != nil {
 		// avoid blocking if a single peer is backed up. This means that they
 		// are sending us too many parts
@@ -937,15 +946,8 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 		default:
 		}
 	}
-
-	// if the part was not added and there was no error, another copy or a decode added it
-	// since HasPart: it needs no clearing, but the peer still sent it.
 	if !added {
-		blockProp.creditCopy(p, cb, parts, part)
 		return
-	}
-	if p != nil {
-		p.ReceivedPart(part.Height, part.Round, part.Index)
 	}
 
 	// tell the other peers we have the pushed part, so they can request it.

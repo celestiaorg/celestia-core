@@ -360,8 +360,9 @@ func (blockProp *Reactor) askParts(ec *entryClaims, peer *PeerState, parts *bits
 func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 	blockProp.pmtx.Lock()
 	prop := blockProp.proposals[height][round]
+	catchup := prop != nil && prop.catchup
 	blockProp.pmtx.Unlock()
-	if prop == nil {
+	if !catchup {
 		return
 	}
 	c := peer.Claim(height, round)
@@ -374,8 +375,8 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 	if ec == nil {
 		return
 	}
-	// the peer may have been removed since its part arrived.
-	if _, ok := ec.claims[peer]; !ok {
+	// the peer may have been removed, refused or left with no request since its part arrived.
+	if c := ec.claims[peer]; c.refused || c.outstanding() == 0 {
 		return
 	}
 	blockProp.claimFor(ec, peer, ec.expiredAtAll(ec.candidates(blockProp.getPeers())), true)

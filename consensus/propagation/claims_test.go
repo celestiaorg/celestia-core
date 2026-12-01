@@ -968,3 +968,64 @@ func TestRefusedPeerAskedOnceOthersExpired(t *testing.T) {
 		require.NotEmpty(t, f.asked(0, f.height), "the refused peer is asked once the other expired")
 	})
 }
+
+// TestRefillSkipsTipAndEmptiedClaim asserts that a part event at a tip entry does not wait
+// for the claim lock, and that a refill sends nothing to a peer whose requests expired
+// while it waited for the lock.
+func TestRefillSkipsTipAndEmptiedClaim(t *testing.T) {
+	t.Run("tip", func(t *testing.T) {
+		r, peers, cb, total := newTipFixture(t, 1)
+		h, round := cb.Proposal.Height, cb.Proposal.Round
+		ps := r.getPeer(peers[0].ID())
+		ps.AddRequests(h, round, createBitArray(total, []int{0, 1}))
+		r.claimMtx.Lock()
+		defer r.claimMtx.Unlock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.refill(ps, h, round)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("a tip part event waited for the claim lock")
+		}
+	})
+	t.Run("emptied claim", func(t *testing.T) {
+		f := newClaimFixture(t, 1, 4)
+		ps := f.ps(0)
+		ps.AddRequests(f.height, 0, createBitArray(2*int(f.parts.Total()), []int{0}))
+		f.r.claimMtx.Lock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			f.r.refill(ps, f.height, 0)
+		}()
+		time.Sleep(100 * time.Millisecond) // the refill waits for the claim lock
+		f.age(0, f.height, 3*CatchupRequestTimeout)
+		require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false))
+		f.r.claimMtx.Unlock()
+		<-done
+		require.Zero(t, f.peers[0].sentWants(), "a peer with no request left is no claimant")
+	})
+}
+
+// TestPartEventAfterRequestCleared asserts that a part event reaches the peer's request
+// loop only once the part's request is cleared, so a refill counts it as arrived.
+func TestPartEventAfterRequestCleared(t *testing.T) {
+	f := newClaimFixture(t, 1, 4)
+	f.r.retryWants()
+	ps := f.ps(0)
+	ps.mtx.RLock() // holds back the request clearing, not the reads before it
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.deliver(0, 0)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	events := len(ps.receivedParts)
+	ps.mtx.RUnlock()
+	<-done
+	require.Zero(t, events, "no part event before the request is cleared")
+	require.Len(t, ps.receivedParts, 1)
+}
