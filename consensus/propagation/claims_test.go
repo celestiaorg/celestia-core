@@ -711,6 +711,36 @@ func setHeldRate(ps *PeerState, n int, ago time.Duration) {
 	ps.lastCreditAt = time.Now().Add(-ago)
 }
 
+// TestUnservedExpiriesResetRateAtTwo asserts that a peer's held rate survives one unserved
+// claim expiry, is reset by a second in a row, and that a credit in between restarts the count.
+func TestUnservedExpiriesResetRateAtTwo(t *testing.T) {
+	setup := func(t *testing.T) (*claimFixture, *PeerState, func()) {
+		f := newClaimFixture(t, 1, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+		ps := f.ps(0)
+		setHeldRate(ps, 40, 10*time.Second)
+		expire := func() {
+			ps.AddRequests(f.height, 0, createBitArray(2*int(f.parts.Total()), []int{0, 1}))
+			require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false))
+		}
+		return f, ps, expire
+	}
+	t.Run("two in a row", func(t *testing.T) {
+		_, ps, expire := setup(t)
+		expire()
+		require.Equal(t, 40, ps.HeldRate(), "one unserved expiry keeps the rate")
+		expire()
+		require.Zero(t, ps.HeldRate(), "the second in a row resets it")
+	})
+	t.Run("a credit in between", func(t *testing.T) {
+		f, ps, expire := setup(t)
+		expire()
+		ps.AddRequests(f.height, 0, createBitArray(2*int(f.parts.Total()), []int{7}))
+		f.deliver(0, 7)
+		expire()
+		require.NotZero(t, ps.HeldRate(), "the credit restarted the count")
+	})
+}
+
 // TestLoneClaimExpiresAtTimeout asserts that a catch-up claim expires after the timeout
 // though no peer delivered when no other peer holds requests at the entry, and waits for
 // twice it when one does.

@@ -95,6 +95,8 @@ type PeerState struct {
 	lastCreditAt time.Time
 	credits      [rateSamples]credit
 	nCredits     int
+	// unserved counts the catch-up claims that expired unserved since the last credit.
+	unserved int
 }
 
 type partData struct {
@@ -881,7 +883,8 @@ func (d *PeerState) LastCredit() time.Time {
 }
 
 // HeldRate returns the parts per second the peer sends while serving us: its last rateSamples
-// credited parts over the time they kept it busy, however long ago, and at most its credits.
+// credited parts over the time they kept it busy, however long ago, and at most its credits
+// since the last reset, which two catch-up claims of it expiring unserved in a row zero.
 func (d *PeerState) HeldRate() int {
 	d.mtx.RLock()
 	defer d.mtx.RUnlock()
@@ -912,6 +915,13 @@ func (d *PeerState) ExpireClaim(height int64, round int32, clock time.Time, mark
 	if mark {
 		rdata.expired = rdata.expired.Or(cleared)
 		rdata.refused = refused
+	}
+	// unserved: the peer sent no requested part anywhere since. The second such expiry in a
+	// row voids its rate; one alone may be a lost want.
+	if mark && !d.lastCreditAt.After(clock) {
+		if d.unserved++; d.unserved >= 2 {
+			d.nCredits = 0
+		}
 	}
 	return cleared
 }
@@ -1005,5 +1015,5 @@ func (d *PeerState) creditLocked(now, askedAt, from time.Time) {
 	}
 	d.credits[d.nCredits%rateSamples] = credit{at: now, busy: now.Sub(since)}
 	d.nCredits++
-	d.lastCreditAt = now
+	d.lastCreditAt, d.unserved = now, 0
 }
