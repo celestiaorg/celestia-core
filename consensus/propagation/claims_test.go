@@ -1870,3 +1870,31 @@ func TestPartEventAfterRequestCleared(t *testing.T) {
 	require.Zero(t, events, "no part event before the request is cleared")
 	require.Len(t, ps.receivedParts, 1)
 }
+
+// TestTakeOverSkipsHeldParts asserts that a take-over and the victim's backlog count only
+// the victim's parts still missing: another peer sent 0-4, so the thief is asked 5-9, and
+// the next scan asks no one for a held part.
+func TestTakeOverSkipsHeldParts(t *testing.T) {
+	f := newClaimFixture(t, 3, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+	victim, thief, other := f.ps(0), f.ps(1), f.ps(2)
+	total := 2 * int(f.parts.Total())
+	victim.AddRequests(f.height, 0, createBitArray(total, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}))
+	f.age(0, f.height, 1500*time.Millisecond)
+	setRate(victim, 2)
+	other.AddRequests(f.height, 0, createBitArray(total, []int{0, 1, 2, 3, 4}))
+	for i := range 5 {
+		f.deliver(2, i)
+	}
+	setHeldRate(thief, 20, time.Second)
+	live, _ := f.r.backlog(victim)
+	require.Equal(t, 5, live, "held parts are no backlog")
+
+	f.r.scan()
+	require.Equal(t, []int{5, 6, 7, 8, 9}, f.asked(1, f.height), "only the missing parts")
+	f.r.scan()
+	for i := range f.peers {
+		for _, index := range askedIndices(f.peers[i]) {
+			require.GreaterOrEqual(t, index, 5, "peer %d asked for held part %d", i, index)
+		}
+	}
+}

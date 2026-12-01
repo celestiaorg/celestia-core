@@ -64,8 +64,9 @@ const (
 	// catch-up entry at the current height, its sender first: only it may hold them.
 	RetryHandOffPeers = 2
 
-	// RetryPeerBacklog bounds the parts asked of one peer that have not arrived, across
-	// entries, to this long at its held rate, and at least RetryBacklogMin.
+	// RetryPeerBacklog bounds the original parts asked of one peer and still missing, across
+	// entries, to this long at its held rate capped at RetryWindowMax, and at least
+	// RetryBacklogMin.
 	RetryPeerBacklog = 2 * time.Second
 	RetryBacklogMin  = 4
 

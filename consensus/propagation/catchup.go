@@ -289,9 +289,9 @@ func (blockProp *Reactor) window(peer *PeerState) int {
 	return max(blockProp.heldRate(peer), blockProp.windowMin)
 }
 
-// backlog returns the original parts asked of the peer and not arrived at incomplete entries
-// above the committed height, and the most it may hold: RetryPeerBacklog of its held rate, at
-// most windowMax, and at least RetryBacklogMin.
+// backlog returns the original parts asked of the peer and still missing at incomplete entries
+// above the committed height, and the most it may hold: RetryPeerBacklog of its held rate
+// capped at windowMax, so up to 2*windowMax, and at least RetryBacklogMin.
 func (blockProp *Reactor) backlog(peer *PeerState) (live, limit int) {
 	rate := blockProp.heldRate(peer)
 	limit = max(RetryBacklogMin, int(math.Ceil(RetryPeerBacklog.Seconds()*float64(rate))))
@@ -313,12 +313,7 @@ func (blockProp *Reactor) backlog(peer *PeerState) (live, limit int) {
 		if prop.block.IsComplete() {
 			continue
 		}
-		originals := int(prop.block.Original().Total())
-		for _, index := range parts.GetTrueIndices() {
-			if index < originals {
-				live++
-			}
-		}
+		live += len(parts.And(prop.block.MissingOriginal()).GetTrueIndices())
 	}
 	return live, limit
 }
@@ -506,14 +501,14 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 // and backlog, if that claimant sent parts in the last second at under half the thief's held rate.
 func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen map[*PeerState]bool) {
 	now := time.Now()
+	victim, single := ec.singleClaimed(now.Add(-blockProp.requestTimeout))
 	for _, thief := range cands {
+		if victim == nil {
+			return
+		}
 		c := ec.claims[thief]
 		if stolen[thief] || c.outstanding() > 0 || c.refused ||
 			ec.claimantCount >= ec.maxClaimants {
-			continue
-		}
-		victim, single := ec.singleClaimed(now.Add(-blockProp.requestTimeout))
-		if victim == nil || victim == thief {
 			continue
 		}
 		victimRate, thiefRate := victim.Rate(now), thief.HeldRate() // both uncapped, unlike heldRate
@@ -534,12 +529,13 @@ func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen m
 		if blockProp.askParts(ec, thief, parts) {
 			stolen[thief] = true
 			ec.claimantCount++
+			victim, single = ec.singleClaimed(now.Add(-blockProp.requestTimeout))
 		}
 	}
 }
 
-// singleClaimed returns the claimant last asked by askedBy holding the most parts no other
-// peer was asked for, and those parts: a younger ask has had no time to be served.
+// singleClaimed returns the claimant last asked by askedBy holding the most missing parts no
+// other peer was asked for, and those parts: a younger ask has had no time to be served.
 func (ec *entryClaims) singleClaimed(askedBy time.Time) (*PeerState, *bits.BitArray) {
 	var (
 		victim *PeerState
@@ -550,7 +546,7 @@ func (ec *entryClaims) singleClaimed(askedBy time.Time) (*PeerState, *bits.BitAr
 		if c.outstanding() == 0 || c.askedAt.After(askedBy) {
 			continue
 		}
-		single := c.requests
+		single := c.requests.And(ec.missing)
 		for other, oc := range ec.claims {
 			if other != peer && oc.requests != nil {
 				single = single.Sub(oc.requests)
