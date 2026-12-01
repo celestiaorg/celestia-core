@@ -1,6 +1,7 @@
 package timer
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -93,21 +94,28 @@ func TestThrottleTimerNeverSetDoesNotFire(t *testing.T) {
 			tt.Stop()
 		}
 	}()
-	deadline := time.After(50 * time.Millisecond)
-	for {
-		for i, tt := range timers {
+	// Ch is unbuffered and fireRoutine sends without blocking, so only a
+	// receiver that is already waiting can observe a stale tick.
+	done := make(chan struct{})
+	fired := make(chan int, len(timers))
+	var wg sync.WaitGroup
+	for i, tt := range timers {
+		wg.Add(1)
+		go func(i int, tt *ThrottleTimer) {
+			defer wg.Done()
 			select {
 			case <-tt.Ch:
-				t.Fatalf("timer %d fired without Set", i)
-			default:
+				fired <- i
+			case <-done:
 			}
-		}
-		select {
-		case <-deadline:
-			return
-		default:
-			time.Sleep(100 * time.Microsecond)
-		}
+		}(i, tt)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(done)
+	wg.Wait()
+	close(fired)
+	for i := range fired {
+		t.Errorf("timer %d fired without Set", i)
 	}
 }
 
