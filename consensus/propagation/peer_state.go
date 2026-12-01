@@ -73,6 +73,9 @@ type PeerState struct {
 	// rounds for cached), one byte per part, and is not pruned on commit.
 	servedParts  map[int64]map[int32]*servedParts
 	storedServed map[int64]*servedParts
+	// serveMtx serializes the partServers of this peer, so two cannot both see an
+	// empty send queue and queue the same part. Take it before mtx.
+	serveMtx sync.Mutex
 
 	logger log.Logger
 

@@ -2,13 +2,21 @@ package propagation
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	cfg "github.com/cometbft/cometbft/config"
+	proptypes "github.com/cometbft/cometbft/consensus/propagation/types"
+	"github.com/cometbft/cometbft/libs/bits"
 	"github.com/cometbft/cometbft/libs/log"
+	"github.com/cometbft/cometbft/p2p"
+	propproto "github.com/cometbft/cometbft/proto/tendermint/propagation"
+	"github.com/cometbft/cometbft/state"
+	"github.com/cometbft/cometbft/types"
 )
 
 // queuePeer is a recordingPeer that reports a settable data send queue size.
@@ -209,4 +217,128 @@ func TestSendQueueSizeByChannelID(t *testing.T) {
 	qp.wantQueue.Store(5)
 	require.True(t, sendQueueEmpty(qp))
 	require.True(t, sendQueueEmpty(newRecordingPeer(0)), "a peer that cannot tell is served as today")
+}
+
+// fillingQueuePeer is a queuePeer whose data queue grows with every part queued to it.
+type fillingQueuePeer struct {
+	*queuePeer
+}
+
+func (fp *fillingQueuePeer) TrySend(e p2p.Envelope) bool {
+	sent := fp.queuePeer.TrySend(e)
+	if _, isPart := e.Message.(*propproto.RecoveryPart); sent && isPart {
+		fp.dataQueue.Add(1)
+	}
+	return sent
+}
+
+// oneWant returns a want for one part of a cached proposal of total combined parts.
+func oneWant(height int64, round int32, total uint32, index int, prove bool) *proptypes.WantParts {
+	parts := bits.NewBitArray(int(total))
+	parts.SetIndex(index, true)
+	return &proptypes.WantParts{Parts: parts, Height: height, Round: round, Prove: prove, MissingPartsCount: 1}
+}
+
+func countSent(parts []*propproto.RecoveryPart, index uint32) int {
+	n := 0
+	for _, p := range parts {
+		if p.Index == index {
+			n++
+		}
+	}
+	return n
+}
+
+// Concurrent clearWants and a handleWants for the same part and peer queue it once.
+func TestConcurrentServesQueueOneCopy(t *testing.T) {
+	r, ps := newStoredBlockReactor(t)
+	fp := &fillingQueuePeer{queuePeer: &queuePeer{recordingPeer: newRecordingPeer(1_000_000)}}
+	r.setPeer(fp.ID(), newPeerState(context.Background(), fp, log.NewNopLogger()))
+	peer := r.getPeer(fp.ID())
+	height := cacheTestProposal(t, r, 0, ps)
+	total := ps.Total() * 2 // original and parity parts
+
+	const clearers = 16
+	for index := 0; index < 20; index++ {
+		part := ps.GetPart(index)
+		peer.Initialize(height, 0, int(total))
+		require.NoError(t, peer.SetWant(height, 0, index, true))
+		require.True(t, peer.SetRemainingRequests(height, 0, int(total)))
+		rpart := &proptypes.RecoveryPart{Height: height, Round: 0, Index: uint32(index), Data: part.Bytes}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < clearers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				r.clearWants(rpart, part.Proof)
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			r.handleWants(fp.ID(), oneWant(height, 0, total, index, true))
+		}()
+		close(start)
+		wg.Wait()
+		require.Equal(t, 1, countSent(fp.sentParts(), uint32(index)), "part %d", index)
+	}
+}
+
+// A refused part in clearWants, a copy of which is already queued, still clears the
+// want and counts toward the peer's remaining requests.
+func TestClearWantsRefusedClearsWant(t *testing.T) {
+	r, ps := newStoredBlockReactor(t)
+	qp := addQueuePeer(t, r)
+	peer := r.getPeer(qp.ID())
+	height := cacheTestProposal(t, r, 0, ps)
+	total := ps.Total() * 2 // original and parity parts
+
+	r.handleWants(qp.ID(), oneWant(height, 0, total, 0, true))
+	require.Len(t, qp.sentParts(), 1)
+	qp.dataQueue.Store(1)
+
+	peer.Initialize(height, 0, int(total))
+	require.NoError(t, peer.SetWant(height, 0, 0, true))
+	require.True(t, peer.SetRemainingRequests(height, 0, 2))
+	part := ps.GetPart(0)
+	r.clearWants(&proptypes.RecoveryPart{Height: height, Round: 0, Index: 0, Data: part.Bytes}, part.Proof)
+
+	require.Len(t, qp.sentParts(), 1, "the queued copy is not sent again")
+	require.False(t, peer.WantsPart(height, 0, 0), "the want is cleared")
+	require.Equal(t, 1, peer.GetRemainingRequests(height, 0))
+}
+
+// Proposer pushes are not counted: a want while a pushed part is queued is served,
+// and wants are then served up to MaxServesPerPart.
+func TestPushedPartIsNotCounted(t *testing.T) {
+	reactors, switches := testBlockPropReactors(1, cfg.DefaultP2PConfig())
+	stopSwitchesOnCleanup(t, switches)
+	r := reactors[0]
+	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
+	t.Cleanup(func() { cleanup(t) })
+	qp := addQueuePeer(t, r)
+
+	prop, partSet, _, metaData := createTestProposal(t, sm, pv, 1, 0, 100, 1000)
+	pushed := uncoveredParts(metaData, partSet.Total(), types.BlockPartSizeBytes, uint32(len(partSet.GetPart(int(partSet.Total()-1)).Bytes)))
+	require.NotEmpty(t, pushed)
+	require.NoError(t, r.ProposeBlock(prop, partSet, metaData))
+	index := pushed[0]
+	require.Equal(t, 1, countSent(qp.sentParts(), index), "the part is pushed")
+
+	want := oneWant(prop.Height, prop.Round, partSet.Total()*2, int(index), false)
+	qp.dataQueue.Store(4)
+	r.handleWants(qp.ID(), want)
+	require.Equal(t, 2, countSent(qp.sentParts(), index), "a want while the push is queued is served")
+
+	qp.dataQueue.Store(0)
+	for i := 1; i < MaxServesPerPart; i++ {
+		r.handleWants(qp.ID(), want)
+	}
+	require.Equal(t, 1+MaxServesPerPart, countSent(qp.sentParts(), index))
+	r.handleWants(qp.ID(), want)
+	require.Equal(t, 1+MaxServesPerPart, countSent(qp.sentParts(), index), "the cap refuses the next copy")
 }
