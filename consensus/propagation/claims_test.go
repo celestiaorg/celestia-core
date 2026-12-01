@@ -874,3 +874,65 @@ func TestOtherRoundDoesNotHoldClaims(t *testing.T) {
 		require.Equal(t, before, f.roundWants(0), "no want goes to round 0 after the commitment")
 	})
 }
+
+// TestHandedOffTipRequeuesExpiredClaim reproduces a withheld proposal: the idle tip's
+// hand-off claim goes to a silent peer, then another peer announces every part. The
+// silent claim expires at the tip timeout, its parts are asked of the announcer, and the
+// block completes.
+func TestHandedOffTipRequeuesExpiredClaim(t *testing.T) {
+	r, peers, cb, parts := newTipFixtureParts(t, 1)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	silent := r.getPeer(peers[0].ID())
+	setTipProgress(r, h, round, r.requestTimeout)
+	r.scan()
+	claimed, ok := silent.OutstandingRequests(h, round)
+	require.True(t, ok)
+	require.NotEmpty(t, claimed.GetTrueIndices(), "the hand-off claim goes to the silent peer")
+	claimed = claimed.Copy()
+
+	rp := addRecordingPeer(t, r, 0)
+	announcer := r.getPeer(rp.ID())
+	announcer.SetConsensusPeerState(&MockPeerStateEditor{height: h})
+	t.Cleanup(announcer.cancel)
+	go r.requestFromPeer(announcer)
+	deliver := func() {
+		reqs, ok := announcer.OutstandingRequests(h, round)
+		if !ok {
+			return
+		}
+		for _, index := range reqs.GetTrueIndices() {
+			part := parts.GetPart(index)
+			r.handleRecoveryPart(rp.ID(), &proptypes.RecoveryPart{Height: h, Round: round, Index: part.Index, Data: part.Bytes, Proof: &part.Proof})
+		}
+	}
+	all := &proptypes.HaveParts{Height: h, Round: round}
+	for i := 0; i < int(parts.Total()); i++ {
+		all.Parts = append(all.Parts, proptypes.PartMetaData{Index: uint32(i), Hash: cb.PartsHashes[i]})
+	}
+	r.handleHaves(rp.ID(), all)
+	time.Sleep(100 * time.Millisecond)
+	for _, index := range claimed.GetTrueIndices() {
+		require.False(t, askedIndex(rp, index), "part %d is held by the silent claim", index)
+	}
+
+	ageRequests(silent, h, round, r.requestTimeout)
+	r.scan()
+	require.Eventually(t, func() bool {
+		for _, index := range claimed.GetTrueIndices() {
+			if !askedIndex(rp, index) {
+				return false
+			}
+		}
+		return true
+	}, time.Second, 5*time.Millisecond, "the expired claim is asked of the announcer")
+
+	entry := tipEntry(r, h, round)
+	require.Eventually(t, func() bool {
+		deliver()
+		if silent.HasRequests(h, round) {
+			ageRequests(silent, h, round, r.requestTimeout)
+		}
+		r.scan()
+		return entry.block.IsComplete()
+	}, 5*time.Second, 20*time.Millisecond)
+}

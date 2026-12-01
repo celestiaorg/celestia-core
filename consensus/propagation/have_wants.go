@@ -558,9 +558,11 @@ func (blockProp *Reactor) expireRequests(ps *PeerState, height int64, round int3
 	blockProp.pmtx.Lock()
 	prop := blockProp.proposals[height][round]
 	catchup := prop != nil && prop.catchup
+	// a handed-off tip keeps the tip timeout and requeue: its announcers may hold the parts.
+	handedOff := prop != nil && prop.handedOff
 	blockProp.pmtx.Unlock()
 	timeout, now := blockProp.requestTimeout, time.Now()
-	if catchup {
+	if catchup && !handedOff {
 		timeout = blockProp.catchupTimeout
 	}
 	if now.Sub(c.clock) < timeout {
@@ -589,6 +591,8 @@ func (blockProp *Reactor) expireRequests(ps *PeerState, height int64, round int3
 	blockProp.reopenMaxRequests(prop, height, round, cleared)
 	if !catchup {
 		ps.DecreaseConcurrentReqs(int64(len(cleared.GetTrueIndices())))
+	}
+	if !catchup || handedOff {
 		blockProp.requeueExpired(ps, height, round, cleared.Sub(prop.block.BitArray()))
 	}
 }
