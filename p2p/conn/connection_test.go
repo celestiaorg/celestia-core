@@ -3,6 +3,7 @@ package conn
 import (
 	"bytes"
 	"encoding/hex"
+	"io"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -979,4 +980,49 @@ func TestMConnectionSendLazyEndToEnd(t *testing.T) {
 	require.True(t, mconn.TrySend(0x01, []byte("ballot")))
 	got := readUntil(t, server, "ballot")
 	require.True(t, bytes.Contains(got, []byte("hasvote")), "the lazy message leaves with the vote's flush")
+}
+
+// SendQueueSize looks the channel up by ID, not by position in Status().Channels.
+func TestMConnectionSendQueueSizeByChannelID(t *testing.T) {
+	server, client := NetPipe()
+	defer server.Close()
+	defer client.Close()
+	chDescs := []*ChannelDescriptor{
+		{ID: 0x51, Priority: 1, SendQueueCapacity: 10},
+		{ID: 0x50, Priority: 1, SendQueueCapacity: 10},
+	}
+	c := NewMConnection(client, chDescs, func(byte, []byte) {}, func(interface{}) {})
+	for i := 0; i < 3; i++ {
+		require.True(t, c.channelsIdx[0x50].trySendBytes([]byte("part"), false))
+	}
+	require.True(t, c.channelsIdx[0x51].trySendBytes([]byte("want"), false))
+
+	require.Equal(t, 3, c.SendQueueSize(0x50))
+	require.Equal(t, 1, c.SendQueueSize(0x51))
+	require.Zero(t, c.SendQueueSize(0x52), "unknown channel")
+}
+
+// A channel's send queue size stays above zero while the peer reads nothing,
+// and drains to zero once it reads.
+func TestMConnectionSendQueueSizeDrains(t *testing.T) {
+	server, client := NetPipe()
+	defer server.Close()
+	defer client.Close()
+	cfg := DefaultMConnConfig()
+	cfg.SendRate, cfg.RecvRate = 1<<30, 1<<30
+	chDescs := []*ChannelDescriptor{{ID: 0x50, Priority: 1, SendQueueCapacity: 10}}
+	c := NewMConnectionWithConfig(client, chDescs, func(byte, []byte) {}, func(interface{}) {}, cfg)
+	c.SetLogger(log.TestingLogger())
+	require.NoError(t, c.Start())
+	defer c.Stop() //nolint:errcheck // ignore for tests
+
+	msg := make([]byte, 100_000) // larger than the write buffer, so it cannot leave unread
+	for i := 0; i < 5; i++ {
+		require.True(t, c.TrySend(0x50, msg))
+	}
+	time.Sleep(100 * time.Millisecond)
+	require.Positive(t, c.SendQueueSize(0x50), "nothing leaves the queue while the peer does not read")
+
+	go func() { _, _ = io.Copy(io.Discard, server) }()
+	require.Eventually(t, func() bool { return c.SendQueueSize(0x50) == 0 }, 5*time.Second, 10*time.Millisecond)
 }
