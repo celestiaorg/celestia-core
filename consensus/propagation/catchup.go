@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math"
 	"math/rand"
+	"slices"
 	"sort"
 	"time"
 
@@ -156,7 +157,7 @@ func (blockProp *Reactor) catchUpTip(prop *proposalData, behind bool) {
 	blockProp.pmtx.Lock()
 	tip := blockProp.isCurrentTipLocked(prop)
 	if tip {
-		prop.catchup, prop.behind = true, behind
+		prop.catchup, prop.behind, prop.handedOff = true, behind, !behind
 	}
 	blockProp.pmtx.Unlock()
 	if !tip {
@@ -184,8 +185,14 @@ type entryClaims struct {
 	height        int64
 	round         int32
 	claims        map[*PeerState]claim
+	missing       *bits.BitArray
 	unclaimed     *bits.BitArray
 	claimantCount int
+	// at a fan-out entry each of up to maxClaimants claimants, from first, is asked for
+	// every missing part; elsewhere parts are claimed once, by up to blockProp.claimants.
+	fanOut       bool
+	from         *PeerState
+	maxClaimants int
 }
 
 // loadClaims returns the claims at prop if it is a current, incomplete catch-up entry.
@@ -198,21 +205,32 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 	// skip an entry another block replaced since it was picked, and tip entries.
 	blockProp.pmtx.Lock()
 	current := blockProp.proposals[height][round] == prop && prop.catchup
+	// an idle tip handed off at the current height fans out: the sender may alone hold it.
+	fanOut := current && prop.handedOff && height == blockProp.height
+	from := prop.from
 	blockProp.pmtx.Unlock()
 	if !current {
 		return nil
 	}
-	ec := &entryClaims{prop: prop, height: height, round: round, claims: make(map[*PeerState]claim, len(peers))}
+	ec := &entryClaims{prop: prop, height: height, round: round, claims: make(map[*PeerState]claim, len(peers)),
+		fanOut: fanOut, maxClaimants: blockProp.claimants}
+	if fanOut {
+		ec.maxClaimants = min(RetryHandOffPeers, blockProp.claimants)
+	}
 	for _, peer := range peers {
 		c := peer.Claim(height, round)
 		ec.claims[peer] = c
 		if c.outstanding() > 0 {
 			ec.claimantCount++
 		}
+		if fanOut && from != "" && peer.peer.ID() == from {
+			ec.from = peer
+		}
 	}
 	// only original parts are requested, not parity parts. Read after the claims, a part
 	// delivered meanwhile is held here, as its request is cleared only once it is added.
-	ec.unclaimed = prop.block.MissingOriginal()
+	ec.missing = prop.block.MissingOriginal()
+	ec.unclaimed = ec.missing
 	for _, c := range ec.claims {
 		if c.outstanding() > 0 {
 			ec.unclaimed = ec.unclaimed.Sub(c.requests)
@@ -245,6 +263,9 @@ func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 		a, b := ec.claims[accepted[i]].outstanding() > 0, ec.claims[accepted[j]].outstanding() > 0
 		return a && !b || !a && !b && rates[accepted[i]] > rates[accepted[j]]
 	})
+	if i := slices.Index(accepted, ec.from); i > 0 {
+		accepted = slices.Insert(slices.Delete(accepted, i, i+1), 0, ec.from)
+	}
 	return accepted
 }
 
@@ -358,10 +379,16 @@ func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll 
 	if outstanding > window/2 {
 		return
 	}
-	if outstanding == 0 && (!newClaimant || ec.claimantCount >= blockProp.claimants) {
+	if outstanding == 0 && (!newClaimant || ec.claimantCount >= ec.maxClaimants) {
 		return
 	}
 	parts := ec.unclaimed
+	if ec.fanOut {
+		parts = ec.missing
+		if c.requests != nil {
+			parts = parts.Sub(c.requests)
+		}
+	}
 	if excluded := c.expired; excluded != nil {
 		if expiredAll != nil {
 			excluded = excluded.Sub(expiredAll)
@@ -468,7 +495,7 @@ func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen m
 	for _, thief := range cands {
 		c := ec.claims[thief]
 		if stolen[thief] || c.outstanding() > 0 || c.refused ||
-			ec.claimantCount >= blockProp.claimants {
+			ec.claimantCount >= ec.maxClaimants {
 			continue
 		}
 		victim, single := ec.singleClaimed(now.Add(-blockProp.requestTimeout))
@@ -711,7 +738,7 @@ func (blockProp *Reactor) applyCachedProposalIfAvailable() {
 		blockProp.Logger.Info("applying cached proposal from catchup",
 			"height", currentHeight, "round", cb.Proposal.Round, "peer", peer.peer.ID())
 
-		if blockProp.handleCachedCompactBlock(cb) {
+		if blockProp.handleCachedCompactBlock(cb, peer.peer.ID()) {
 			blockProp.grantPushToCachedSenders(peers, cb)
 			// Clean up the cache entry for this peer only if we successfully applied it.
 			peer.DeleteUnverifiedProposal(currentHeight)
@@ -747,10 +774,10 @@ func (blockProp *Reactor) grantPushToCachedSenders(peers []*PeerState, applied *
 	}
 }
 
-// handleCachedCompactBlock processes a verified cached compact block.
+// handleCachedCompactBlock processes a verified cached compact block, sent by from.
 // Similar to handleCompactBlock but skips validation (already verified) and triggers immediate catchup.
 // Returns true if the cached block was applied.
-func (blockProp *Reactor) handleCachedCompactBlock(cb *proptypes.CompactBlock) bool {
+func (blockProp *Reactor) handleCachedCompactBlock(cb *proptypes.CompactBlock, from p2p.ID) bool {
 	blockProp.Logger.Info("applying cached compact block", "height", cb.Proposal.Height, "round", cb.Proposal.Round)
 
 	// generate (and cache) the proofs from the partset hashes in the compact block
@@ -777,6 +804,9 @@ func (blockProp *Reactor) handleCachedCompactBlock(cb *proptypes.CompactBlock) b
 			if sameProposalIdentity(prop, cb) {
 				// catchup keeps it in unfinishedHeights: parts are fetched and delayed precommit is skipped.
 				prop.catchup = true
+				if prop.from == "" {
+					prop.from = from
+				}
 				entry = prop
 				// forward the proposal to consensus only if it has not been
 				// forwarded already.

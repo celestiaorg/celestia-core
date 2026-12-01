@@ -271,6 +271,7 @@ func (blockProp *Reactor) processValidatedCompactBlock(cb *proptypes.CompactBloc
 			"height", cb.Proposal.Height, "round", cb.Proposal.Round, "block_id", cb.Proposal.BlockID, "peer", peer)
 		return
 	}
+	blockProp.setFrom(cb, peer)
 
 	if !proposer {
 		// forward each proposal to consensus only once: duplicates of an

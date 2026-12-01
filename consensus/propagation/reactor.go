@@ -60,6 +60,10 @@ const (
 	// RetryClaimants is the most peers holding requests at one catch-up entry.
 	RetryClaimants = 8
 
+	// RetryHandOffPeers is how many peers are asked at once for every missing part of a
+	// catch-up entry at the current height, its sender first: only it may hold them.
+	RetryHandOffPeers = 2
+
 	// RetryPeerBacklog bounds the parts asked of one peer that have not arrived, across
 	// entries, to this long at its held rate, and at least RetryBacklogMin.
 	RetryPeerBacklog = 2 * time.Second

@@ -7,6 +7,7 @@ import (
 	proptypes "github.com/cometbft/cometbft/consensus/propagation/types"
 	"github.com/cometbft/cometbft/libs/bits"
 	"github.com/cometbft/cometbft/libs/sync"
+	"github.com/cometbft/cometbft/p2p"
 	"github.com/cometbft/cometbft/store"
 	"github.com/cometbft/cometbft/types"
 )
@@ -27,6 +28,10 @@ type proposalData struct {
 	// fetches because the network moved past it.
 	created time.Time
 	behind  bool
+	// handedOff marks a tip entry handed to the claim pass while idle, and from is the peer
+	// that sent the entry's compact block, if any.
+	handedOff bool
+	from      p2p.ID
 }
 
 // newProposalData returns an entry for cb whose parts are tracked in block.
@@ -104,6 +109,15 @@ func (p *ProposalCache) AddProposal(cb *proptypes.CompactBlock) (added bool) {
 
 	p.setCurrentProposalPartsCount(int64(block.Total()))
 	return true
+}
+
+// setFrom records peer as the sender of cb's entry unless one is recorded.
+func (p *ProposalCache) setFrom(cb *proptypes.CompactBlock, peer p2p.ID) {
+	p.pmtx.Lock()
+	defer p.pmtx.Unlock()
+	if prop := p.proposals[cb.Proposal.Height][cb.Proposal.Round]; prop != nil && prop.from == "" && sameProposalIdentity(prop, cb) {
+		prop.from = peer
+	}
 }
 
 // claimForward reports whether cb's proposal should be forwarded to

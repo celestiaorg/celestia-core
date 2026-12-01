@@ -591,6 +591,72 @@ func TestIdleTipHandedToClaimPass(t *testing.T) {
 	require.True(t, asked[5])
 }
 
+// handOffFixture is a mempool miss: a tip entry holding no part that nobody was asked for,
+// idle for the request timeout, and three peers of held rates 20, 40 and 30, the first the
+// sender of its compact block if sender.
+func handOffFixture(t *testing.T, sender bool) (*Reactor, []*recordingPeer, *proptypes.CompactBlock, []int) {
+	r, peers, cb, parts := newTipFixtureParts(t, 3)
+	r.windowMin, r.windowMax = 32, 32 // above the missing parts
+	for i, rate := range []int{20, 40, 30} {
+		setHeldRate(r.getPeer(peers[i].ID()), rate, time.Second)
+	}
+	if sender {
+		r.processValidatedCompactBlock(cb, peers[0].ID(), true)
+	}
+	setTipProgress(r, cb.Proposal.Height, cb.Proposal.Round, r.requestTimeout)
+	all := make([]int, parts.Total())
+	for i := range all {
+		all[i] = i
+	}
+	return r, peers, cb, all
+}
+
+// TestHandOffAsksSenderAndFastest asserts that an idle tip handed to the claim pass asks
+// its sender, though slower, and the fastest other peer, each for every missing part, and
+// no third peer; with no sender, the two fastest.
+func TestHandOffAsksSenderAndFastest(t *testing.T) {
+	t.Run("sender", func(t *testing.T) {
+		r, peers, _, all := handOffFixture(t, true)
+		r.scan()
+		require.Equal(t, all, askedIndices(peers[0]), "the sender")
+		require.Equal(t, all, askedIndices(peers[1]), "the fastest other peer")
+		r.scan()
+		require.Empty(t, askedIndices(peers[2]), "no third peer")
+	})
+	t.Run("no sender", func(t *testing.T) {
+		r, peers, _, all := handOffFixture(t, false)
+		r.scan()
+		require.Empty(t, askedIndices(peers[0]))
+		require.Equal(t, all, askedIndices(peers[1]))
+		require.Equal(t, all, askedIndices(peers[2]))
+	})
+}
+
+// TestCatchupEntriesDoNotFanOut asserts that an entry the node is behind on, and a handed-off
+// entry the node has moved past, claim each part once, fastest first, whoever sent them.
+func TestCatchupEntriesDoNotFanOut(t *testing.T) {
+	t.Run("behind", func(t *testing.T) {
+		r, peers, cb, all := handOffFixture(t, true)
+		setPeerHeights(r, cb.Proposal.Height+2)
+		r.scan()
+		require.True(t, tipEntry(r, cb.Proposal.Height, cb.Proposal.Round).behind)
+		require.Empty(t, askedIndices(peers[0]))
+		require.Equal(t, all, askedIndices(peers[1]))
+		require.Empty(t, askedIndices(peers[2]))
+	})
+	t.Run("below the current height", func(t *testing.T) {
+		r, peers, cb, all := handOffFixture(t, true)
+		r.catchUpTip(tipEntry(r, cb.Proposal.Height, cb.Proposal.Round), false)
+		r.pmtx.Lock()
+		r.height++
+		r.pmtx.Unlock()
+		r.retryWants()
+		require.Empty(t, askedIndices(peers[0]))
+		require.Equal(t, all, askedIndices(peers[1]))
+		require.Empty(t, askedIndices(peers[2]))
+	})
+}
+
 // TestRemovedPeerReopensRequestLimit asserts that a part held at the request limit by a
 // removed peer is requested from a fresh have.
 func TestRemovedPeerReopensRequestLimit(t *testing.T) {
