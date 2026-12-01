@@ -68,7 +68,7 @@ func (f *claimFixture) ps(peer int) *PeerState { return f.r.getPeer(f.peers[peer
 
 // asked returns the parts outstanding at the peer at height.
 func (f *claimFixture) asked(peer int, height int64) []int {
-	reqs, has := f.ps(peer).OutstandingRequests(height, 0)
+	reqs, has := f.ps(peer).GetRequests(height, 0)
 	if !has {
 		return nil
 	}
@@ -533,7 +533,7 @@ func TestTipExpiryWaitsWhileNoneDeliver(t *testing.T) {
 	ps.AddRequests(h, round, createBitArray(total, []int{5}))
 	ageRequests(ps, h, round, 3*r.requestTimeout/2)
 	r.scan()
-	reqs, _ := ps.OutstandingRequests(h, round)
+	reqs, _ := ps.GetRequests(h, round)
 	require.Equal(t, []int{5}, reqs.GetTrueIndices())
 }
 
@@ -640,7 +640,7 @@ func TestDeliveredPartCredits(t *testing.T) {
 		}
 		_, count := credits(ps)
 		require.Equal(t, 3, count, "a proven, a held and a proven parity part")
-		reqs, _ := ps.OutstandingRequests(h, round)
+		reqs, _ := ps.GetRequests(h, round)
 		require.Empty(t, reqs.GetTrueIndices())
 	})
 	t.Run("copy racing another copy", func(t *testing.T) {
@@ -710,7 +710,7 @@ func TestRequestTimeoutDefault(t *testing.T) {
 	ps.AddRequests(h, round, createBitArray(total, []int{5}))
 	ageRequests(ps, h, round, 2500*time.Millisecond)
 	r.scan()
-	reqs, _ := ps.OutstandingRequests(h, round)
+	reqs, _ := ps.GetRequests(h, round)
 	require.Empty(t, reqs.GetTrueIndices(), "a silent tip request expires after twice the tip timeout")
 }
 
@@ -854,7 +854,7 @@ func (f *claimFixture) roundWants(round int32) int {
 func (f *claimFixture) fillRound(t *testing.T, entry *proposalData, round int32) {
 	require.Eventually(t, func() bool {
 		for i, rp := range f.peers {
-			reqs, ok := f.ps(i).OutstandingRequests(f.height, round)
+			reqs, ok := f.ps(i).GetRequests(f.height, round)
 			if !ok {
 				continue
 			}
@@ -902,7 +902,7 @@ func TestHandedOffTipRequeuesExpiredClaim(t *testing.T) {
 	silent := r.getPeer(peers[0].ID())
 	setTipProgress(r, h, round, r.requestTimeout)
 	r.scan()
-	claimed, ok := silent.OutstandingRequests(h, round)
+	claimed, ok := silent.GetRequests(h, round)
 	require.True(t, ok)
 	require.NotEmpty(t, claimed.GetTrueIndices(), "the hand-off claim goes to the silent peer")
 	claimed = claimed.Copy()
@@ -913,7 +913,7 @@ func TestHandedOffTipRequeuesExpiredClaim(t *testing.T) {
 	t.Cleanup(announcer.cancel)
 	go r.requestFromPeer(announcer)
 	deliver := func() {
-		reqs, ok := announcer.OutstandingRequests(h, round)
+		reqs, ok := announcer.GetRequests(h, round)
 		if !ok {
 			return
 		}

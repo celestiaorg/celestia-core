@@ -224,7 +224,7 @@ func TestBehindTipNoReaskStorm(t *testing.T) {
 	}
 	outstanding := 0
 	for _, ps := range states {
-		if reqs, ok := ps.OutstandingRequests(h, round); ok {
+		if reqs, ok := ps.GetRequests(h, round); ok {
 			outstanding += len(reqs.GetTrueIndices())
 		}
 	}
@@ -250,7 +250,7 @@ func TestBehindTipNoReaskStorm(t *testing.T) {
 	}
 	setPeerHeights(r, h+2) // paused: the network commits two heights
 	for _, ps := range states {
-		if _, ok := ps.OutstandingRequests(h, round); ok {
+		if _, ok := ps.GetRequests(h, round); ok {
 			ageRequests(ps, h, round, 20*time.Second)
 		}
 	}
@@ -258,7 +258,7 @@ func TestBehindTipNoReaskStorm(t *testing.T) {
 	settle()
 	for step := 0; step < 8; step++ {
 		for i, ps := range states {
-			reqs, ok := ps.OutstandingRequests(h, round)
+			reqs, ok := ps.GetRequests(h, round)
 			if !ok {
 				continue
 			}
@@ -270,7 +270,7 @@ func TestBehindTipNoReaskStorm(t *testing.T) {
 		}
 		// the others are silent for 1.2 s at the scan, past the tip timeout, within catch-up's.
 		for i, ps := range states {
-			if _, ok := ps.OutstandingRequests(h, round); ok && (i+step)%2 != 0 {
+			if _, ok := ps.GetRequests(h, round); ok && (i+step)%2 != 0 {
 				ageRequests(ps, h, round, 1200*time.Millisecond)
 			}
 		}
@@ -303,7 +303,7 @@ func TestStalledScanSkipsExpiry(t *testing.T) {
 		}
 		r.lastScan.Store(time.Now().Add(-gap).UnixNano())
 		r.scan()
-		reqs, _ := holder.OutstandingRequests(h, round)
+		reqs, _ := holder.GetRequests(h, round)
 		if !stalled {
 			require.True(t, reqs.IsEmpty(), "a scan after a short gap expires")
 			require.NotEmpty(t, announcer.receivedHaves)
@@ -326,7 +326,7 @@ func TestStalledScanSkipsExpiry(t *testing.T) {
 		for _, want := range wants {
 			require.True(t, want.Prove, "only the claim pass asks")
 		}
-		reqs, _ = announcer.OutstandingRequests(h, round)
+		reqs, _ = announcer.GetRequests(h, round)
 		require.Subset(t, reqs.GetTrueIndices(), []int{0, 1, 2}, "the stalled requests expire a scan later")
 	}
 }
@@ -350,7 +350,7 @@ func TestSlowScanKeepsExpiry(t *testing.T) {
 	holder.AddRequests(h, round, createBitArray(total, []int{0}))
 	ageRequests(holder, h, round, 20*time.Second)
 	r.scan()
-	reqs, _ := holder.OutstandingRequests(h, round)
+	reqs, _ := holder.GetRequests(h, round)
 	require.True(t, reqs.IsEmpty())
 }
 

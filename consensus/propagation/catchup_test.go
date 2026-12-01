@@ -1055,7 +1055,7 @@ func TestCachedCompactBlockRetryAsksOnlyMissing(t *testing.T) {
 	r.deliverCachedCompactBlock(cb, entry, false)
 	var asked []int
 	for _, rp := range peers {
-		if reqs, ok := r.getPeer(rp.ID()).OutstandingRequests(h, round); ok {
+		if reqs, ok := r.getPeer(rp.ID()).GetRequests(h, round); ok {
 			asked = append(asked, reqs.GetTrueIndices()...)
 		}
 	}

@@ -400,7 +400,7 @@ func (f *copyFixture) deliver(peer, i int, flip bool) {
 }
 
 func (f *copyFixture) outstanding(peer int) []int {
-	reqs, has := f.ps(peer).OutstandingRequests(f.height, 0)
+	reqs, has := f.ps(peer).GetRequests(f.height, 0)
 	if !has {
 		return nil
 	}

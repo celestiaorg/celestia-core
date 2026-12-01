@@ -315,10 +315,7 @@ func (blockProp *Reactor) RemovePeer(peer p2p.Peer, reason interface{}) {
 	// its requests no longer count, so parts it held at the request limit reopen.
 	if p != nil {
 		for key, reqs := range p.AllRequests() {
-			blockProp.pmtx.Lock()
-			prop := blockProp.proposals[key.height][key.round]
-			blockProp.pmtx.Unlock()
-			if prop != nil {
+			if prop, _, _ := blockProp.entryAt(key.height, key.round); prop != nil {
 				blockProp.reopenMaxRequests(prop, key.height, key.round, reqs)
 			}
 		}

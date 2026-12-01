@@ -28,9 +28,7 @@ func (blockProp *Reactor) retry(only *proposalData) {
 	peers := blockProp.getPeers()
 	blockProp.claimMtx.Lock()
 	defer blockProp.claimMtx.Unlock()
-	blockProp.claimPass(blockProp.sortedUnfinished(), peers, func(prop *proposalData) bool {
-		return only == nil || prop == only
-	})
+	blockProp.claimPass(blockProp.sortedUnfinished(), peers, only)
 }
 
 // scan expires requests of every unfinished entry, then claims the unclaimed parts of
@@ -58,7 +56,7 @@ func (blockProp *Reactor) scan() {
 	blockProp.claimMtx.Lock()
 	defer blockProp.claimMtx.Unlock()
 	blockProp.handOffIdleTip(entries, peers, stalled)
-	blockProp.claimPass(entries, peers, func(*proposalData) bool { return true })
+	blockProp.claimPass(entries, peers, nil)
 }
 
 // stalled reports whether no scan ended within requestTimeout, as after a paused process.
@@ -224,13 +222,22 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 	return ec
 }
 
-// candidates returns the peers at or above the entry's height, without the ones refused
-// there while another is fresh: asked, or with nothing expired. Existing claimants come
-// first, the others in random order.
+// candidates returns the accepted peers, existing claimants first, the others in random
+// order.
 func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
+	accepted := shuffle(ec.accepted(peers))
+	sort.SliceStable(accepted, func(i, j int) bool {
+		return ec.claims[accepted[i]].outstanding() > 0 && ec.claims[accepted[j]].outstanding() == 0
+	})
+	return accepted
+}
+
+// accepted returns, in a new slice, the peers at or above the entry's height without the
+// ones refused there while another is fresh: asked, or with nothing expired.
+func (ec *entryClaims) accepted(peers []*PeerState) []*PeerState {
 	var eligible, accepted []*PeerState
 	fresh := false
-	for _, peer := range shuffle(append([]*PeerState(nil), peers...)) {
+	for _, peer := range peers {
 		if peer.consensusPeerState.GetHeight() < ec.height {
 			continue
 		}
@@ -241,18 +248,15 @@ func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 		}
 	}
 	if !fresh {
-		accepted = eligible
+		return eligible
 	}
-	sort.SliceStable(accepted, func(i, j int) bool {
-		return ec.claims[accepted[i]].outstanding() > 0 && ec.claims[accepted[j]].outstanding() == 0
-	})
 	return accepted
 }
 
 // claimPass asks peers for the unclaimed parts of the catch-up entries, in order. An entry
 // gains claimants only while no entry at a lower height has unclaimed parts; another round
-// of its height does not hold it. Only entries for which send reports true are asked.
-func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState, send func(*proposalData) bool) {
+// of its height does not hold it. Only the entry only is asked, or every entry if only is nil.
+func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState, only *proposalData) {
 	lower, here, cur := false, false, int64(-1)
 	for _, prop := range entries {
 		ec := blockProp.loadClaims(prop, peers)
@@ -262,7 +266,7 @@ func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState,
 		if ec.height != cur {
 			lower, here, cur = lower || here, false, ec.height
 		}
-		if send(prop) {
+		if only == nil || prop == only {
 			cands := ec.candidates(peers)
 			expiredAll := ec.expiredAtAll(cands)
 			for _, peer := range cands {
@@ -369,10 +373,7 @@ func (blockProp *Reactor) askParts(ec *entryClaims, peer *PeerState, parts *bits
 // refill asks peer for the next unclaimed parts of a catch-up entry it holds requests at,
 // once half its window there arrived.
 func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
-	blockProp.pmtx.Lock()
-	prop := blockProp.proposals[height][round]
-	catchup := prop != nil && prop.catchup
-	blockProp.pmtx.Unlock()
+	prop, catchup, _ := blockProp.entryAt(height, round)
 	if !catchup {
 		return
 	}
@@ -382,7 +383,8 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 	}
 	blockProp.claimMtx.Lock()
 	defer blockProp.claimMtx.Unlock()
-	ec := blockProp.loadClaims(prop, blockProp.getPeers())
+	peers := blockProp.getPeers()
+	ec := blockProp.loadClaims(prop, peers)
 	if ec == nil {
 		return
 	}
@@ -390,7 +392,7 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 	if c := ec.claims[peer]; c.refused || c.outstanding() == 0 {
 		return
 	}
-	blockProp.claimFor(ec, peer, ec.expiredAtAll(ec.candidates(blockProp.getPeers())), true)
+	blockProp.claimFor(ec, peer, ec.expiredAtAll(ec.accepted(peers)), true)
 }
 
 // AddBlock stores a complete block that has a polka or commit at (height, round), so peers'
@@ -473,8 +475,8 @@ func (blockProp *Reactor) AddCommitment(height int64, round int32, psh *types.Pa
 		// the replaced entry's per-peer part state is bound to a different
 		// identity: wipe it so stale have, want, and request bits are never
 		// applied to the committed part set. Stale request bits in particular
-		// would stop retryWants from re-requesting the committed block's
-		// parts.
+		// would stop the claim pass from re-requesting the committed
+		// block's parts.
 		for _, peer := range blockProp.getPeers() {
 			peer.DeleteRound(height, round)
 		}

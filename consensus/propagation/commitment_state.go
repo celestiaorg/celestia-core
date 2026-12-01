@@ -231,10 +231,20 @@ func (p *ProposalCache) requestsHaves(height int64, round int32) bool {
 
 // isCatchup reports whether the entry at height and round is a catch-up entry.
 func (p *ProposalCache) isCatchup(height int64, round int32) bool {
+	_, catchup, _ := p.entryAt(height, round)
+	return catchup
+}
+
+// entryAt returns the entry at height and round, or nil, and whether it is a catch-up
+// entry and a handed-off tip.
+func (p *ProposalCache) entryAt(height int64, round int32) (prop *proposalData, catchup, handedOff bool) {
 	p.pmtx.Lock()
 	defer p.pmtx.Unlock()
-	prop := p.proposals[height][round]
-	return prop != nil && prop.catchup
+	prop = p.proposals[height][round]
+	if prop != nil {
+		catchup, handedOff = prop.catchup, prop.handedOff
+	}
+	return prop, catchup, handedOff
 }
 
 // getAllState returns the cached or stored proposal, parts and max requests at height and round.
