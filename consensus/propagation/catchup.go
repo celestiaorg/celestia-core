@@ -137,12 +137,12 @@ func (blockProp *Reactor) behind(prop *proposalData, peers []*PeerState, now tim
 }
 
 // catchUpTip makes prop, if still the current tip entry, a catch-up entry, marked behind
-// if behind.
+// if behind, else handed off.
 func (blockProp *Reactor) catchUpTip(prop *proposalData, behind bool) {
 	blockProp.pmtx.Lock()
 	tip := blockProp.isCurrentTipLocked(prop)
 	if tip {
-		prop.catchup, prop.behind = true, behind
+		prop.catchup, prop.behind, prop.handedOff = true, behind, !behind
 	}
 	blockProp.pmtx.Unlock()
 	if !tip {
@@ -409,6 +409,7 @@ func (blockProp *Reactor) addBlock(height int64, round int32, parts *types.PartS
 		return
 	default:
 		entry.compactBlock, entry.catchup, entry.behind, entry.forwarded = prop.compactBlock, prop.catchup, prop.behind, prop.forwarded
+		entry.handedOff, entry.committed = prop.handedOff, prop.committed
 	}
 	blockProp.proposals[height][round] = entry
 
@@ -437,7 +438,9 @@ func (blockProp *Reactor) AddCommitment(height int64, round int32, psh *types.Pa
 		if existingPSH.Total == psh.Total && bytes.Equal(existingPSH.Hash, psh.Hash) {
 			// a proposal we hold only partly may be committed after we moved on to a later round.
 			// Its parts may still be arriving, so the scan, not an immediate retry, re-requests it.
-			if existing := blockProp.proposals[height][round]; !existing.catchup && !existing.block.IsComplete() {
+			existing := blockProp.proposals[height][round]
+			existing.committed = true
+			if !existing.catchup && !existing.block.IsComplete() {
 				existing.catchup = true
 			}
 			return
@@ -456,7 +459,7 @@ func (blockProp *Reactor) AddCommitment(height int64, round int32, psh *types.Pa
 	// built only now: an entry that already holds this part set needs none.
 	combinedSet := proptypes.NewCombinedPartSetFromOriginal(types.NewPartSetFromHeader(*psh, types.BlockPartSizeBytes), true)
 	entry := newProposalData(&proptypes.CompactBlock{Proposal: types.Proposal{Height: height, Round: round}}, combinedSet)
-	entry.catchup = true
+	entry.catchup, entry.committed = true, true
 	blockProp.proposals[height][round] = entry
 
 	// increment the local copies of the height and round

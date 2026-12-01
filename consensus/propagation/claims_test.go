@@ -765,3 +765,14 @@ func TestPartExpiredAtEveryPeerIsAskedAgain(t *testing.T) {
 		require.False(t, f.peers[asked].HasRequests(h, 0))
 	}
 }
+
+// TestCommittedRoundAloneUnfinished asserts that once a round is committed, an incomplete
+// catch-up entry for another round at that height is no longer unfinished.
+func TestCommittedRoundAloneUnfinished(t *testing.T) {
+	f := newClaimFixture(t, 0, 4)
+	psh := f.parts.Header()
+	f.r.AddCommitment(f.height, 1, &psh)
+	entries := f.r.sortedUnfinished()
+	require.Len(t, entries, 1)
+	require.Equal(t, int32(1), entries[0].compactBlock.Proposal.Round)
+}

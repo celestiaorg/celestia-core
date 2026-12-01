@@ -350,3 +350,29 @@ func TestSlowScanKeepsExpiry(t *testing.T) {
 	reqs, _ := holder.OutstandingRequests(h, round)
 	require.True(t, reqs.IsEmpty())
 }
+
+// TestHandedOffTipLeavesCatchingUpOnceComplete asserts that an idle tip handed to the claim
+// pass counts as catching up only while incomplete, also once consensus adds the block.
+func TestHandedOffTipLeavesCatchingUpOnceComplete(t *testing.T) {
+	for _, added := range []bool{false, true} {
+		r, _, cb, parts := newTipFixtureParts(t, 2)
+		h, round := cb.Proposal.Height, cb.Proposal.Round
+		setTipProgress(r, h, round, r.requestTimeout)
+		r.scan()
+		entry := tipEntry(r, h, round)
+		r.pmtx.Lock()
+		require.True(t, entry.catchup && entry.handedOff && !entry.behind)
+		r.pmtx.Unlock()
+		require.True(t, r.IsCatchingUp(), "an incomplete entry")
+		if added {
+			r.AddBlock(h, round, parts)
+		} else {
+			for i := 0; i < int(parts.Total()); i++ {
+				_, err := entry.block.AddOriginalPart(parts.GetPart(i))
+				require.NoError(t, err)
+			}
+		}
+		require.True(t, tipEntry(r, h, round).block.IsComplete())
+		require.False(t, r.IsCatchingUp(), "added %v: a complete handed-off tip keeps the precommit delay", added)
+	}
+}
