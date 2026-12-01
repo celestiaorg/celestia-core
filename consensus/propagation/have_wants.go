@@ -578,7 +578,9 @@ func (blockProp *Reactor) handleWants(peer p2p.ID, wants *proptypes.WantParts) {
 		meta := blockProp.store.LoadBlockMeta(height)
 		has = meta == nil || (parts.IsComplete() && parts.Original().Header().Equals(meta.BlockID.PartSetHeader))
 	}
-	if !has && wants.Prove && committed {
+	// a tip want (no proofs asked) at a height committed since is served from the store
+	// too, with proofs, which the requester accepts; else it would be dropped.
+	if !has && (wants.Prove && committed || !wants.Prove && height <= blockProp.store.Height()) {
 		blockProp.handleStoredWants(p, wants)
 		return
 	}

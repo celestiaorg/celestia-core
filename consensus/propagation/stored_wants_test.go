@@ -339,3 +339,39 @@ func TestTokenBucket(t *testing.T) {
 	}
 	require.False(t, b.allow(), "refill is capped at the burst size")
 }
+
+// TestCommittedTipWantIsServedFromStore asserts that a want without proofs for a height
+// committed since, with no relevant entry left, is served from the store with proofs,
+// within the stored-parts budget, and only for committed heights.
+func TestCommittedTipWantIsServedFromStore(t *testing.T) {
+	r, ps := newStoredBlockReactor(t)
+	rp := addRecordingPeer(t, r, 1_000_000)
+	tip := func(height int64, indices ...int) *proptypes.WantParts {
+		want := storedWant(ps.Total(), int32(len(indices)), indices...)
+		want.Height, want.Prove = height, false
+		return want
+	}
+
+	r.handleWants(rp.ID(), tip(storedTestHeight, 0, 7))
+	sent := rp.sentParts()
+	require.Len(t, sent, 2)
+	for _, got := range sent {
+		proof, err := merkle.ProofFromProto(&got.Proof, false)
+		require.NoError(t, err)
+		require.NoError(t, proof.Verify(ps.Header().Hash, got.Data))
+	}
+
+	r.handleWants(rp.ID(), tip(storedTestHeight+1, 0))
+	require.Len(t, rp.sentParts(), 2, "an uncommitted height is not served from the store")
+
+	r.storedPartsBudget = newTokenBucket(0, 1)
+	r.handleWants(rp.ID(), tip(storedTestHeight, 1, 2, 3))
+	require.Len(t, rp.sentParts(), 3, "the stored-parts budget applies")
+
+	r.storedPartsBudget = newTokenBucket(0, 100)
+	qp := addQueuePeer(t, r)
+	r.handleWants(qp.ID(), tip(storedTestHeight, 0))
+	qp.dataQueue.Store(8)
+	r.handleWants(qp.ID(), tip(storedTestHeight, 0))
+	require.Len(t, qp.sentParts(), 1, "a copy still queued is not sent again")
+}
