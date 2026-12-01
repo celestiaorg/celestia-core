@@ -1898,3 +1898,18 @@ func TestTakeOverSkipsHeldParts(t *testing.T) {
 		}
 	}
 }
+
+// TestBusySinceFirstOutstandingAsk asserts that a part's busy time starts at the first ask
+// still outstanding at its entry, not the latest: a later ask does not shorten it.
+func TestBusySinceFirstOutstandingAsk(t *testing.T) {
+	ps := newTestPeerState()
+	ps.AddRequests(1, 0, createBitArray(8, []int{0}))
+	time.Sleep(50 * time.Millisecond)
+	ps.AddRequests(1, 0, createBitArray(8, []int{1}))
+	ps.ReceivedPart(1, 0, 0, time.Time{})
+	ps.mtx.RLock()
+	busy := ps.credits[0].busy
+	ps.mtx.RUnlock()
+	require.GreaterOrEqual(t, busy, 50*time.Millisecond)
+	require.LessOrEqual(t, ps.HeldRate(), 20)
+}

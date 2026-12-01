@@ -108,7 +108,7 @@ type partData struct {
 }
 
 // credit is a requested part the peer sent at, busy for the time since the later of its
-// entry's last ask and the peer's previous credited part.
+// entry's first outstanding ask and the peer's previous credited part.
 type credit struct {
 	at   time.Time
 	busy time.Duration
@@ -331,7 +331,7 @@ func (d *PeerState) RequestParts(height int64, round int32, partsToRequest *bits
 	// own marks
 	addedToRequests := partsToRequest.Sub(partState.requests)
 	addedToEverRequested := partsToRequest.Sub(partState.everRequested)
-	previousRequestedAt := partState.requestedAt
+	previousRequestedAt, previousBusySince := partState.requestedAt, partState.busySince
 
 	// mark the parts as requested before sending, so a fast reply isn't
 	// treated as unrequested
@@ -350,7 +350,7 @@ func (d *PeerState) RequestParts(height int64, round int32, partsToRequest *bits
 	for _, partIndex := range addedToEverRequested.GetTrueIndices() {
 		partState.everRequested.SetIndex(partIndex, false)
 	}
-	partState.requestedAt = previousRequestedAt
+	partState.requestedAt, partState.busySince = previousRequestedAt, previousBusySince
 	return false
 }
 
@@ -766,8 +766,10 @@ type partState struct {
 	// requests; maxRequests marks the parts at that limit and is cleared when they expire.
 	requests *bits.BitArray
 	// requestedAt is when requests were last added, so a new request also extends the
-	// older ones, and lastPartAt when the peer last sent a requested part.
+	// older ones, busySince when they were added to none, and lastPartAt when the peer last
+	// sent a requested part.
 	requestedAt time.Time
+	busySince   time.Time
 	lastPartAt  time.Time
 	// everRequested is every part we have asked this peer for. Unlike
 	// requests it is never cleared, so a reply that arrives after its request
@@ -807,8 +809,12 @@ func (p *partState) addWants(wants *bits.BitArray) {
 }
 
 func (p *partState) addRequests(requests *bits.BitArray) {
+	now := time.Now()
+	if p.requests.IsEmpty() {
+		p.busySince = now
+	}
 	p.requests.AddBitArray(requests)
-	p.requestedAt = time.Now()
+	p.requestedAt = now
 	p.everRequested.AddBitArray(requests)
 }
 
@@ -1027,10 +1033,10 @@ func (d *PeerState) ReceivedPart(height int64, round int32, index uint32, from t
 	rdata.credited.SetIndex(int(index), true)
 	now := time.Now()
 	rdata.lastPartAt, rdata.refused = now, false
-	d.creditLocked(now, rdata.requestedAt, from)
+	d.creditLocked(now, rdata.busySince, from)
 }
 
-// creditLocked records a credited part at now, of an entry last asked at askedAt, toward the
+// creditLocked records a credited part at now, of an entry busy since askedAt, toward the
 // peer's rate, busy since the latest of askedAt, from and its last credit. The caller must
 // hold mtx.
 func (d *PeerState) creditLocked(now, askedAt, from time.Time) {
