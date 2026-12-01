@@ -30,9 +30,7 @@ func (blockProp *Reactor) retry(only *proposalData) {
 	peers := blockProp.getPeers()
 	blockProp.claimMtx.Lock()
 	defer blockProp.claimMtx.Unlock()
-	blockProp.claimPass(blockProp.sortedUnfinished(), peers, func(prop *proposalData) bool {
-		return only == nil || prop == only
-	}, nil)
+	blockProp.claimPass(blockProp.sortedUnfinished(), peers, only, nil)
 }
 
 // scan expires requests of every unfinished entry, then claims the unclaimed parts of
@@ -46,10 +44,11 @@ func (blockProp *Reactor) scan() {
 	peers := blockProp.getPeers()
 	// before expiry, so a behind tip's expired requests are not asked of other announcers.
 	blockProp.catchUpBehindTip(entries, peers)
-	// after a stall, such as a paused process, expiry and take-overs wait a scan: the heights
-	// and parts peers sent meanwhile are not read yet.
+	// after a stall, such as a paused process, expiry, take-overs and hand-off wait a scan:
+	// the heights and parts peers sent meanwhile are not read yet.
+	stalled := blockProp.stalled()
 	var stolen map[*PeerState]bool
-	if !blockProp.stalled() {
+	if !stalled {
 		stolen = make(map[*PeerState]bool)
 		credits := lastCredits(peers)
 		for _, prop := range entries {
@@ -62,8 +61,8 @@ func (blockProp *Reactor) scan() {
 	}
 	blockProp.claimMtx.Lock()
 	defer blockProp.claimMtx.Unlock()
-	blockProp.handOffIdleTip(entries)
-	blockProp.claimPass(entries, peers, func(*proposalData) bool { return true }, stolen)
+	blockProp.handOffIdleTip(entries, stalled)
+	blockProp.claimPass(entries, peers, nil, stolen)
 }
 
 // stalled reports whether no scan ended within requestTimeout, as after a paused process.
@@ -101,10 +100,14 @@ func (blockProp *Reactor) isCurrentTipLocked(prop *proposalData) bool {
 // tip, if it gained fewer than RetryBacklogMin parts, or than it misses, becomes a catch-up
 // entry whatever its requests: its announcers may trickle, withhold it or be gone. A
 // handed-off entry that still gains too few fans out to one more peer. The caller must
-// hold claimMtx.
-func (blockProp *Reactor) handOffIdleTip(entries []*proposalData) {
+// hold claimMtx. After a stall it restarts every entry's window instead.
+func (blockProp *Reactor) handOffIdleTip(entries []*proposalData, stalled bool) {
 	now := time.Now()
 	for _, prop := range entries {
+		if stalled {
+			prop.windowAt, prop.windowCount = now, prop.block.Count()
+			continue
+		}
 		if now.Sub(prop.windowAt) < blockProp.requestTimeout {
 			continue
 		}
@@ -141,17 +144,19 @@ func (blockProp *Reactor) catchUpBehindTip(entries []*proposalData, peers []*Pee
 	}
 }
 
-// behind reports whether the node is behind at the tip entry prop: enough peers, at least
-// two of several and a third, are two heights above it, or one height above and prop is
-// incomplete for requestTimeout. Peer heights are unverified, so one peer is not enough.
+// behind reports whether the node is behind at the tip entry prop: enough peers of known
+// height, at least two of several and a third, are two heights above it, or one height
+// above and prop is incomplete for requestTimeout. Peer heights are unverified, so one peer
+// is not enough.
 func (blockProp *Reactor) behind(prop *proposalData, peers []*PeerState, now time.Time) bool {
-	if len(peers) == 0 {
-		return false
-	}
 	height := prop.compactBlock.Proposal.Height
-	one, two := 0, 0
+	known, one, two := 0, 0, 0
 	for _, peer := range peers {
 		peerHeight := peer.consensusPeerState.GetHeight()
+		if peerHeight <= 0 {
+			continue // no height reported yet
+		}
+		known++
 		if peerHeight >= height+2 {
 			two++
 		}
@@ -159,7 +164,10 @@ func (blockProp *Reactor) behind(prop *proposalData, peers []*PeerState, now tim
 			one++
 		}
 	}
-	need := max(min(2, len(peers)), (len(peers)+2)/3)
+	if known == 0 {
+		return false
+	}
+	need := max(min(2, known), (known+2)/3)
 	return two >= need || one >= need && now.Sub(prop.created) >= blockProp.requestTimeout
 }
 
@@ -262,25 +270,10 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 	return ec
 }
 
-// candidates returns the peers at or above the entry's height, without the ones refused
-// there while another is fresh: asked, or with nothing expired. Existing claimants come
-// first, then the others by held rate, fastest first.
+// candidates returns the accepted peers, existing claimants first, then the others by
+// held rate, fastest first. The sender of a fan-out entry comes first of all.
 func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
-	var eligible, accepted []*PeerState
-	fresh := false
-	for _, peer := range shuffle(append([]*PeerState(nil), peers...)) {
-		if peer.consensusPeerState.GetHeight() < ec.height {
-			continue
-		}
-		eligible = append(eligible, peer)
-		if c := ec.claims[peer]; !c.refused {
-			accepted = append(accepted, peer)
-			fresh = fresh || c.outstanding() > 0 || c.expired.IsEmpty()
-		}
-	}
-	if !fresh {
-		accepted = eligible
-	}
+	accepted := shuffle(ec.accepted(peers))
 	rates := make(map[*PeerState]int, len(accepted))
 	for _, peer := range accepted {
 		rates[peer] = peer.HeldRate()
@@ -291,6 +284,27 @@ func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 	})
 	if i := slices.Index(accepted, ec.from); i > 0 {
 		accepted = slices.Insert(slices.Delete(accepted, i, i+1), 0, ec.from)
+	}
+	return accepted
+}
+
+// accepted returns, in a new slice, the peers at or above the entry's height without the
+// ones refused there while another is fresh: asked, or with nothing expired.
+func (ec *entryClaims) accepted(peers []*PeerState) []*PeerState {
+	var eligible, accepted []*PeerState
+	fresh := false
+	for _, peer := range peers {
+		if peer.consensusPeerState.GetHeight() < ec.height {
+			continue
+		}
+		eligible = append(eligible, peer)
+		if c := ec.claims[peer]; !c.refused {
+			accepted = append(accepted, peer)
+			fresh = fresh || c.outstanding() > 0 || c.expired.IsEmpty()
+		}
+	}
+	if !fresh {
+		return eligible
 	}
 	return accepted
 }
@@ -337,9 +351,9 @@ func (blockProp *Reactor) backlog(peer *PeerState) (live, limit int) {
 
 // claimPass asks peers for the unclaimed parts of the catch-up entries, in order. An entry
 // gains claimants only while no entry at a lower height has unclaimed parts; another round
-// of its height does not hold it. Only entries for which send reports true are asked.
+// of its height does not hold it. Only the entry only is asked, or every entry if only is nil.
 // A non-nil stolen enables take-overs, once per thief.
-func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState, send func(*proposalData) bool, stolen map[*PeerState]bool) {
+func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState, only *proposalData, stolen map[*PeerState]bool) {
 	lower, here, cur := false, false, int64(-1)
 	for _, prop := range entries {
 		ec := blockProp.loadClaims(prop, peers)
@@ -349,7 +363,7 @@ func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState,
 		if ec.height != cur {
 			lower, here, cur = lower || here, false, ec.height
 		}
-		if send(prop) {
+		if only == nil || prop == only {
 			cands := ec.candidates(peers)
 			expiredAll := ec.expiredAtAll(cands)
 			for _, peer := range cands {
@@ -489,10 +503,7 @@ func (blockProp *Reactor) askParts(ec *entryClaims, peer *PeerState, parts *bits
 // refill asks peer for the next unclaimed parts of a catch-up entry it holds requests at,
 // once half its window there arrived.
 func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
-	blockProp.pmtx.Lock()
-	prop := blockProp.proposals[height][round]
-	catchup := prop != nil && prop.catchup
-	blockProp.pmtx.Unlock()
+	prop, catchup, _ := blockProp.entryAt(height, round)
 	if !catchup {
 		return
 	}
@@ -502,7 +513,8 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 	}
 	blockProp.claimMtx.Lock()
 	defer blockProp.claimMtx.Unlock()
-	ec := blockProp.loadClaims(prop, blockProp.getPeers())
+	peers := blockProp.getPeers()
+	ec := blockProp.loadClaims(prop, peers)
 	if ec == nil {
 		return
 	}
@@ -510,7 +522,7 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 	if c := ec.claims[peer]; c.refused || c.outstanding() == 0 {
 		return
 	}
-	blockProp.claimFor(ec, peer, ec.expiredAtAll(ec.candidates(blockProp.getPeers())), true, false)
+	blockProp.claimFor(ec, peer, ec.expiredAtAll(ec.accepted(peers)), true, false)
 }
 
 // takeOver lets each candidate holding no request at the entry take, once per scan, the
@@ -697,8 +709,8 @@ func (blockProp *Reactor) AddCommitment(height int64, round int32, psh *types.Pa
 		// the replaced entry's per-peer part state is bound to a different
 		// identity: wipe it so stale have, want, and request bits are never
 		// applied to the committed part set. Stale request bits in particular
-		// would stop retryWants from re-requesting the committed block's
-		// parts.
+		// would stop the claim pass from re-requesting the committed
+		// block's parts.
 		for _, peer := range blockProp.getPeers() {
 			peer.DeleteRound(height, round)
 		}

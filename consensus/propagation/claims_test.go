@@ -69,7 +69,7 @@ func (f *claimFixture) ps(peer int) *PeerState { return f.r.getPeer(f.peers[peer
 
 // asked returns the parts outstanding at the peer at height.
 func (f *claimFixture) asked(peer int, height int64) []int {
-	reqs, has := f.ps(peer).OutstandingRequests(height, 0)
+	reqs, has := f.ps(peer).GetRequests(height, 0)
 	if !has {
 		return nil
 	}
@@ -654,6 +654,23 @@ func TestCatchupEntriesDoNotFanOut(t *testing.T) {
 	})
 }
 
+// TestStalledScanSkipsHandOff asserts that the first scan after a stall does not hand off
+// an idle tip, as its parts sent meanwhile are not read yet, but restarts its window.
+func TestStalledScanSkipsHandOff(t *testing.T) {
+	r, _, cb, _ := newTipFixture(t, 3)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	setTipProgress(r, h, round, time.Hour)
+	r.lastScan.Store(time.Now().Add(-2 * time.Second).UnixNano())
+	r.scan()
+	entry := tipEntry(r, h, round)
+	r.pmtx.Lock()
+	require.False(t, entry.catchup || entry.handedOff, "the scan after a stall hands off nothing")
+	r.pmtx.Unlock()
+	r.claimMtx.Lock()
+	require.Less(t, time.Since(entry.windowAt), r.requestTimeout, "the window restarts")
+	r.claimMtx.Unlock()
+}
+
 // TestRemovedPeerReopensRequestLimit asserts that a part held at the request limit by a
 // removed peer is requested from a fresh have.
 func TestRemovedPeerReopensRequestLimit(t *testing.T) {
@@ -777,7 +794,7 @@ func TestTipExpiryWaitsWhileNoneDeliver(t *testing.T) {
 	ps.AddRequests(h, round, createBitArray(total, []int{5}))
 	ageRequests(ps, h, round, 3*r.requestTimeout/2)
 	r.scan()
-	reqs, _ := ps.OutstandingRequests(h, round)
+	reqs, _ := ps.GetRequests(h, round)
 	require.Equal(t, []int{5}, reqs.GetTrueIndices())
 }
 
@@ -880,7 +897,7 @@ func TestDeliveredPartCredits(t *testing.T) {
 		}
 		_, count := credits(ps)
 		require.Equal(t, 3, count, "a proven, a held and a proven parity part")
-		reqs, _ := ps.OutstandingRequests(h, round)
+		reqs, _ := ps.GetRequests(h, round)
 		require.Empty(t, reqs.GetTrueIndices())
 	})
 	t.Run("copy racing another copy", func(t *testing.T) {
@@ -1116,7 +1133,7 @@ func TestRequestTimeoutDefault(t *testing.T) {
 	ps.AddRequests(h, round, createBitArray(total, []int{5}))
 	ageRequests(ps, h, round, 2500*time.Millisecond)
 	r.scan()
-	reqs, _ := ps.OutstandingRequests(h, round)
+	reqs, _ := ps.GetRequests(h, round)
 	require.Empty(t, reqs.GetTrueIndices(), "a silent tip request expires after twice the tip timeout")
 }
 
@@ -1201,7 +1218,7 @@ func (f *pauseFixture) next(t *testing.T) *proposalData {
 func (f *pauseFixture) asked(height int64, index int) bool {
 	for _, ps := range f.peers {
 		if ps.HasRequests(height, 0) {
-			reqs, _ := ps.OutstandingRequests(height, 0)
+			reqs, _ := ps.GetRequests(height, 0)
 			if reqs.GetIndex(index) {
 				return true
 			}
@@ -1672,7 +1689,7 @@ func (f *claimFixture) roundWants(round int32) int {
 func (f *claimFixture) fillRound(t *testing.T, entry *proposalData, round int32) {
 	require.Eventually(t, func() bool {
 		for i, rp := range f.peers {
-			reqs, ok := f.ps(i).OutstandingRequests(f.height, round)
+			reqs, ok := f.ps(i).GetRequests(f.height, round)
 			if !ok {
 				continue
 			}
@@ -1720,7 +1737,7 @@ func TestHandedOffTipRequeuesExpiredClaim(t *testing.T) {
 	silent := r.getPeer(peers[0].ID())
 	setTipProgress(r, h, round, r.requestTimeout)
 	r.scan()
-	claimed, ok := silent.OutstandingRequests(h, round)
+	claimed, ok := silent.GetRequests(h, round)
 	require.True(t, ok)
 	require.NotEmpty(t, claimed.GetTrueIndices(), "the hand-off claim goes to the silent peer")
 	claimed = claimed.Copy()
@@ -1731,7 +1748,7 @@ func TestHandedOffTipRequeuesExpiredClaim(t *testing.T) {
 	t.Cleanup(announcer.cancel)
 	go r.requestFromPeer(announcer)
 	deliver := func() {
-		reqs, ok := announcer.OutstandingRequests(h, round)
+		reqs, ok := announcer.GetRequests(h, round)
 		if !ok {
 			return
 		}
@@ -2024,9 +2041,9 @@ func TestStalledClaimTakenOverAtAnyRate(t *testing.T) {
 	require.NotNil(t, thief.ExpireClaim(f.height, 1, thief.Claim(f.height, 1).clock, true, false))
 
 	f.r.scan()
-	reqs, _ := victim.OutstandingRequests(f.height, 1)
+	reqs, _ := victim.GetRequests(f.height, 1)
 	require.Len(t, reqs.GetTrueIndices(), 8, "the victim's claim is fresh")
-	reqs, _ = thief.OutstandingRequests(f.height, 1)
+	reqs, _ = thief.GetRequests(f.height, 1)
 	require.Equal(t, []int{0, 1, 2, 3, 4, 5}, reqs.GetTrueIndices())
 }
 

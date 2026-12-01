@@ -527,7 +527,7 @@ func (blockProp *Reactor) sendWant(ps *PeerState, want *proptypes.WantParts) {
 func (blockProp *Reactor) countRequests(height int64, round int32, part int) []p2p.ID {
 	peers := make([]p2p.ID, 0)
 	for _, peer := range blockProp.getPeers() {
-		reqs, has := peer.OutstandingRequests(height, round)
+		reqs, has := peer.GetRequests(height, round)
 		if has {
 			index := reqs.GetIndex(part)
 			if index {
@@ -547,20 +547,18 @@ func lastCredits(peers []*PeerState) map[*PeerState]time.Time {
 	return credits
 }
 
-// expireRequests clears ps's requests at height and round once it sent no requested part at
-// or below them for the timeout while another peer in credits did (or, at a catch-up entry,
-// no other peer holds requests there), else for twice that, and reopens the request limit.
+// expireRequests clears ps's requests at height and round once they are idle for the
+// timeout while another peer delivered or none waits, or for twice that.
 func (blockProp *Reactor) expireRequests(ps *PeerState, height int64, round int32, credits map[*PeerState]time.Time) {
+	if !ps.HasRequests(height, round) {
+		return
+	}
 	c := ps.Claim(height, round)
 	if c.requests == nil || c.requests.IsEmpty() {
 		return
 	}
-	blockProp.pmtx.Lock()
-	prop := blockProp.proposals[height][round]
-	catchup := prop != nil && prop.catchup
 	// a handed-off tip keeps the tip timeout and requeue: its announcers may hold the parts.
-	handedOff := prop != nil && prop.handedOff
-	blockProp.pmtx.Unlock()
+	prop, catchup, handedOff := blockProp.entryAt(height, round)
 	timeout, now := blockProp.requestTimeout, time.Now()
 	if catchup && !handedOff {
 		timeout = blockProp.catchupTimeout

@@ -224,7 +224,7 @@ func TestBehindTipNoReaskStorm(t *testing.T) {
 	}
 	outstanding := 0
 	for _, ps := range states {
-		if reqs, ok := ps.OutstandingRequests(h, round); ok {
+		if reqs, ok := ps.GetRequests(h, round); ok {
 			outstanding += len(reqs.GetTrueIndices())
 		}
 	}
@@ -250,7 +250,7 @@ func TestBehindTipNoReaskStorm(t *testing.T) {
 	}
 	setPeerHeights(r, h+2) // paused: the network commits two heights
 	for _, ps := range states {
-		if _, ok := ps.OutstandingRequests(h, round); ok {
+		if _, ok := ps.GetRequests(h, round); ok {
 			ageRequests(ps, h, round, 20*time.Second)
 		}
 	}
@@ -258,7 +258,7 @@ func TestBehindTipNoReaskStorm(t *testing.T) {
 	settle()
 	for step := 0; step < 8; step++ {
 		for i, ps := range states {
-			reqs, ok := ps.OutstandingRequests(h, round)
+			reqs, ok := ps.GetRequests(h, round)
 			if !ok {
 				continue
 			}
@@ -270,7 +270,7 @@ func TestBehindTipNoReaskStorm(t *testing.T) {
 		}
 		// the others are silent for 1.2 s at the scan, past the tip timeout, within catch-up's.
 		for i, ps := range states {
-			if _, ok := ps.OutstandingRequests(h, round); ok && (i+step)%2 != 0 {
+			if _, ok := ps.GetRequests(h, round); ok && (i+step)%2 != 0 {
 				ageRequests(ps, h, round, 1200*time.Millisecond)
 			}
 		}
@@ -303,7 +303,7 @@ func TestStalledScanSkipsExpiry(t *testing.T) {
 		}
 		r.lastScan.Store(time.Now().Add(-gap).UnixNano())
 		r.scan()
-		reqs, _ := holder.OutstandingRequests(h, round)
+		reqs, _ := holder.GetRequests(h, round)
 		if !stalled {
 			require.True(t, reqs.IsEmpty(), "a scan after a short gap expires")
 			require.NotEmpty(t, announcer.receivedHaves)
@@ -326,7 +326,7 @@ func TestStalledScanSkipsExpiry(t *testing.T) {
 		for _, want := range wants {
 			require.True(t, want.Prove, "only the claim pass asks")
 		}
-		reqs, _ = announcer.OutstandingRequests(h, round)
+		reqs, _ = announcer.GetRequests(h, round)
 		require.Subset(t, reqs.GetTrueIndices(), []int{0, 1, 2}, "the stalled requests expire a scan later")
 	}
 }
@@ -350,7 +350,7 @@ func TestSlowScanKeepsExpiry(t *testing.T) {
 	holder.AddRequests(h, round, createBitArray(total, []int{0}))
 	ageRequests(holder, h, round, 20*time.Second)
 	r.scan()
-	reqs, _ := holder.OutstandingRequests(h, round)
+	reqs, _ := holder.GetRequests(h, round)
 	require.True(t, reqs.IsEmpty())
 }
 
@@ -380,9 +380,9 @@ func TestHandedOffTipLeavesCatchingUpOnceComplete(t *testing.T) {
 	}
 }
 
-// TestBehindNeedsSeveralPeers asserts that the node counts as behind only once enough peers,
-// two of several and a third, report a height above the entry: one peer's height is
-// unverified.
+// TestBehindNeedsSeveralPeers asserts that the node counts as behind only once enough peers
+// of known height, two of several and a third, report a height above the entry: one peer's
+// height is unverified.
 func TestBehindNeedsSeveralPeers(t *testing.T) {
 	for _, tc := range []struct {
 		peers, ahead int
@@ -406,6 +406,22 @@ func TestBehindNeedsSeveralPeers(t *testing.T) {
 			r.getPeer(rp.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 1})
 		}
 		require.Equal(t, tc.want, r.behind(entry, r.getPeers(), time.Now()), "%d of %d peers one height ahead", tc.ahead, tc.peers)
+	}
+
+	// peers that reported no height yet are not counted.
+	for _, tc := range []struct {
+		peers, unknown int
+	}{{peers: 3, unknown: 1}, {peers: 7, unknown: 5}} {
+		r, peers, cb, _ := newTipFixture(t, tc.peers)
+		h, round := cb.Proposal.Height, cb.Proposal.Round
+		for i, rp := range peers {
+			height := h + 2
+			if i < tc.unknown {
+				height = 0
+			}
+			r.getPeer(rp.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: height})
+		}
+		require.True(t, r.behind(tipEntry(r, h, round), r.getPeers(), time.Now()), "%d of %d peers without a height", tc.unknown, tc.peers)
 	}
 
 	// one peer announcing a far height does not turn the tip into a catch-up entry.

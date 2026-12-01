@@ -158,6 +158,18 @@ func TestDroppedStoredCatchupRequestIsRetried(t *testing.T) {
 	}, 3*time.Second, 100*time.Millisecond)
 }
 
+// ExpireRequests clears the peer's requests at height and round once they were not
+// refreshed within timeout, and returns them, or nil.
+func (d *PeerState) ExpireRequests(height int64, round int32, timeout time.Duration) *bits.BitArray {
+	d.mtx.Lock()
+	clock := d.claimClockLocked(height, round)
+	d.mtx.Unlock()
+	if time.Since(clock) < timeout {
+		return nil
+	}
+	return d.ExpireClaim(height, round, clock, false, false)
+}
+
 func TestPeerStateExpireRequests(t *testing.T) {
 	ps := newPeerState(context.Background(), mock.NewPeer(net.IP{127, 0, 0, 1}), log.NewNopLogger())
 	reqs := bits.NewBitArray(4)
@@ -186,7 +198,7 @@ func TestExpireRequestsCountsFromLastPart(t *testing.T) {
 	ps.state[1][0].requestedAt = time.Now().Add(-time.Hour)
 
 	ps.ReceivedPart(1, 0, 1, time.Time{}, false)
-	got, has := ps.OutstandingRequests(1, 0)
+	got, has := ps.GetRequests(1, 0)
 	require.True(t, has, "a peer still sending keeps its requests")
 	require.Equal(t, []int{2}, got.GetTrueIndices(), "a received part is not outstanding")
 	require.Nil(t, ps.ExpireRequests(1, 0, time.Minute))

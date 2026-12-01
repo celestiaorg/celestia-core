@@ -72,8 +72,9 @@ type PeerState struct {
 	remainingRequests map[int64]map[int32]int
 
 	// servedParts counts the cached parts sent to the peer, by height and round, and
-	// storedServed the stored parts, by height. Each keeps its highest 16 heights (x 32
-	// rounds for cached), one byte per part, and is not pruned on commit.
+	// storedServed the stored parts, by height. Each holds at most 16 heights (x 32
+	// rounds for cached), evicting the lowest, one byte per part, and is not pruned
+	// on commit.
 	servedParts  map[int64]map[int32]*servedParts
 	storedServed map[int64]*servedParts
 	// serveMtx serializes the partServers of this peer, so two cannot both see an
@@ -705,13 +706,8 @@ func (d *PeerState) unserve(s *partServer, index int) {
 	d.mtx.Lock()
 	defer d.mtx.Unlock()
 
-	var served *servedParts
-	if s.stored {
-		served = d.storedServed[s.height]
-	} else {
-		served = d.servedParts[s.height][s.round]
-	}
-	if served == nil || !bytes.Equal(served.blockHash, s.blockHash) || index < 0 || index >= len(served.counts) {
+	served := d.lookupServedLocked(s)
+	if served == nil || index < 0 || index >= len(served.counts) {
 		return
 	}
 	if served.counts[index] > 0 {
@@ -723,11 +719,10 @@ func (d *PeerState) unserve(s *partServer, index int) {
 // none exist or they are for another block, evicting the lowest height or round when full.
 // The caller must hold mtx.
 func (d *PeerState) servedPartsFor(s *partServer) *servedParts {
+	if existing := d.lookupServedLocked(s); existing != nil {
+		return existing
+	}
 	if s.stored {
-		existing := d.storedServed[s.height]
-		if existing != nil && existing.isForBlock(s.blockHash, s.size) {
-			return existing
-		}
 		admitEvictLowest(d.storedServed, s.height, MaxPeerStateHeights)
 		fresh := &servedParts{blockHash: s.blockHash, counts: make([]uint8, s.size)}
 		d.storedServed[s.height] = fresh
@@ -740,16 +735,27 @@ func (d *PeerState) servedPartsFor(s *partServer) *servedParts {
 		rounds = make(map[int32]*servedParts)
 		d.servedParts[s.height] = rounds
 	}
-	existing := rounds[s.round]
-	if existing != nil && existing.isForBlock(s.blockHash, s.size) {
-		return existing
-	}
 	// First send of this block, or the block at this round was replaced:
 	// nothing has been sent yet, so every counter starts at zero.
 	admitEvictLowest(rounds, s.round, MaxPeerStateRoundsPerHeight)
 	fresh := &servedParts{blockHash: s.blockHash, counts: make([]uint8, s.size)}
 	rounds[s.round] = fresh
 	return fresh
+}
+
+// lookupServedLocked returns this peer's counts for the block s serves, or nil if
+// none exist or they are for another block. The caller must hold mtx.
+func (d *PeerState) lookupServedLocked(s *partServer) *servedParts {
+	var served *servedParts
+	if s.stored {
+		served = d.storedServed[s.height]
+	} else {
+		served = d.servedParts[s.height][s.round]
+	}
+	if served == nil || !served.isForBlock(s.blockHash, s.size) {
+		return nil
+	}
+	return served
 }
 
 // isForBlock reports whether the counts belong to the block with this part set
@@ -864,10 +870,7 @@ type claim struct {
 
 // outstanding returns the number of outstanding requests.
 func (c claim) outstanding() int {
-	if c.requests == nil {
-		return 0
-	}
-	return len(c.requests.GetTrueIndices())
+	return countSetParts(c.requests)
 }
 
 // Claim returns a snapshot of the peer's requests at height and round.
@@ -989,36 +992,12 @@ func (d *PeerState) ClearExpired(height int64, round int32, parts *bits.BitArray
 	}
 }
 
-// ExpireRequests clears the requests for a given height and round once no
-// request was added and no requested part arrived within timeout, and returns
-// the cleared requests, or nil.
-func (d *PeerState) ExpireRequests(height int64, round int32, timeout time.Duration) *bits.BitArray {
-	d.mtx.Lock()
-	clock := d.claimClockLocked(height, round)
-	d.mtx.Unlock()
-	if time.Since(clock) < timeout {
-		return nil
-	}
-	return d.ExpireClaim(height, round, clock, false, false)
-}
-
 // HasRequests reports whether requests to the peer are outstanding at height and round.
 func (d *PeerState) HasRequests(height int64, round int32) bool {
 	d.mtx.RLock()
 	defer d.mtx.RUnlock()
 	rdata := d.state[height][round]
 	return rdata != nil && !rdata.requests.IsEmpty()
-}
-
-// OutstandingRequests returns the outstanding requests for a given height and round.
-func (d *PeerState) OutstandingRequests(height int64, round int32) (*bits.BitArray, bool) {
-	d.mtx.RLock()
-	defer d.mtx.RUnlock()
-	rdata := d.state[height][round]
-	if rdata == nil {
-		return nil, false
-	}
-	return rdata.requests, true
 }
 
 // ReceivedPart records a part the peer sent for any request, even an expired one. The
