@@ -578,9 +578,9 @@ func (blockProp *Reactor) handleWants(peer p2p.ID, wants *proptypes.WantParts) {
 		meta := blockProp.store.LoadBlockMeta(height)
 		has = meta == nil || (parts.IsComplete() && parts.Original().Header().Equals(meta.BlockID.PartSetHeader))
 	}
-	// a tip want (no proofs asked) at a height committed since is served from the store
-	// too, with proofs, which the requester accepts; else it would be dropped.
-	if !has && (wants.Prove && committed || !wants.Prove && height <= blockProp.store.Height()) {
+	// a tip want (no proofs asked) for the round a height was committed at is served from
+	// the store too, with proofs, which the requester accepts; else it would be dropped.
+	if !has && (wants.Prove && committed || !wants.Prove && blockProp.committedAt(height, round)) {
 		blockProp.handleStoredWants(p, wants)
 		return
 	}
@@ -714,6 +714,18 @@ func (blockProp *Reactor) handleStoredWants(p *PeerState, wants *proptypes.WantP
 		remaining--
 		schema.WriteBlockPart(blockProp.traceClient, height, round, uint32(partIndex), true, string(peer), schema.Upload)
 	}
+}
+
+// committedAt reports whether this node committed the block at height in round.
+func (blockProp *Reactor) committedAt(height int64, round int32) bool {
+	if height > blockProp.store.Height() {
+		return false
+	}
+	commit := blockProp.store.LoadSeenCommit(height)
+	if commit == nil {
+		commit = blockProp.store.LoadBlockCommit(height)
+	}
+	return commit != nil && commit.Round == round
 }
 
 // handleRecoveryPart is called when a peer sends a block part message. This is used
