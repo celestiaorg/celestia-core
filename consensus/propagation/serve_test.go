@@ -149,8 +149,8 @@ func TestClearWantsMarksServed(t *testing.T) {
 	require.Len(t, qp.sentParts(), total, "parts sent by clearWants are not queued twice")
 }
 
-// The served maps keep the highest 16 heights (and 32 rounds per cached
-// height), evicting the lowest, and are not pruned on commit. A stored height
+// The served maps hold at most 16 heights (and 32 rounds per cached height),
+// evicting the lowest, and are not pruned on commit. A stored height
 // below all kept ones is still tracked, so S1 applies to it.
 func TestServedPartsKeepHighestHeights(t *testing.T) {
 	ps := newTestPeerState()
