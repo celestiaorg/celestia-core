@@ -1,6 +1,7 @@
 package propagation
 
 import (
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -377,6 +378,144 @@ func TestLowerEntryPartsHoldHigherClaim(t *testing.T) {
 	require.Empty(t, f.asked(0, f.height))
 }
 
+// takeOverFixture has a victim asked 1.5 s ago for parts 0-7, the only missing ones, and a
+// thief that delivered its window at the entry, with the given rates.
+func takeOverFixture(t *testing.T, victimRate, thiefRate int) (*claimFixture, *PeerState, *PeerState) {
+	f := newClaimFixture(t, 2, 4, 0, 1, 2, 3, 4, 5, 6, 7)
+	victim, thief := f.ps(0), f.ps(1)
+	victim.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{0, 1, 2, 3, 4, 5, 6, 7}))
+	f.age(0, f.height, 1500*time.Millisecond)
+	thief.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{8}))
+	thief.ReceivedPart(f.height, 0, 8, time.Time{})
+	setRate(victim, victimRate)
+	setRate(thief, thiefRate)
+	return f, victim, thief
+}
+
+// TestTakeOverFromSlowClaimant asserts that a drained claimant takes the highest of the
+// parts only a claimant at below half its rate holds, up to its window.
+func TestTakeOverFromSlowClaimant(t *testing.T) {
+	f, _, _ := takeOverFixture(t, 4, 20)
+	f.r.scan()
+	require.Equal(t, []int{4, 5, 6, 7}, f.asked(1, f.height), "the window of the thief")
+	require.Len(t, f.asked(0, f.height), 8, "the victim keeps its claims")
+
+	f.r.scan()
+	require.Equal(t, []int{4, 5, 6, 7}, f.asked(1, f.height), "a thief holding parts takes no more")
+	require.Equal(t, 1, f.peers[1].sentWants())
+
+	// the next drained thief takes only parts no other peer holds.
+	third := f.addPeer(t, 10)
+	third.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{8}))
+	third.ReceivedPart(f.height, 0, 8, time.Time{})
+	setRate(third, 20)
+	f.r.scan()
+	require.Equal(t, []int{0, 1, 2, 3}, f.asked(2, f.height))
+}
+
+// TestTakeOverWaitsForVictimAsk asserts that a claimant asked less than the request timeout
+// ago is no victim even at rate zero, and is one once its ask is that old.
+func TestTakeOverWaitsForVictimAsk(t *testing.T) {
+	f, _, _ := takeOverFixture(t, 0, 20)
+	f.age(0, f.height, 0)
+	f.r.scan()
+	require.Empty(t, f.asked(1, f.height), "the victim was just asked")
+	f.age(0, f.height, f.r.requestTimeout)
+	f.r.scan()
+	require.Equal(t, []int{4, 5, 6, 7}, f.asked(1, f.height))
+}
+
+// TestTakeOverSparesClaimOfThisScan asserts that a peer claimed in a scan is no victim in
+// the same scan, though idle with a current rate of zero.
+func TestTakeOverSparesClaimOfThisScan(t *testing.T) {
+	f := newClaimFixture(t, 2, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+	setHeldRate(f.ps(0), 40, 2500*time.Millisecond)
+	setHeldRate(f.ps(1), 30, 2500*time.Millisecond)
+	require.Zero(t, f.ps(0).Rate(time.Now()))
+	f.r.scan()
+	require.Len(t, f.asked(0, f.height), 8, "the fastest peer claims every part")
+	require.Empty(t, f.asked(1, f.height))
+}
+
+// TestRateHoldsForTwoSeconds asserts that a peer silent 1.2 s, the storm test's gap, keeps
+// a rate, a trickler's single part included, and reads zero once silent 2 s.
+func TestRateHoldsForTwoSeconds(t *testing.T) {
+	ps, now := newTestPeerState(), time.Now()
+	for _, tc := range []struct {
+		rate, silentMs, want int
+	}{{40, 1200, 16}, {40, 2000, 0}, {1, 1200, 1}, {1, 2000, 0}} {
+		ps.mtx.Lock()
+		fillRate(ps, tc.rate, now.Add(-time.Duration(tc.silentMs)*time.Millisecond))
+		ps.mtx.Unlock()
+		require.Equal(t, tc.want, ps.Rate(now), "%d/s silent %d ms", tc.rate, tc.silentMs)
+	}
+}
+
+// TestTakeOverSparesVictimBurst asserts that a claimant whose parts just arrived together after
+// a gap has their count as its rate, not zero, and keeps its claim.
+func TestTakeOverSparesVictimBurst(t *testing.T) {
+	f, victim, _ := takeOverFixture(t, 0, 20)
+	burst := []int{10, 11, 12, 13, 14, 15, 16, 17, 18, 19}
+	victim.AddRequests(f.height+1, 0, createBitArray(int(f.parts.Total())*2, burst))
+	for _, i := range burst {
+		victim.ReceivedPart(f.height+1, 0, uint32(i), time.Time{})
+	}
+	require.Equal(t, 10, victim.Rate(time.Now()))
+	f.r.scan()
+	require.Empty(t, f.asked(1, f.height), "10/s is at least half of 20/s")
+}
+
+// TestStalledScanTakesNothingOver asserts that the first scan after a stall, whose rates
+// predate it, takes over nothing, and the next scan does.
+func TestStalledScanTakesNothingOver(t *testing.T) {
+	f, _, _ := takeOverFixture(t, 4, 20)
+	f.r.lastScan.Store(time.Now().Add(-5 * time.Second).UnixNano())
+	f.r.scan()
+	require.Empty(t, f.asked(1, f.height), "the scan after a stall")
+	f.r.scan()
+	require.Equal(t, []int{4, 5, 6, 7}, f.asked(1, f.height), "the next scan")
+}
+
+// TestTakeOverTakesAllSingleClaimed asserts that a take-over asks for every part only
+// the victim holds when they fit the thief's window.
+func TestTakeOverTakesAllSingleClaimed(t *testing.T) {
+	f, _, _ := takeOverFixture(t, 4, 20)
+	f.r.windowMin, f.r.windowMax = 64, 64
+	f.r.scan()
+	require.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7}, f.asked(1, f.height))
+}
+
+// TestNoTakeOverAtSimilarRates asserts that a victim sending at half the thief's rate or
+// more, or a thief that sent nothing in the last second, causes no take-over.
+func TestNoTakeOverAtSimilarRates(t *testing.T) {
+	for _, rates := range [][2]int{{10, 20}, {15, 20}, {100, 150}, {0, 0}} {
+		f, _, _ := takeOverFixture(t, rates[0], rates[1])
+		f.r.scan()
+		require.Empty(t, f.asked(1, f.height), "rates %v", rates)
+	}
+}
+
+// TestTakeOverOncePerScan asserts that a thief drained at two entries takes over at
+// only one of them per scan.
+func TestTakeOverOncePerScan(t *testing.T) {
+	f, victim, thief := takeOverFixture(t, 4, 20)
+	next := f.height + 1
+	entry := addCatchupEntry(f.r, next, 0, f.parts.Header())
+	for i := 8; i < int(f.parts.Total()); i++ {
+		_, err := entry.block.AddOriginalPart(f.parts.GetPart(i))
+		require.NoError(t, err)
+	}
+	victim.AddRequests(next, 0, createBitArray(int(f.parts.Total())*2, []int{0, 1, 2, 3, 4, 5, 6, 7}))
+	f.age(0, next, 1500*time.Millisecond)
+	thief.AddRequests(next, 0, createBitArray(int(f.parts.Total())*2, []int{8}))
+	thief.ReceivedPart(next, 0, 8, time.Time{})
+	setRate(thief, 20)
+
+	f.r.scan()
+	require.Equal(t, []int{4, 5, 6, 7}, f.asked(1, f.height))
+	require.Empty(t, f.asked(1, next))
+}
+
 // newTipFixture returns a reactor whose current entry is a tip entry for a real compact
 // block, with recording peers at its height and the scan stopped.
 func newTipFixture(t *testing.T, peers int) (*Reactor, []*recordingPeer, *proptypes.CompactBlock, int) {
@@ -712,6 +851,70 @@ func setHeldRate(ps *PeerState, n int, ago time.Duration) {
 	ps.lastCreditAt = time.Now().Add(-ago)
 }
 
+// TestDrainedThiefTakesOverAtHeldRate asserts that a thief idle for over 2 s, whose
+// rate is zero, still takes over at its held rate, however long ago it was measured, every
+// part only the slow victim holds up to its window.
+func TestDrainedThiefTakesOverAtHeldRate(t *testing.T) {
+	for _, tc := range []struct {
+		window int
+		want   []int
+	}{{16, []int{0, 1, 2, 3, 4, 5, 6, 7}}, {4, []int{4, 5, 6, 7}}} {
+		f, _, thief := takeOverFixture(t, 2, 0)
+		f.r.windowMin, f.r.windowMax = tc.window, tc.window
+		setHeldRate(thief, 20, 2500*time.Millisecond)
+		require.Zero(t, thief.Rate(time.Now()))
+		require.Equal(t, 20, thief.HeldRate())
+		f.r.scan()
+		require.Equal(t, tc.want, f.asked(1, f.height), "window %d", tc.window)
+	}
+
+	f, _, thief := takeOverFixture(t, 2, 0)
+	setHeldRate(thief, 20, time.Minute)
+	require.Equal(t, 20, thief.HeldRate(), "the rate has no wall-clock hold")
+	f.r.scan()
+	require.Equal(t, []int{4, 5, 6, 7}, f.asked(1, f.height))
+}
+
+// TestTricklerTakenOverByIdleFastPeer covers a trickler: a claimant trickles a part every 0.26 s,
+// keeping its claim fresh, while a peer that was fast and then idle for 10 s holds nothing.
+// The fast peer takes over once the trickler's ask is the request timeout old.
+func TestTricklerTakenOverByIdleFastPeer(t *testing.T) {
+	f := newClaimFixture(t, 2, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+	slow, fast := f.ps(0), f.ps(1)
+	slow.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{0, 1, 2, 3, 4, 5, 6, 7}))
+	setHeldRate(fast, 40, 10*time.Second)
+	start := time.Now()
+	for i := 0; i < 8 && len(f.asked(1, f.height)) == 0; i++ {
+		f.deliver(0, i)
+		f.r.scan()
+		if time.Since(start) < f.r.requestTimeout {
+			require.Empty(t, f.asked(1, f.height), "the trickler's ask is younger than the timeout")
+		}
+		time.Sleep(260 * time.Millisecond)
+	}
+	require.NotEmpty(t, f.asked(1, f.height), "the fast peer takes over the trickler's tail")
+	require.GreaterOrEqual(t, time.Since(start), f.r.requestTimeout)
+}
+
+// TestStallingThiefLosesRate asserts that a thief whose stolen parts expire unserved twice in
+// a row, while the victim delivers, loses its held rate and takes over no more.
+func TestStallingThiefLosesRate(t *testing.T) {
+	f, _, thief := takeOverFixture(t, 2, 0)
+	setHeldRate(thief, 20, 10*time.Second)
+	f.r.scan()
+	require.Equal(t, []int{4, 5, 6, 7}, f.asked(1, f.height))
+	f.age(1, f.height, 2*f.r.catchupTimeout)
+	f.deliver(0, 0)
+	f.r.scan()
+	require.Equal(t, 20, thief.HeldRate(), "one unserved claim keeps the held rate")
+	require.NotEmpty(t, f.asked(1, f.height), "and the thief takes over again")
+	f.age(1, f.height, 2*f.r.catchupTimeout)
+	f.deliver(0, 1)
+	f.r.scan()
+	require.Zero(t, thief.HeldRate(), "a second in a row voids it")
+	require.Empty(t, f.asked(1, f.height), "and with it the thief's take-overs")
+}
+
 // TestUnservedExpiriesResetRateAtTwo asserts that a peer's held rate survives one unserved
 // claim expiry, is reset by a second in a row, and that a credit in between restarts the count.
 func TestUnservedExpiriesResetRateAtTwo(t *testing.T) {
@@ -740,6 +943,31 @@ func TestUnservedExpiriesResetRateAtTwo(t *testing.T) {
 		expire()
 		require.NotZero(t, ps.HeldRate(), "the credit restarted the count")
 	})
+}
+
+// TestLostAskKeepsThiefRate covers a lost want: the fast peer's want for parity parts is
+// lost (its store keeps only originals) and expires while the trickler delivers. The fast
+// peer keeps its rate and takes over the trickler's tail once that ask is the timeout old.
+func TestLostAskKeepsThiefRate(t *testing.T) {
+	f := newClaimFixture(t, 2, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+	slow, fast := f.ps(0), f.ps(1)
+	total, start := int(f.parts.Total()), time.Now()
+	slow.AddRequests(f.height, 0, createBitArray(2*total, []int{0, 1, 2, 3, 4, 5, 6, 7}))
+	fast.AddRequests(f.height, 0, createBitArray(2*total, []int{total, total + 1, total + 2, total + 3}))
+	setHeldRate(fast, 40, 10*time.Second)
+	f.age(1, f.height, 2*f.r.catchupTimeout)
+	f.deliver(0, 0)
+	f.r.scan()
+	require.Empty(t, f.asked(1, f.height), "the lost ask expired")
+	require.Equal(t, 40, fast.HeldRate(), "but the rate stays")
+
+	for i := 1; i < 8 && len(f.asked(1, f.height)) == 0; i++ {
+		time.Sleep(260 * time.Millisecond)
+		f.deliver(0, i)
+		f.r.scan()
+	}
+	require.NotEmpty(t, f.asked(1, f.height), "the fast peer takes over the trickler's tail")
+	require.GreaterOrEqual(t, time.Since(start), f.r.requestTimeout)
 }
 
 // TestBacklogBoundsSlowPeer asserts that the catch-up parts outstanding at a peer across
@@ -827,6 +1055,33 @@ func TestRequestTimeoutDefault(t *testing.T) {
 	r.scan()
 	reqs, _ := ps.OutstandingRequests(h, round)
 	require.Empty(t, reqs.GetTrueIndices(), "a silent tip request expires after twice the tip timeout")
+}
+
+// TestFastPeerTakesSlowPeersTail reproduces two claimants, one slow: the slow one holds
+// only its backlog, and once the fast one drained the rest and idled past its last full
+// second, a scan hands it the slow one's whole tail once that was asked a second ago.
+func TestFastPeerTakesSlowPeersTail(t *testing.T) {
+	f := newClaimFixture(t, 2, 16)
+	slow, fast := f.ps(0), f.ps(1)
+	setRate(slow, 1)
+	setRate(fast, 20)
+	f.r.retryWants()
+	tail := f.asked(0, f.height)
+	require.Len(t, tail, RetryBacklogMin)
+	for asked := f.asked(1, f.height); len(asked) > 0; asked = f.asked(1, f.height) {
+		for _, i := range asked {
+			f.deliver(1, i)
+		}
+		f.r.retryWants()
+	}
+	require.Equal(t, tail, f.entry.block.MissingOriginal().GetTrueIndices(), "only the slow peer's tail is missing")
+
+	setHeldRate(fast, 20, 1500*time.Millisecond)
+	setRate(slow, 1)
+	f.age(0, f.height, 1500*time.Millisecond)
+	f.r.scan()
+	require.Equal(t, tail, f.asked(1, f.height), "the fast peer takes the whole tail at once")
+	require.Equal(t, tail, f.asked(0, f.height), "the slow peer's claim has not expired")
 }
 
 // pauseFixture is a reactor with recording peers one height above it that never sent a
@@ -1014,6 +1269,16 @@ func TestPartExpiredAtEveryPeerIsAskedAgain(t *testing.T) {
 	}
 }
 
+// TestTakeOverWindowAtHeldRate asserts that with adaptive windows a drained thief takes
+// over up to the window of its held rate, not the minimum window.
+func TestTakeOverWindowAtHeldRate(t *testing.T) {
+	f, _, thief := takeOverFixture(t, 1, 0)
+	f.r.windowMin, f.r.windowMax = 4, 16
+	setHeldRate(thief, 12, 1500*time.Millisecond)
+	f.r.scan()
+	require.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7}, f.asked(1, f.height))
+}
+
 // TestFastPeerAskedShortfallAfterSmallAsk covers a pause: a fast peer served a small ask just
 // before a pause. Its rate is of the time it was busy, not its last second's count, so on
 // resume it is asked the whole shortfall, not a trickler's share.
@@ -1180,4 +1445,96 @@ func TestBurstDoesNotOutrankSteadyPeer(t *testing.T) {
 		require.Empty(t, f.asked(0, f.height), "the burst is not asked first")
 		require.Len(t, f.asked(1, f.height), 16)
 	}
+}
+
+// deepQueue asks the victim for every part of the fixture's entry, a deep queue it serves
+// slowly, and returns the height of a new entry above it missing only part 0.
+func deepQueue(t *testing.T, f *claimFixture, victim *PeerState) int64 {
+	total := int(f.parts.Total())
+	all := make([]int, total)
+	for i := range all {
+		all[i] = i
+	}
+	victim.AddRequests(f.height, 0, createBitArray(2*total, all))
+	next := addCatchupEntry(f.r, f.height+1, 0, f.parts.Header())
+	for i := 1; i < total; i++ {
+		_, err := next.block.AddOriginalPart(f.parts.GetPart(i))
+		require.NoError(t, err)
+	}
+	return f.height + 1
+}
+
+// slowSinglePart is a 1-part catch-up entry asked 25 s ago of only a slow victim, whose part
+// at the entry below, where it holds a deep queue, keeps its claim fresh, and a thief.
+func slowSinglePart(t *testing.T) (*claimFixture, *PeerState, *PeerState, int64) {
+	f := newClaimFixture(t, 2, 16)
+	victim, thief := f.ps(0), f.ps(1)
+	next := deepQueue(t, f, victim)
+	victim.AddRequests(next, 0, createBitArray(2*int(f.parts.Total()), []int{0}))
+	f.age(0, next, 25*time.Second)
+	victim.ReceivedPart(f.height, 0, 0, time.Time{})
+	setRate(victim, 4)
+	return f, victim, thief, next
+}
+
+// TestUnaskedThiefTakesOverSinglePart asserts that a peer never asked at an entry takes
+// over its single part from a slow claimant on the next scan, however long ago it delivered.
+func TestUnaskedThiefTakesOverSinglePart(t *testing.T) {
+	f, _, thief, next := slowSinglePart(t)
+	setHeldRate(thief, 20, 200*time.Millisecond) // delivered at another entry
+	f.r.scan()
+	require.Equal(t, []int{0}, f.asked(0, next), "the victim's claim is fresh")
+	require.Equal(t, []int{0}, f.asked(1, next), "the thief takes the single part")
+
+	f, _, thief, next = slowSinglePart(t)
+	setHeldRate(thief, 20, time.Minute)
+	f.r.scan()
+	require.Equal(t, []int{0}, f.asked(1, next), "an idle thief keeps its rate")
+}
+
+// TestSlowQueueDoesNotStallSinglePart reproduces a stall behind a slow peer with a deep queue
+// at the entry below whose parts there keep its claims fresh: a new 1-part height is asked of
+// the fast peer, one asked of the slow peer is taken over, and either completes on the first scan.
+func TestSlowQueueDoesNotStallSinglePart(t *testing.T) {
+	setup := func(t *testing.T) (*claimFixture, *PeerState, *PeerState, int64) {
+		f := newClaimFixture(t, 2, 16)
+		slow, fast := f.ps(0), f.ps(1)
+		next := deepQueue(t, f, slow)
+		setRate(slow, 4)
+		setHeldRate(fast, 40, 200*time.Millisecond)
+		return f, slow, fast, next
+	}
+	// scans runs scans, the slow peer sending a part of its queue before each, until the fast
+	// peer is asked for the part, which it sends at once, and returns how many it took.
+	scans := func(f *claimFixture, slow, fast *PeerState, next int64) int {
+		for n := 1; n <= 20; n++ {
+			slow.ReceivedPart(f.height, 0, uint32(n), time.Time{})
+			setRate(slow, 4)
+			setHeldRate(fast, 40, 200*time.Millisecond)
+			f.r.scan()
+			if slices.Contains(f.asked(1, next), 0) {
+				f.deliverAt(1, next, 0)
+				return n
+			}
+		}
+		return -1
+	}
+	entry := func(f *claimFixture, next int64) *proposalData { return tipEntry(f.r, next, 0) }
+	t.Run("new height", func(t *testing.T) {
+		for range 6 { // candidates are shuffled
+			f, slow, fast, next := setup(t)
+			f.r.retryWants()
+			n, _ := f.claimants(next)
+			require.Equal(t, 1, n, "the slow peer, over its backlog, is not asked")
+			require.Equal(t, 1, scans(f, slow, fast, next))
+			require.True(t, entry(f, next).block.IsComplete())
+		}
+	})
+	t.Run("asked of the slow peer", func(t *testing.T) {
+		f, slow, fast, next := setup(t)
+		slow.AddRequests(next, 0, createBitArray(2*int(f.parts.Total()), []int{0}))
+		f.age(0, next, 1500*time.Millisecond)
+		require.Equal(t, 1, scans(f, slow, fast, next))
+		require.True(t, entry(f, next).block.IsComplete())
+	})
 }

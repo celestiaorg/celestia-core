@@ -31,11 +31,11 @@ func (blockProp *Reactor) retry(only *proposalData) {
 	defer blockProp.claimMtx.Unlock()
 	blockProp.claimPass(blockProp.sortedUnfinished(), peers, func(prop *proposalData) bool {
 		return only == nil || prop == only
-	})
+	}, nil)
 }
 
 // scan expires requests of every unfinished entry, then claims the unclaimed parts of
-// catch-up entries.
+// catch-up entries and lets drained claimants take over from slow ones.
 func (blockProp *Reactor) scan() {
 	if !blockProp.started.Load() {
 		return
@@ -45,9 +45,11 @@ func (blockProp *Reactor) scan() {
 	peers := blockProp.getPeers()
 	// before expiry, so a behind tip's expired requests are not asked of other announcers.
 	blockProp.catchUpBehindTip(entries, peers)
-	// after a stall, such as a paused process, expiry waits a scan: the heights and parts
-	// peers sent meanwhile are not read yet.
+	// after a stall, such as a paused process, expiry and take-overs wait a scan: the heights
+	// and parts peers sent meanwhile are not read yet.
+	var stolen map[*PeerState]bool
 	if !blockProp.stalled() {
+		stolen = make(map[*PeerState]bool)
 		credits := lastCredits(peers)
 		for _, prop := range entries {
 			for _, peer := range peers {
@@ -60,7 +62,7 @@ func (blockProp *Reactor) scan() {
 	blockProp.claimMtx.Lock()
 	defer blockProp.claimMtx.Unlock()
 	blockProp.handOffIdleTip(entries, peers)
-	blockProp.claimPass(entries, peers, func(*proposalData) bool { return true })
+	blockProp.claimPass(entries, peers, func(*proposalData) bool { return true }, stolen)
 }
 
 // stalled reports whether no scan ended within requestTimeout, as after a paused process.
@@ -293,8 +295,8 @@ func (blockProp *Reactor) backlog(peer *PeerState) (live, limit int) {
 
 // claimPass asks peers for the unclaimed parts of the catch-up entries, in order. An entry
 // gains claimants only while no lower entry has unclaimed parts. Only entries for which
-// send reports true are asked.
-func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState, send func(*proposalData) bool) {
+// send reports true are asked. A non-nil stolen enables take-overs, once per thief.
+func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState, send func(*proposalData) bool, stolen map[*PeerState]bool) {
 	lowerUnclaimed := false
 	for _, prop := range entries {
 		ec := blockProp.loadClaims(prop, peers)
@@ -309,6 +311,9 @@ func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState,
 			}
 			if ec.claimantCount == 0 && !lowerUnclaimed {
 				blockProp.claimFloor(ec, cands, expiredAll)
+			}
+			if stolen != nil && ec.unclaimed.IsEmpty() {
+				blockProp.takeOver(ec, cands, stolen)
 			}
 		}
 		lowerUnclaimed = lowerUnclaimed || !ec.unclaimed.IsEmpty()
@@ -419,6 +424,7 @@ func (blockProp *Reactor) askParts(ec *entryClaims, peer *PeerState, parts *bits
 	} else {
 		c.requests = c.requests.Or(parts)
 	}
+	c.askedAt = time.Now() // as RequestParts did, so this pass takes nothing over from it
 	ec.claims[peer] = c
 	for other := range ec.claims {
 		if other != peer {
@@ -452,6 +458,68 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 		return
 	}
 	blockProp.claimFor(ec, peer, ec.expiredAtAll(ec.candidates(blockProp.getPeers())), true, false)
+}
+
+// takeOver lets each candidate holding no request at the entry take, once per scan, the
+// highest parts only the slowest claimant asked requestTimeout ago holds, up to its window
+// and backlog, if that claimant sent parts in the last second at under half the thief's held rate.
+func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen map[*PeerState]bool) {
+	now := time.Now()
+	for _, thief := range cands {
+		c := ec.claims[thief]
+		if stolen[thief] || c.outstanding() > 0 || c.refused ||
+			ec.claimantCount >= blockProp.claimants {
+			continue
+		}
+		victim, single := ec.singleClaimed(now.Add(-blockProp.requestTimeout))
+		if victim == nil || victim == thief {
+			continue
+		}
+		victimRate, thiefRate := victim.Rate(now), thief.HeldRate() // both uncapped, unlike heldRate
+		if 2*victimRate >= thiefRate {
+			continue
+		}
+		indices := single.GetTrueIndices()
+		live, limit := blockProp.backlog(thief)
+		window := blockProp.window(thief)
+		n := min(len(indices), window, limit-live)
+		if n <= 0 {
+			continue
+		}
+		parts := bits.NewBitArray(single.Size())
+		for _, index := range indices[len(indices)-n:] {
+			parts.SetIndex(index, true)
+		}
+		if blockProp.askParts(ec, thief, parts) {
+			stolen[thief] = true
+			ec.claimantCount++
+		}
+	}
+}
+
+// singleClaimed returns the claimant last asked by askedBy holding the most parts no other
+// peer was asked for, and those parts: a younger ask has had no time to be served.
+func (ec *entryClaims) singleClaimed(askedBy time.Time) (*PeerState, *bits.BitArray) {
+	var (
+		victim *PeerState
+		best   *bits.BitArray
+		count  int
+	)
+	for peer, c := range ec.claims {
+		if c.outstanding() == 0 || c.askedAt.After(askedBy) {
+			continue
+		}
+		single := c.requests
+		for other, oc := range ec.claims {
+			if other != peer && oc.requests != nil {
+				single = single.Sub(oc.requests)
+			}
+		}
+		if n := len(single.GetTrueIndices()); n > count {
+			victim, best, count = peer, single, n
+		}
+	}
+	return victim, best
 }
 
 // AddBlock stores a complete block that has a polka or commit at (height, round), so peers'

@@ -847,8 +847,9 @@ type claim struct {
 	requests *bits.BitArray // outstanding requests, nil if never asked
 	expired  *bits.BitArray // requests that expired and were not asked elsewhere since
 	refused  bool
-	// clock is when the requests were last refreshed, see claimClockLocked.
-	clock time.Time
+	// clock is when the requests were last refreshed, see claimClockLocked, and askedAt
+	// when requests were last added.
+	clock, askedAt time.Time
 }
 
 // outstanding returns the number of outstanding requests.
@@ -872,6 +873,7 @@ func (d *PeerState) Claim(height int64, round int32) claim {
 		expired:  rdata.expired.Copy(),
 		refused:  rdata.refused,
 		clock:    d.claimClockLocked(height, round),
+		askedAt:  rdata.requestedAt,
 	}
 }
 
@@ -880,6 +882,30 @@ func (d *PeerState) LastCredit() time.Time {
 	d.mtx.RLock()
 	defer d.mtx.RUnlock()
 	return d.lastCreditAt
+}
+
+// Rate returns the requested parts per second the peer sends now: its parts in the last
+// second, or half those in the last two if more, so a trickler's gap reads 1, not 0; over the
+// time since the oldest if all rateSamples are that recent, so a burst counts at once.
+func (d *PeerState) Rate(now time.Time) int {
+	d.mtx.RLock()
+	defer d.mtx.RUnlock()
+	second, two, oldest := 0, 0, now
+	for _, c := range d.credits[:min(d.nCredits, rateSamples)] {
+		if age := now.Sub(c.at); age < 2*time.Second {
+			two++
+			if age < time.Second {
+				second++
+			}
+			if c.at.Before(oldest) {
+				oldest = c.at
+			}
+		}
+	}
+	if two == rateSamples {
+		return int(float64(two) / max(now.Sub(oldest), time.Millisecond).Seconds())
+	}
+	return max(second, (two+1)/2)
 }
 
 // HeldRate returns the parts per second the peer sends while serving us: its last rateSamples
