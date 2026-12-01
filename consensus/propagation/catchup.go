@@ -213,10 +213,17 @@ type entryClaims struct {
 	claimantCount int
 	// at a fan-out entry each of up to maxClaimants claimants, from first, is asked for
 	// every missing part; elsewhere parts are claimed once, by up to blockProp.claimants.
-	// The sender's requests from before the hand-off do not count as a claimant.
+	// Requests from before handedAt do not make a claimant.
 	fanOut       bool
 	from         *PeerState
 	maxClaimants int
+	handedAt     time.Time
+}
+
+// joined reports whether c makes its peer a claimant: it holds requests, at a fan-out
+// entry asked since the hand-off.
+func (ec *entryClaims) joined(c claim) bool {
+	return c.outstanding() > 0 && (!ec.fanOut || !c.askedAt.Before(ec.handedAt))
 }
 
 // loadClaims returns the claims at prop if it is a current, incomplete catch-up entry.
@@ -263,8 +270,13 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 	few := ec.claimantCount == 0 && !behind && len(ec.missing.GetTrueIndices()) <= RetryBacklogMin
 	if ec.fanOut = atHeight && (handedOff || few); ec.fanOut {
 		ec.from, ec.maxClaimants = sender, maxFanOut
-		if c := ec.claims[sender]; sender != nil && c.outstanding() > 0 && c.askedAt.Before(handedAt) {
-			ec.claimantCount--
+		if handedOff {
+			ec.handedAt, ec.claimantCount = handedAt, 0
+			for _, c := range ec.claims {
+				if ec.joined(c) {
+					ec.claimantCount++
+				}
+			}
 		}
 	}
 	return ec
@@ -279,7 +291,7 @@ func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 		rates[peer] = peer.HeldRate()
 	}
 	sort.SliceStable(accepted, func(i, j int) bool {
-		a, b := ec.claims[accepted[i]].outstanding() > 0, ec.claims[accepted[j]].outstanding() > 0
+		a, b := ec.joined(ec.claims[accepted[i]]), ec.joined(ec.claims[accepted[j]])
 		return a && !b || !a && !b && rates[accepted[i]] > rates[accepted[j]]
 	})
 	if i := slices.Index(accepted, ec.from); i > 0 {
@@ -415,14 +427,18 @@ func (blockProp *Reactor) claimFloor(ec *entryClaims, cands []*PeerState, expire
 func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll *bits.BitArray, newClaimant, floor bool) {
 	c := ec.claims[peer]
 	outstanding, window := c.outstanding(), blockProp.window(peer)
-	if outstanding > window/2 {
+	joined := ec.joined(c)
+	// a peer holding only requests from before the hand-off joins without waiting on them.
+	joins := !joined && newClaimant && ec.claimantCount < ec.maxClaimants
+	switch {
+	case joins:
+	case !joined && outstanding == 0:
 		return
-	}
-	if outstanding == 0 && (!newClaimant || ec.claimantCount >= ec.maxClaimants) {
+	case outstanding > window/2:
 		return
 	}
 	parts := ec.unclaimed
-	if ec.fanOut {
+	if ec.fanOut && (joined || joins) {
 		parts = ec.missing
 		if c.requests != nil {
 			parts = parts.Sub(c.requests)
@@ -436,7 +452,7 @@ func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll 
 	}
 	indices := parts.GetTrueIndices()
 	if len(indices) > window-outstanding {
-		indices = indices[:window-outstanding]
+		indices = indices[:max(window-outstanding, 0)]
 	}
 	if len(indices) == 0 {
 		return
@@ -456,7 +472,7 @@ func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll 
 	if !blockProp.askParts(ec, peer, asked) {
 		return
 	}
-	if outstanding == 0 {
+	if joins {
 		ec.claimantCount++
 	}
 	ec.unclaimed = ec.unclaimed.Sub(asked)

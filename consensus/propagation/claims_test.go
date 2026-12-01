@@ -629,6 +629,42 @@ func TestHandOffAsksSenderAndFastest(t *testing.T) {
 	})
 }
 
+// TestHandOffIgnoresTipRequests asserts that peers holding tip requests from before the
+// hand-off are not fan-out claimants: the sender and the fastest other peer are asked for
+// every missing part, the others for unclaimed parts only.
+func TestHandOffIgnoresTipRequests(t *testing.T) {
+	r, peers, cb, parts := newTipFixtureParts(t, 7)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	r.windowMin, r.windowMax = 32, 32 // above the missing parts
+	total := int(parts.Total())
+	for i, rp := range peers {
+		ps := r.getPeer(rp.ID())
+		setHeldRate(ps, 20+i, time.Second) // the last peer is the fastest
+		if i > 0 {
+			ps.AddRequests(h, round, createBitArray(2*total, []int{i}))
+		}
+	}
+	r.processValidatedCompactBlock(cb, peers[0].ID(), true)
+	setTipProgress(r, h, round, r.requestTimeout)
+	r.scan()
+	entry := tipEntry(r, h, round)
+	r.pmtx.Lock()
+	require.True(t, entry.handedOff)
+	r.pmtx.Unlock()
+
+	all := make([]int, 0, total)
+	for i := 0; i < total; i++ {
+		all = append(all, i)
+	}
+	fastest := len(peers) - 1
+	require.Equal(t, all, askedIndices(peers[0]), "the sender")
+	require.Equal(t, slices.DeleteFunc(slices.Clone(all), func(i int) bool { return i == fastest }),
+		askedIndices(peers[fastest]), "the fastest other peer")
+	for i := 1; i < fastest; i++ {
+		require.Empty(t, askedIndices(peers[i]), "peer %d: no part is unclaimed", i)
+	}
+}
+
 // TestCatchupEntriesDoNotFanOut asserts that an entry the node is behind on, and a handed-off
 // entry the node has moved past, claim each part once, fastest first, whoever sent them.
 func TestCatchupEntriesDoNotFanOut(t *testing.T) {
