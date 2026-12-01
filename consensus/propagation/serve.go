@@ -34,8 +34,8 @@ type partServer struct {
 	resend bool
 }
 
-func newPartServer(p *PeerState, height int64, round int32, blockHash []byte, size int) *partServer {
-	return &partServer{
+func newPartServer(p *PeerState, height int64, round int32, blockHash []byte, size int) partServer {
+	return partServer{
 		p:         p,
 		height:    height,
 		round:     round,

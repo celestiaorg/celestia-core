@@ -954,7 +954,7 @@ func (blockProp *Reactor) clearWants(part *proptypes.RecoveryPart, proof merkle.
 		catchup   bool
 	)
 	for _, peer := range blockProp.getPeers() {
-		if !peer.WantsPart(part.Height, part.Round, part.Index) || peer.GetRemainingRequests(part.Height, part.Round) <= 0 {
+		if !peer.WantsPart(part.Height, part.Round, part.Index) {
 			continue
 		}
 		if blockHash == nil {
@@ -980,7 +980,7 @@ func (blockProp *Reactor) clearWants(part *proptypes.RecoveryPart, proof merkle.
 func (blockProp *Reactor) serveParkedWant(peer *PeerState, part *proptypes.RecoveryPart, proof merkle.Proof, blockHash []byte, size int) bool {
 	peer.serveMtx.Lock()
 	defer peer.serveMtx.Unlock()
-	// another clearWants may have served the want since it was checked.
+	// another clearWants may have served the want since clearWants checked it.
 	if !peer.WantsPart(part.Height, part.Round, part.Index) || peer.GetRemainingRequests(part.Height, part.Round) <= 0 {
 		return false
 	}
