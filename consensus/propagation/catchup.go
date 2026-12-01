@@ -120,20 +120,26 @@ func (blockProp *Reactor) catchUpBehindTip(entries []*proposalData, peers []*Pee
 	}
 }
 
-// behind reports whether the node is behind at the tip entry prop: a peer is two heights
-// above it, or one height above and prop is incomplete for requestTimeout. One height
-// alone is every validator but the first to commit.
+// behind reports whether the node is behind at the tip entry prop: enough peers, at least
+// two of several and a third, are two heights above it, or one height above and prop is
+// incomplete for requestTimeout. Peer heights are unverified, so one peer is not enough.
 func (blockProp *Reactor) behind(prop *proposalData, peers []*PeerState, now time.Time) bool {
+	if len(peers) == 0 {
+		return false
+	}
 	height := prop.compactBlock.Proposal.Height
-	next := false
+	one, two := 0, 0
 	for _, peer := range peers {
 		peerHeight := peer.consensusPeerState.GetHeight()
 		if peerHeight >= height+2 {
-			return true
+			two++
 		}
-		next = next || peerHeight == height+1
+		if peerHeight >= height+1 {
+			one++
+		}
 	}
-	return next && now.Sub(prop.created) >= blockProp.requestTimeout
+	need := max(min(2, len(peers)), (len(peers)+2)/3)
+	return two >= need || one >= need && now.Sub(prop.created) >= blockProp.requestTimeout
 }
 
 // catchUpTip makes prop, if still the current tip entry, a catch-up entry, marked behind

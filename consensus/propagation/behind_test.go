@@ -32,28 +32,30 @@ func tipEntry(r *Reactor, height int64, round int32) *proposalData {
 }
 
 // TestBehindTipBecomesCatchup asserts that the tip entry is fetched as a catch-up entry once
-// a peer is two heights ahead, or one height ahead with the entry incomplete for the
+// two peers are two heights ahead, or one height ahead with the entry incomplete for the
 // request timeout, and never at the true tip or for a cached proposal two heights ahead.
 func TestBehindTipBecomesCatchup(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		ahead  int64 // height of one peer above the entry's, the others at it
+		ahead  int64 // height of two peers above the entry's, the other at it
 		cached bool  // a peer sent a proposal two heights ahead
 		age    time.Duration
 		want   bool
 	}{
 		{name: "true tip", ahead: 0, age: time.Hour, want: false},
-		{name: "peer at h+1, fresh entry", ahead: 1, age: 0, want: false},
-		{name: "peer at h+1, entry incomplete for the timeout", ahead: 1, age: RequestTimeout, want: true},
-		{name: "peer at h+2", ahead: 2, age: 0, want: true},
+		{name: "peers at h+1, fresh entry", ahead: 1, age: 0, want: false},
+		{name: "peers at h+1, entry incomplete for the timeout", ahead: 1, age: RequestTimeout, want: true},
+		{name: "peers at h+2", ahead: 2, age: 0, want: true},
 		{name: "cached proposal at h+2", cached: true, age: 0, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, peers, cb, _ := newTipFixture(t, 3)
 			h, round := cb.Proposal.Height, cb.Proposal.Round
-			r.getPeer(peers[0].ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + tc.ahead})
+			for _, rp := range peers[:2] {
+				r.getPeer(rp.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + tc.ahead})
+			}
 			if tc.cached {
-				require.True(t, r.getPeer(peers[1].ID()).StoreUnverifiedProposal(newTestCompactBlock(h+2, 0)))
+				require.True(t, r.getPeer(peers[2].ID()).StoreUnverifiedProposal(newTestCompactBlock(h+2, 0)))
 			}
 			setCreated(r, h, round, tc.age)
 			entry := tipEntry(r, h, round)
@@ -73,9 +75,9 @@ func TestBehindTipBecomesCatchup(t *testing.T) {
 // block: peers must not turn off the precommit delay.
 func TestBehindTipLeavesCatchingUpOnceComplete(t *testing.T) {
 	for _, added := range []bool{false, true} {
-		r, peers, cb, parts := newTipFixtureParts(t, 2)
+		r, _, cb, parts := newTipFixtureParts(t, 2)
 		h, round := cb.Proposal.Height, cb.Proposal.Round
-		r.getPeer(peers[0].ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 2})
+		setPeerHeights(r, h+2)
 		r.scan()
 		entry := tipEntry(r, h, round)
 		r.pmtx.Lock()
@@ -126,6 +128,7 @@ func TestBehindTipHavesRecordedNotRequested(t *testing.T) {
 		announcer.SetConsensusPeerState(editor)
 		if behind {
 			r.getPeer(peers[0].ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 2})
+			r.getPeer(peers[2].ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 2})
 		} else {
 			setTipProgress(r, h, round, time.Hour)
 			editor.height = h - 1 // never a claimant, so its request budget stays free
@@ -375,4 +378,44 @@ func TestHandedOffTipLeavesCatchingUpOnceComplete(t *testing.T) {
 		require.True(t, tipEntry(r, h, round).block.IsComplete())
 		require.False(t, r.IsCatchingUp(), "added %v: a complete handed-off tip keeps the precommit delay", added)
 	}
+}
+
+// TestBehindNeedsSeveralPeers asserts that the node counts as behind only once enough peers,
+// two of several and a third, report a height above the entry: one peer's height is
+// unverified.
+func TestBehindNeedsSeveralPeers(t *testing.T) {
+	for _, tc := range []struct {
+		peers, ahead int
+		want         bool
+	}{
+		{peers: 1, ahead: 1, want: true},
+		{peers: 2, ahead: 2, want: true},
+		{peers: 2, ahead: 1, want: false},
+		{peers: 7, ahead: 2, want: false},
+		{peers: 7, ahead: 3, want: true},
+	} {
+		r, peers, cb, _ := newTipFixture(t, tc.peers)
+		h, round := cb.Proposal.Height, cb.Proposal.Round
+		for _, rp := range peers[:tc.ahead] {
+			r.getPeer(rp.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 2})
+		}
+		entry := tipEntry(r, h, round)
+		require.Equal(t, tc.want, r.behind(entry, r.getPeers(), time.Now()), "%d of %d peers ahead", tc.ahead, tc.peers)
+		setCreated(r, h, round, time.Hour)
+		for _, rp := range peers[:tc.ahead] {
+			r.getPeer(rp.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 1})
+		}
+		require.Equal(t, tc.want, r.behind(entry, r.getPeers(), time.Now()), "%d of %d peers one height ahead", tc.ahead, tc.peers)
+	}
+
+	// one peer announcing a far height does not turn the tip into a catch-up entry.
+	r, peers, cb, _ := newTipFixture(t, 4)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	r.getPeer(peers[0].ID()).SetConsensusPeerState(&MockPeerStateEditor{height: 1e12})
+	r.scan()
+	entry := tipEntry(r, h, round)
+	r.pmtx.Lock()
+	require.False(t, entry.catchup || entry.behind)
+	r.pmtx.Unlock()
+	require.True(t, r.requestsHaves(h, round), "the tip still requests haves")
 }
