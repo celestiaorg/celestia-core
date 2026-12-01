@@ -776,3 +776,33 @@ func TestCommittedRoundAloneUnfinished(t *testing.T) {
 	require.Len(t, entries, 1)
 	require.Equal(t, int32(1), entries[0].compactBlock.Proposal.Round)
 }
+
+// TestRequeueExpiredSurvivesDeletedRound asserts that requeueing expired parts does not
+// panic when an announcer's round is deleted meanwhile, as by a prune.
+func TestRequeueExpiredSurvivesDeletedRound(t *testing.T) {
+	r, peers, cb, total := newTipFixture(t, 2)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	expired, announcer := r.getPeer(peers[0].ID()), r.getPeer(peers[1].ID())
+	parts := createBitArray(total, []int{0, 1, 2})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20000; i++ {
+			announcer.AddHaves(h, round, parts)
+			announcer.DeleteRound(h, round)
+		}
+	}()
+	require.NotPanics(t, func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				r.requeueExpired(expired, h, round, parts)
+				for len(announcer.receivedHaves) > 0 {
+					<-announcer.receivedHaves
+				}
+			}
+		}
+	})
+}

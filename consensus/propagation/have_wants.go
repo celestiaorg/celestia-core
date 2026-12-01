@@ -620,31 +620,39 @@ func (blockProp *Reactor) requeueExpired(ps *PeerState, height int64, round int3
 	if parts.IsEmpty() {
 		return
 	}
-	var announcers []*PeerState
-	self := false
+	// each announcer's parts are read once: its round may be deleted meanwhile.
+	type announcer struct {
+		peer  *PeerState
+		parts *bits.BitArray
+	}
+	var announcers []announcer
+	var self *bits.BitArray
 	for _, peer := range blockProp.getPeers() {
 		haves, has := peer.GetHaves(height, round)
-		if !has || haves.And(parts).IsEmpty() {
+		if !has {
+			continue
+		}
+		held := haves.And(parts)
+		if held.IsEmpty() {
 			continue
 		}
 		if peer == ps {
-			self = true
+			self = held
 			continue
 		}
-		announcers = append(announcers, peer)
+		announcers = append(announcers, announcer{peer, held})
 	}
-	if len(announcers) == 0 && self {
-		announcers = append(announcers, ps)
+	if len(announcers) == 0 && self != nil {
+		announcers = append(announcers, announcer{ps, self})
 	}
-	for _, peer := range announcers {
-		haves, _ := peer.GetHaves(height, round)
-		for _, index := range haves.And(parts).GetTrueIndices() {
+	for _, a := range announcers {
+		for _, index := range a.parts.GetTrueIndices() {
 			select {
-			case peer.receivedHaves <- request{height: height, round: round, index: uint32(index)}:
+			case a.peer.receivedHaves <- request{height: height, round: round, index: uint32(index)}:
 			default:
 			}
 		}
-		peer.RequestsReady()
+		a.peer.RequestsReady()
 	}
 }
 
