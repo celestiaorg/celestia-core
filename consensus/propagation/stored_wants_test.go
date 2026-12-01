@@ -103,7 +103,7 @@ func storeTestBlock(t *testing.T, r *Reactor) *types.PartSet {
 	block.ProposerAddress = mockPubKey.Address()
 	ps, err := block.MakePartSet(types.BlockPartSizeBytes)
 	require.NoError(t, err)
-	r.store.SaveBlock(block, ps, &types.Commit{Height: storedTestHeight})
+	r.store.SaveBlock(block, ps, testCommit(block, ps))
 
 	r.pmtx.Lock()
 	r.height = storedTestHeight + 10
@@ -403,4 +403,33 @@ func TestCommittedTipWantIsServedFromStore(t *testing.T) {
 	qp.dataQueue.Store(8)
 	r.handleWants(qp.ID(), tip(storedTestHeight, 0))
 	require.Len(t, qp.sentParts(), 1, "a copy still queued is not sent again")
+}
+
+// A tip want at a committed height is served from the store only for the round
+// the block was committed at.
+func TestCommittedTipWantNeedsCommitRound(t *testing.T) {
+	r, ps := newStoredBlockReactor(t)
+	const commitRound = int32(2)
+	meta := r.store.LoadBlockMeta(storedTestHeight)
+	require.NotNil(t, meta)
+	require.NoError(t, r.store.SaveSeenCommit(storedTestHeight, &types.Commit{
+		Height:     storedTestHeight,
+		Round:      commitRound,
+		BlockID:    meta.BlockID,
+		Signatures: []types.CommitSig{types.NewCommitSigAbsent()},
+	}))
+	rp := addRecordingPeer(t, r, 1_000_000)
+	tip := func(round int32) *proptypes.WantParts {
+		want := storedWant(ps.Total(), 1, 0)
+		want.Round, want.Prove = round, false
+		return want
+	}
+
+	r.handleWants(rp.ID(), tip(commitRound+1))
+	require.Empty(t, rp.sentParts(), "another round is not served from the store")
+
+	r.handleWants(rp.ID(), tip(commitRound))
+	sent := rp.sentParts()
+	require.Len(t, sent, 1)
+	require.Equal(t, commitRound, sent[0].Round)
 }

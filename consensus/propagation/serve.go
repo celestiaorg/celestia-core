@@ -14,8 +14,11 @@ const (
 	stopped                    // not sent; send no more parts of this want
 )
 
-// partServer sends the parts of one block, for one want, to one peer. Every
-// part sent to a peer goes through it, so the peer's served parts count each copy.
+// partServer sends the parts of one block, for one want, to one peer. Every part
+// sent in answer to a want goes through it, so the peer's served parts count each
+// copy. Proposer pushes do not, so a pushed part reaches a peer at most
+// 1 + MaxServesPerPart times. Hold the peer's serveMtx from newPartServer through
+// the last send.
 type partServer struct {
 	p         *PeerState
 	height    int64
@@ -31,8 +34,8 @@ type partServer struct {
 	resend bool
 }
 
-func newPartServer(p *PeerState, height int64, round int32, blockHash []byte, size int) *partServer {
-	return &partServer{
+func newPartServer(p *PeerState, height int64, round int32, blockHash []byte, size int) partServer {
+	return partServer{
 		p:         p,
 		height:    height,
 		round:     round,
