@@ -473,10 +473,8 @@ func (h *catFuzzHarness) timeout(i int, b byte) {
 		rq.mtx.Unlock()
 		return
 	}
-	rq.requestsByPeer[pid][key].Stop()
-	rq.timeOut(key, pid)
 	rq.mtx.Unlock()
-	h.r.onRequestTimeout(key, pid)
+	expireRequest(h.t, h.r, key, pid)
 }
 
 // checkSent validates every message the reactor sent during the last op.

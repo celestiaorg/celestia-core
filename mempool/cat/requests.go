@@ -87,13 +87,15 @@ func (r *requestScheduler) timeOut(key types.TxKey, peer uint16) (open, late boo
 	// With the late set full, no marker is kept: a late response is then
 	// dropped as unrequested, and the peer is still not asked again because
 	// the timeout callback drops it as a source for the tx.
-	if len(r.lateByPeer[peer]) >= maxLateRequestsPerPeer {
+	set := r.lateByPeer[peer]
+	if len(set) >= maxLateRequestsPerPeer {
 		return true, false
 	}
-	if _, ok := r.lateByPeer[peer]; !ok {
-		r.lateByPeer[peer] = make(map[types.TxKey]struct{})
+	if set == nil {
+		set = make(map[types.TxKey]struct{})
+		r.lateByPeer[peer] = set
 	}
-	r.lateByPeer[peer][key] = struct{}{}
+	set[key] = struct{}{}
 	return true, true
 }
 

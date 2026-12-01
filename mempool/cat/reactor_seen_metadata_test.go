@@ -510,7 +510,8 @@ func queuedAt(reactor *Reactor, signer []byte, key types.TxKey) []uint64 {
 }
 
 // expireRequest does what the request timer does when peer does not answer
-// in time: the request moves on, but peer keeps its slot for a late reply.
+// in time: the request is closed but remembered for a late reply, and the tx
+// is requested from another peer.
 func expireRequest(t *testing.T, reactor *Reactor, key types.TxKey, peer uint16) {
 	t.Helper()
 	rq := reactor.requests

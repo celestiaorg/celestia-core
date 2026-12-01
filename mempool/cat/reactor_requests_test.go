@@ -40,7 +40,7 @@ func setupRerequestedTx(t *testing.T, h *catFuzzHarness) fzTxMeta {
 	h.timeout(0, 0)
 	require.Equal(t, []cmttypes.TxKey{key}, wantTxKeys(h.peers[1].drain()))
 	require.Equal(t, h.peerID(1), h.r.requests.ForTx(key))
-	require.True(t, h.r.requests.Has(h.peerID(0), key)) // late-response slot
+	require.True(t, h.r.requests.Has(h.peerID(0), key)) // awaiting a late response
 	return m
 }
 
@@ -94,16 +94,12 @@ func timeOutOpenRequests(h *catFuzzHarness, i int) {
 	rq := h.r.requests
 	rq.mtx.Lock()
 	keys := make([]cmttypes.TxKey, 0, len(rq.requestsByPeer[pid]))
-	for key, timer := range rq.requestsByPeer[pid] {
-		timer.Stop()
+	for key := range rq.requestsByPeer[pid] {
 		keys = append(keys, key)
-	}
-	for _, key := range keys {
-		rq.timeOut(key, pid)
 	}
 	rq.mtx.Unlock()
 	for _, key := range keys {
-		h.r.onRequestTimeout(key, pid)
+		expireRequest(h.t, h.r, key, pid)
 	}
 }
 

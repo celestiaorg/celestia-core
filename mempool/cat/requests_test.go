@@ -124,7 +124,7 @@ func TestRequestSchedulerTimedOutPeerCannotBeReAdded(t *testing.T) {
 	}))
 
 	// the timeout fired: the current peer is cleared, but the callback is
-	// still in flight and peerA's request slot is kept for a late response
+	// still in flight and peerA's request is kept for a late response
 	<-entered
 	defer close(release)
 	require.Zero(t, requests.ForTx(key))
@@ -324,7 +324,7 @@ func TestRequestSchedulerCountForPeer(t *testing.T) {
 }
 
 // TestRequestSchedulerClearAllRequestsFromKeepsOtherPeersRequest checks that
-// clearing a peer only drops requests that peer still owns: a slot kept for a
+// clearing a peer only drops requests that peer still owns: a request kept for a
 // late response must not clear the re-request made to another peer.
 func TestRequestSchedulerClearAllRequestsFromKeepsOtherPeersRequest(t *testing.T) {
 	requests := newRequestScheduler(10*time.Millisecond, time.Minute)
