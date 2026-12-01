@@ -1018,8 +1018,9 @@ func (d *PeerState) OutstandingRequests(height int64, round int32) (*bits.BitArr
 
 // ReceivedPart records a part the peer sent for any request, even an expired one. The
 // first copy of each part keeps its other requests outstanding, clears refused there and
-// counts toward its rate, busy from at the earliest. Requests cleared on expiry stay cleared.
-func (d *PeerState) ReceivedPart(height int64, round int32, index uint32, from time.Time) {
+// counts toward its rate, busy from at the earliest, or, if we paused, for its mean busy
+// time. Requests cleared on expiry stay cleared.
+func (d *PeerState) ReceivedPart(height int64, round int32, index uint32, from time.Time, paused bool) {
 	d.mtx.Lock()
 	defer d.mtx.Unlock()
 	rdata := d.state[height][round]
@@ -1033,13 +1034,14 @@ func (d *PeerState) ReceivedPart(height int64, round int32, index uint32, from t
 	rdata.credited.SetIndex(int(index), true)
 	now := time.Now()
 	rdata.lastPartAt, rdata.refused = now, false
-	d.creditLocked(now, rdata.busySince, from)
+	d.creditLocked(now, rdata.busySince, from, paused)
 }
 
 // creditLocked records a credited part at now, of an entry busy since askedAt, toward the
-// peer's rate, busy since the latest of askedAt, from and its last credit. The caller must
-// hold mtx.
-func (d *PeerState) creditLocked(now, askedAt, from time.Time) {
+// peer's rate, busy since the latest of askedAt, from and its last credit. If paused, our
+// pause hides its busy time, so it is busy for the mean of its samples, and adds none if
+// it has none. The caller must hold mtx.
+func (d *PeerState) creditLocked(now, askedAt, from time.Time, paused bool) {
 	since := d.lastCreditAt
 	if askedAt.After(since) {
 		since = askedAt
@@ -1047,7 +1049,19 @@ func (d *PeerState) creditLocked(now, askedAt, from time.Time) {
 	if from.After(since) {
 		since = from
 	}
-	d.credits[d.nCredits%rateSamples] = credit{at: now, busy: now.Sub(since)}
-	d.nCredits++
 	d.lastCreditAt, d.unserved = now, 0
+	busy := now.Sub(since)
+	if paused {
+		n := min(d.nCredits, rateSamples)
+		if n == 0 {
+			return
+		}
+		busy = 0
+		for _, c := range d.credits[:n] {
+			busy += c.busy
+		}
+		busy /= time.Duration(n)
+	}
+	d.credits[d.nCredits%rateSamples] = credit{at: now, busy: busy}
+	d.nCredits++
 }

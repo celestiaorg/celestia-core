@@ -117,7 +117,7 @@ func fillRate(ps *PeerState, n int, last time.Time) {
 func creditAt(ps *PeerState, askedAt, at time.Time) {
 	ps.mtx.Lock()
 	defer ps.mtx.Unlock()
-	ps.creditLocked(at, askedAt, time.Time{})
+	ps.creditLocked(at, askedAt, time.Time{}, false)
 }
 
 func requireDisjoint(t *testing.T, a, b []int) {
@@ -316,7 +316,7 @@ func TestRefusedOnlyWhenDeliveringElsewhere(t *testing.T) {
 	// peer 0 serves a higher entry, peer 1 delivers nothing, peer 2 delivers here.
 	busy := f.ps(0)
 	busy.AddRequests(next, 0, createBitArray(int(f.parts.Total())*2, []int{0}))
-	busy.ReceivedPart(next, 0, 0, time.Time{})
+	busy.ReceivedPart(next, 0, 0, time.Time{}, false)
 	f.deliver(2, f.asked(2, f.height)[0])
 
 	silent, busyAsked := f.asked(1, f.height), f.asked(0, f.height)
@@ -387,7 +387,7 @@ func takeOverFixture(t *testing.T, victimRate, thiefRate int) (*claimFixture, *P
 	victim.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{0, 1, 2, 3, 4, 5, 6, 7}))
 	f.age(0, f.height, 1500*time.Millisecond)
 	thief.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{8}))
-	thief.ReceivedPart(f.height, 0, 8, time.Time{})
+	thief.ReceivedPart(f.height, 0, 8, time.Time{}, false)
 	setRate(victim, victimRate)
 	setRate(thief, thiefRate)
 	return f, victim, thief
@@ -408,7 +408,7 @@ func TestTakeOverFromSlowClaimant(t *testing.T) {
 	// the next drained thief takes only parts no other peer holds.
 	third := f.addPeer(t, 10)
 	third.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{8}))
-	third.ReceivedPart(f.height, 0, 8, time.Time{})
+	third.ReceivedPart(f.height, 0, 8, time.Time{}, false)
 	setRate(third, 20)
 	f.r.scan()
 	require.Equal(t, []int{0, 1, 2, 3}, f.asked(2, f.height))
@@ -459,7 +459,7 @@ func TestTakeOverSparesVictimBurst(t *testing.T) {
 	burst := []int{10, 11, 12, 13, 14, 15, 16, 17, 18, 19}
 	victim.AddRequests(f.height+1, 0, createBitArray(int(f.parts.Total())*2, burst))
 	for _, i := range burst {
-		victim.ReceivedPart(f.height+1, 0, uint32(i), time.Time{})
+		victim.ReceivedPart(f.height+1, 0, uint32(i), time.Time{}, false)
 	}
 	require.Equal(t, 10, victim.Rate(time.Now()))
 	f.r.scan()
@@ -509,7 +509,7 @@ func TestTakeOverOncePerScan(t *testing.T) {
 	victim.AddRequests(next, 0, createBitArray(int(f.parts.Total())*2, []int{0, 1, 2, 3, 4, 5, 6, 7}))
 	f.age(0, next, 1500*time.Millisecond)
 	thief.AddRequests(next, 0, createBitArray(int(f.parts.Total())*2, []int{8}))
-	thief.ReceivedPart(next, 0, 8, time.Time{})
+	thief.ReceivedPart(next, 0, 8, time.Time{}, false)
 	setRate(thief, 20)
 
 	f.r.scan()
@@ -791,8 +791,8 @@ func TestRefillSkipsRemovedPeer(t *testing.T) {
 	f := newClaimFixture(t, 1, 4)
 	f.r.retryWants()
 	ps := f.ps(0)
-	ps.ReceivedPart(f.height, 0, 0, time.Time{})
-	ps.ReceivedPart(f.height, 0, 1, time.Time{})
+	ps.ReceivedPart(f.height, 0, 0, time.Time{}, false)
+	ps.ReceivedPart(f.height, 0, 1, time.Time{}, false)
 	f.r.RemovePeer(f.peers[0], nil)
 	f.r.refill(ps, f.height, 0)
 	require.Equal(t, 1, f.peers[0].sentWants())
@@ -1539,7 +1539,7 @@ func slowSinglePart(t *testing.T) (*claimFixture, *PeerState, *PeerState, int64)
 	next := deepQueue(t, f, victim)
 	victim.AddRequests(next, 0, createBitArray(2*int(f.parts.Total()), []int{0}))
 	f.age(0, next, 25*time.Second)
-	victim.ReceivedPart(f.height, 0, 0, time.Time{})
+	victim.ReceivedPart(f.height, 0, 0, time.Time{}, false)
 	setRate(victim, 4)
 	return f, victim, thief, next
 }
@@ -1575,7 +1575,7 @@ func TestSlowQueueDoesNotStallSinglePart(t *testing.T) {
 	// peer is asked for the part, which it sends at once, and returns how many it took.
 	scans := func(f *claimFixture, slow, fast *PeerState, next int64) int {
 		for n := 1; n <= 20; n++ {
-			slow.ReceivedPart(f.height, 0, uint32(n), time.Time{})
+			slow.ReceivedPart(f.height, 0, uint32(n), time.Time{}, false)
 			setRate(slow, 4)
 			setHeldRate(fast, 40, 200*time.Millisecond)
 			f.r.scan()
@@ -1803,7 +1803,7 @@ func TestRefusedPeerAskedOnceOthersExpired(t *testing.T) {
 		// peer 0 serves a higher entry, peer 1 delivers nothing.
 		busy := f.ps(0)
 		busy.AddRequests(next, 0, createBitArray(int(f.parts.Total())*2, []int{0}))
-		busy.ReceivedPart(next, 0, 0, time.Time{})
+		busy.ReceivedPart(next, 0, 0, time.Time{}, false)
 		f.r.scan()
 		require.True(t, busy.Claim(f.height, 0).refused)
 		require.NotEmpty(t, f.asked(0, f.height), "the refused peer is asked once the other expired")
@@ -1906,10 +1906,32 @@ func TestBusySinceFirstOutstandingAsk(t *testing.T) {
 	ps.AddRequests(1, 0, createBitArray(8, []int{0}))
 	time.Sleep(50 * time.Millisecond)
 	ps.AddRequests(1, 0, createBitArray(8, []int{1}))
-	ps.ReceivedPart(1, 0, 0, time.Time{})
+	ps.ReceivedPart(1, 0, 0, time.Time{}, false)
 	ps.mtx.RLock()
 	busy := ps.credits[0].busy
 	ps.mtx.RUnlock()
 	require.GreaterOrEqual(t, busy, 50*time.Millisecond)
 	require.LessOrEqual(t, ps.HeldRate(), 20)
+}
+
+// TestPausedCreditKeepsHeldRate asserts that parts read while we were paused, whose busy
+// time the pause hides, keep the peer's held rate, still count toward its current rate, and
+// add no sample to a peer with none.
+func TestPausedCreditKeepsHeldRate(t *testing.T) {
+	f := newClaimFixture(t, 2, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+	measured, fresh := f.ps(0), f.ps(1)
+	all := createBitArray(2*int(f.parts.Total()), []int{0, 1, 2, 3, 4, 5, 6, 7})
+	measured.AddRequests(f.height, 0, all)
+	fresh.AddRequests(f.height, 0, all)
+	setRate(measured, 10)
+	f.r.lastScan.Store(time.Now().Add(-2 * time.Second).UnixNano())
+	for i := range 8 {
+		f.deliver(0, i)
+	}
+	require.InDelta(t, 10, measured.HeldRate(), 1)
+	require.GreaterOrEqual(t, measured.Rate(time.Now()), 8)
+
+	fresh.ReceivedPart(f.height, 0, 0, time.Now(), true)
+	require.Zero(t, fresh.HeldRate())
+	require.WithinDuration(t, time.Now(), fresh.LastCredit(), time.Second)
 }

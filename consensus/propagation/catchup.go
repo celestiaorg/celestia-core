@@ -72,13 +72,14 @@ func (blockProp *Reactor) stalled() bool {
 	return last != 0 && time.Since(time.Unix(0, last)) > blockProp.requestTimeout
 }
 
-// busyFrom returns the earliest a peer's busy time may start: the end of our last stall, or
-// now while the scan has not yet seen one, so a peer is not charged for our own pause.
-func (blockProp *Reactor) busyFrom() time.Time {
+// busyFrom returns the earliest a peer's busy time may start, the end of our last stall,
+// and whether we are paused: the scan has not yet seen the stall, so a peer's busy time is
+// unknown and it is not charged for our own pause.
+func (blockProp *Reactor) busyFrom() (from time.Time, paused bool) {
 	if blockProp.stalled() {
-		return time.Now()
+		return time.Now(), true
 	}
-	return time.Unix(0, blockProp.stallEnd.Load())
+	return time.Unix(0, blockProp.stallEnd.Load()), false
 }
 
 // isCurrentTip reports whether prop is the entry at the current height and round and
