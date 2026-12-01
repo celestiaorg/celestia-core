@@ -1052,8 +1052,36 @@ func TestAddBlockDuplicateKeepsPoolNumPending(t *testing.T) {
 	assert.EqualValues(t, 0, numPending)
 }
 
-// Only a peer with a request outstanding may send a block; a stopped pool
-// awaits none, so late replies are skipped by the connection.
+// A request re-sent to another peer is still answered by the first peer's
+// block if it arrives first, so that peer may still send it.
+func TestBlockPoolAwaitsBlockFromAfterRetry(t *testing.T) {
+	requestsCh := make(chan BlockRequest, 100)
+	pool := NewBlockPool(1, requestsCh, make(chan peerError, 100))
+	pool.SetLogger(log.TestingLogger())
+	require.NoError(t, pool.Start())
+	t.Cleanup(func() { _ = pool.Stop() })
+	// Only height 1 is available, so the peer gets exactly one request.
+	pool.SetPeerRange("a", 1, 1)
+	req := <-requestsCh
+	require.Equal(t, BlockRequest{Height: 1, PeerID: "a"}, req)
+
+	pool.mtx.Lock()
+	requester := pool.requesters[1]
+	pool.mtx.Unlock()
+	require.Equal(t, p2p.ID("a"), requester.resetAll(), "retry timer gave up on the peer")
+	pool.mtx.Lock()
+	require.Zero(t, pool.peers["a"].numPending)
+	pool.mtx.Unlock()
+	require.True(t, pool.awaitsBlockFrom("a"), "late block would still be stored")
+
+	block := &types.Block{Header: types.Header{Height: 1}, LastCommit: &types.Commit{}}
+	require.NoError(t, pool.AddBlock("a", block, &types.ExtendedCommit{Height: 1}, 123))
+	require.Equal(t, block, requester.getBlock())
+	require.False(t, pool.awaitsBlockFrom("a"), "block stored")
+}
+
+// A peer with a request outstanding may send a block; a stopped pool awaits
+// none.
 func TestBlockPoolAwaitsBlockFrom(t *testing.T) {
 	requestsCh := make(chan BlockRequest, 100)
 	pool := NewBlockPool(1, requestsCh, make(chan peerError, 100))

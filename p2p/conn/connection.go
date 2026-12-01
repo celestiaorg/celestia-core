@@ -1092,9 +1092,9 @@ func (ch *Channel) recvPacketMsg(packet tmp2p.PacketMsg) ([]byte, error) {
 		return nil, fmt.Errorf("received message exceeds available capacity: %v < %v", recvCap, recvReceived)
 	}
 	if ch.discarding > 0 || recvReceived > ch.recvLimit {
-		// Over the peer's current limit, for example a reply we stopped
-		// waiting for. The reactor would ignore it, so skip it unbuffered
-		// rather than disconnect the peer.
+		// Over the peer's current limit, for example a reply the reactor
+		// no longer has a use for. Skip it unbuffered rather than disconnect
+		// the peer.
 		if ch.discarding == 0 {
 			ch.Logger.Debug("Discarding message over the peer's receive limit", "chID", ch.desc.ID, "limit", ch.recvLimit)
 		}
