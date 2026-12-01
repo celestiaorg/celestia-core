@@ -519,7 +519,6 @@ func TestRequestSchedulerConcurrentTimeouts(t *testing.T) {
 		require.Contains(t, requests.requestsByPeer[owner], key)
 	}
 	for peer, set := range requests.requestsByPeer {
-		require.NotEmpty(t, set)
 		require.LessOrEqual(t, len(set), maxRequestsPerPeer)
 		for key := range set {
 			require.Equal(t, peer, requests.requestsByTx[key])

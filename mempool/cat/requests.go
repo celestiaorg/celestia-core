@@ -83,7 +83,9 @@ func (r *requestScheduler) timeOut(key types.TxKey, peer uint16) (open, late boo
 		return false, false
 	}
 	delete(r.requestsByTx, key)
-	r.deletePeerRequest(peer, key)
+	// The peer's empty set is kept for its next request; it is dropped when
+	// the peer is removed.
+	delete(r.requestsByPeer[peer], key)
 	// With the late set full, no marker is kept: a late response is then
 	// dropped as unrequested, and the peer is still not asked again because
 	// the timeout callback drops it as a source for the tx.
@@ -234,7 +236,7 @@ func (r *requestScheduler) MarkReceived(peer uint16, key types.TxKey) bool {
 
 	if timer, ok := r.requestsByPeer[peer][key]; ok {
 		timer.Stop()
-		r.deletePeerRequest(peer, key)
+		delete(r.requestsByPeer[peer], key)
 		delete(r.requestsByTx, key)
 		return true
 	}
