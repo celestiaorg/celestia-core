@@ -1114,6 +1114,7 @@ func (cs *State) receiveRoutine(maxSteps int) {
 
 		cs.wal.Wait()
 		close(cs.done)
+		cs.releasePeerMsgQueue()
 	}
 
 	defer func() {
@@ -1189,6 +1190,31 @@ func (cs *State) receiveRoutine(maxSteps int) {
 
 		case <-cs.Quit():
 			onExit(cs)
+			return
+		}
+	}
+}
+
+// queuePeerMsg queues a peer message together with the receive memory
+// reserved for it.
+func (cs *State) queuePeerMsg(mi msgInfo) {
+	cs.peerMsgQueue <- mi
+	select {
+	case <-cs.done:
+		// receiveRoutine may have exited before the message reached the queue.
+		cs.releasePeerMsgQueue()
+	default:
+	}
+}
+
+// releasePeerMsgQueue releases the receive memory of the peer messages that
+// receiveRoutine left in the queue when it exited for good.
+func (cs *State) releasePeerMsgQueue() {
+	for {
+		select {
+		case mi := <-cs.peerMsgQueue:
+			mi.reservation.Release()
+		default:
 			return
 		}
 	}

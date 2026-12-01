@@ -429,7 +429,7 @@ func (conR *Reactor) receive(e p2p.Envelope) error {
 		// TODO handle the proposal message case in the propagation reactor
 		case *ProposalMessage:
 			ps.SetHasProposal(msg.Proposal)
-			conR.conS.peerMsgQueue <- msgInfo{Msg: msg, PeerID: e.Src.ID(), reservation: e.TakeReservation()}
+			conR.conS.queuePeerMsg(msgInfo{Msg: msg, PeerID: e.Src.ID(), reservation: e.TakeReservation()})
 			schema.WriteProposal(
 				conR.traceClient,
 				msg.Proposal.Height,
@@ -451,7 +451,7 @@ func (conR *Reactor) receive(e p2p.Envelope) error {
 			ps.SetHasProposalBlockPart(msg.Height, msg.Round, int(msg.Part.Index))
 			conR.Metrics.BlockParts.With("peer_id", string(e.Src.ID())).Add(1)
 			schema.WriteBlockPart(conR.traceClient, msg.Height, msg.Round, msg.Part.Index, false, string(e.Src.ID()), schema.Download)
-			conR.conS.peerMsgQueue <- msgInfo{Msg: msg, PeerID: e.Src.ID(), reservation: e.TakeReservation()}
+			conR.conS.queuePeerMsg(msgInfo{Msg: msg, PeerID: e.Src.ID(), reservation: e.TakeReservation()})
 		default:
 			conR.Logger.Error(fmt.Sprintf("Unknown message type %v", reflect.TypeOf(msg)))
 		}
@@ -471,7 +471,7 @@ func (conR *Reactor) receive(e p2p.Envelope) error {
 			ps.EnsureVoteBitArrays(height-1, lastCommitSize)
 			ps.SetHasVote(msg.Vote)
 
-			cs.peerMsgQueue <- msgInfo{Msg: msg, PeerID: e.Src.ID(), reservation: e.TakeReservation()}
+			cs.queuePeerMsg(msgInfo{Msg: msg, PeerID: e.Src.ID(), reservation: e.TakeReservation()})
 
 		default:
 			// don't punish (leave room for soft upgrades)
