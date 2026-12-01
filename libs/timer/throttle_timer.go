@@ -37,6 +37,11 @@ func NewThrottleTimer(name string, dur time.Duration) *ThrottleTimer {
 func (t *ThrottleTimer) fireRoutine() {
 	t.mtx.Lock()
 	defer t.mtx.Unlock()
+	// A fire with no pending Set is stale: the initial arming in
+	// NewThrottleTimer, or a fire that raced Unset. Drop it.
+	if !t.isSet {
+		return
+	}
 	select {
 	case t.Ch <- struct{}{}:
 		t.isSet = false
