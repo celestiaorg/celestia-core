@@ -9,6 +9,7 @@ import (
 
 	proptypes "github.com/cometbft/cometbft/consensus/propagation/types"
 	"github.com/cometbft/cometbft/libs/bits"
+	cmtrand "github.com/cometbft/cometbft/libs/rand"
 	propproto "github.com/cometbft/cometbft/proto/tendermint/propagation"
 	"github.com/cometbft/cometbft/state"
 	"github.com/cometbft/cometbft/types"
@@ -804,5 +805,72 @@ func TestRequeueExpiredSurvivesDeletedRound(t *testing.T) {
 				}
 			}
 		}
+	})
+}
+
+// newRoundsFixture is a claim fixture whose round 0 entry is a never served catch-up entry
+// of 100 parts, as for a cached compact block, with the fixture's block as round 1.
+func newRoundsFixture(t *testing.T) *claimFixture {
+	f := newClaimFixture(t, 2, 4)
+	f.r.claimants = 1
+	addCatchupEntry(f.r, f.height, 0, types.PartSetHeader{Total: 100, Hash: cmtrand.Bytes(32)})
+	f.r.retryWants()
+	n, _ := f.claimants(f.height)
+	require.Equal(t, 1, n, "round 0 has its claimant")
+	return f
+}
+
+// roundWants returns how many wants were sent for round.
+func (f *claimFixture) roundWants(round int32) int {
+	n := 0
+	for _, rp := range f.peers {
+		for _, want := range rp.sentWantMsgs() {
+			if want.Round == round {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// fillRound delivers every part asked at round until its entry completes.
+func (f *claimFixture) fillRound(t *testing.T, entry *proposalData, round int32) {
+	require.Eventually(t, func() bool {
+		for i, rp := range f.peers {
+			reqs, ok := f.ps(i).OutstandingRequests(f.height, round)
+			if !ok {
+				continue
+			}
+			for _, index := range reqs.GetTrueIndices() {
+				part := f.parts.GetPart(index)
+				f.r.handleRecoveryPart(rp.ID(), &proptypes.RecoveryPart{Height: f.height, Round: round, Index: part.Index, Data: part.Bytes, Proof: &part.Proof})
+			}
+		}
+		f.r.retryWants()
+		return entry.block.IsComplete()
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// TestOtherRoundDoesNotHoldClaims asserts that a round with unclaimed parts does not keep
+// another round of its height from gaining claimants, and that once a round is committed
+// no other round of its height is asked for.
+func TestOtherRoundDoesNotHoldClaims(t *testing.T) {
+	t.Run("uncommitted", func(t *testing.T) {
+		f := newRoundsFixture(t)
+		entry := addCatchupEntry(f.r, f.height, 1, f.parts.Header())
+		f.r.retryWants()
+		require.Positive(t, f.roundWants(1), "round 1 gains a claimant on the first pass")
+		f.fillRound(t, entry, 1)
+	})
+	t.Run("committed", func(t *testing.T) {
+		f := newRoundsFixture(t)
+		before := f.roundWants(0)
+		psh := f.parts.Header()
+		f.r.AddCommitment(f.height, 1, &psh)
+		f.r.retryWants()
+		require.Positive(t, f.roundWants(1), "round 1 gains a claimant on the first pass")
+		f.fillRound(t, tipEntry(f.r, f.height, 1), 1)
+		f.r.scan()
+		require.Equal(t, before, f.roundWants(0), "no want goes to round 0 after the commitment")
 	})
 }

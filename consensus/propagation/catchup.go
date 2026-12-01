@@ -230,23 +230,26 @@ func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 }
 
 // claimPass asks peers for the unclaimed parts of the catch-up entries, in order. An entry
-// gains claimants only while no lower entry has unclaimed parts. Only entries for which
-// send reports true are asked.
+// gains claimants only while no entry at a lower height has unclaimed parts; another round
+// of its height does not hold it. Only entries for which send reports true are asked.
 func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState, send func(*proposalData) bool) {
-	lowerUnclaimed := false
+	lower, here, cur := false, false, int64(-1)
 	for _, prop := range entries {
 		ec := blockProp.loadClaims(prop, peers)
 		if ec == nil {
 			continue
 		}
+		if ec.height != cur {
+			lower, here, cur = lower || here, false, ec.height
+		}
 		if send(prop) {
 			cands := ec.candidates(peers)
 			expiredAll := ec.expiredAtAll(cands)
 			for _, peer := range cands {
-				blockProp.claimFor(ec, peer, expiredAll, !lowerUnclaimed)
+				blockProp.claimFor(ec, peer, expiredAll, !lower)
 			}
 		}
-		lowerUnclaimed = lowerUnclaimed || !ec.unclaimed.IsEmpty()
+		here = here || !ec.unclaimed.IsEmpty()
 	}
 }
 
