@@ -942,8 +942,9 @@ func (d *PeerState) HeldRate() int {
 
 // ExpireClaim clears the requests at height and round unless they were refreshed after
 // clock, and returns them, or nil. With mark, they are remembered as expired here and
-// refused records whether the peer sent parts at another entry meanwhile.
-func (d *PeerState) ExpireClaim(height int64, round int32, clock time.Time, mark, refused bool) *bits.BitArray {
+// refused records whether the peer sent parts at another entry meanwhile. With strike, an
+// unserved expiry counts against the peer's rate.
+func (d *PeerState) ExpireClaim(height int64, round int32, clock time.Time, mark, refused, strike bool) *bits.BitArray {
 	d.mtx.Lock()
 	defer d.mtx.Unlock()
 	rdata := d.state[height][round]
@@ -959,7 +960,7 @@ func (d *PeerState) ExpireClaim(height int64, round int32, clock time.Time, mark
 	// unserved: the peer sent no requested part anywhere since. The second such expiry in a
 	// row voids its rate; one alone may be a lost want. Claims asked before the last counted
 	// expiry count with it, as one scan expires them together.
-	if mark && !d.lastCreditAt.After(clock) && rdata.requestedAt.After(d.strikeAt) {
+	if strike && !d.lastCreditAt.After(clock) && rdata.requestedAt.After(d.strikeAt) {
 		d.strikeAt = time.Now()
 		if d.unserved++; d.unserved >= 2 {
 			d.nCredits = 0

@@ -167,7 +167,7 @@ func (d *PeerState) ExpireRequests(height int64, round int32, timeout time.Durat
 	if time.Since(clock) < timeout {
 		return nil
 	}
-	return d.ExpireClaim(height, round, clock, false, false)
+	return d.ExpireClaim(height, round, clock, false, false, false)
 }
 
 func TestPeerStateExpireRequests(t *testing.T) {

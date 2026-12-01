@@ -883,7 +883,7 @@ func TestCopyAfterExpiryCreditsOnce(t *testing.T) {
 	ps := f.ps(0)
 	ps.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{0, 1, 2, 3}))
 	f.age(0, f.height, 3*CatchupRequestTimeout)
-	require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false))
+	require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false, true))
 	f.ps(1).AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{0}))
 	f.deliver(1, 0)
 
@@ -1040,7 +1040,7 @@ func TestUnservedExpiriesResetRateAtTwo(t *testing.T) {
 		setHeldRate(ps, 40, 10*time.Second)
 		expire := func() {
 			ps.AddRequests(f.height, 0, createBitArray(2*int(f.parts.Total()), []int{0, 1}))
-			require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false))
+			require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false, true))
 		}
 		return f, ps, expire
 	}
@@ -1059,6 +1059,25 @@ func TestUnservedExpiriesResetRateAtTwo(t *testing.T) {
 		expire()
 		require.NotZero(t, ps.HeldRate(), "the credit restarted the count")
 	})
+}
+
+// TestHandedOffExpiryNoStrike asserts that claims expiring at a handed-off tip, at the tip
+// timeout, never count against the peer's rate.
+func TestHandedOffExpiryNoStrike(t *testing.T) {
+	r, peers, cb, all, _ := handOffFixture(t, true)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	r.scan()
+	require.True(t, handedOff(r, cb))
+	ps := r.getPeer(peers[1].ID())
+	setHeldRate(ps, 40, 10*time.Second)
+	r.requestTimeout = time.Millisecond
+	for i := 0; i < 2; i++ {
+		ps.AddRequests(h, round, createBitArray(2*len(all), all[:1]))
+		time.Sleep(5 * time.Millisecond)
+		r.expireRequests(ps, h, round, nil)
+		require.False(t, ps.HasRequests(h, round), "expiry %d", i)
+		require.Equal(t, 40, ps.HeldRate(), "expiry %d", i)
+	}
 }
 
 // TestLostAskKeepsThiefRate covers a lost want: the fast peer's want for parity parts is
@@ -1893,7 +1912,7 @@ func TestRefillSkipsTipAndEmptiedClaim(t *testing.T) {
 		}()
 		time.Sleep(100 * time.Millisecond) // the refill waits for the claim lock
 		f.age(0, f.height, 3*CatchupRequestTimeout)
-		require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false))
+		require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false, true))
 		f.r.claimMtx.Unlock()
 		<-done
 		require.Zero(t, f.peers[0].sentWants(), "a peer with no request left is no claimant")
@@ -2074,7 +2093,7 @@ func TestStalledClaimTakenOverAtAnyRate(t *testing.T) {
 	setRate(victim, 40)
 	setHeldRate(thief, 10, time.Second)
 	thief.AddRequests(f.height, 1, createBitArray(total, []int{6, 7}))
-	require.NotNil(t, thief.ExpireClaim(f.height, 1, thief.Claim(f.height, 1).clock, true, false))
+	require.NotNil(t, thief.ExpireClaim(f.height, 1, thief.Claim(f.height, 1).clock, true, false, true))
 
 	f.r.scan()
 	reqs, _ := victim.GetRequests(f.height, 1)

@@ -585,7 +585,8 @@ func (blockProp *Reactor) expireRequests(ps *PeerState, height int64, round int3
 		return
 	}
 	refused := ps.LastCredit().After(c.clock)
-	cleared := ps.ExpireClaim(height, round, c.clock, catchup, refused)
+	// a handed-off tip's claims expire at the tip timeout, too soon to judge the peer.
+	cleared := ps.ExpireClaim(height, round, c.clock, catchup, refused, catchup && !handedOff)
 	if cleared == nil || prop == nil {
 		return
 	}
