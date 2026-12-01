@@ -214,19 +214,22 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 }
 
 // candidates returns the peers at or above the entry's height, without the ones refused
-// there unless all are, existing claimants first, the others in random order.
+// there while another is fresh: asked, or with nothing expired. Existing claimants come
+// first, the others in random order.
 func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 	var eligible, accepted []*PeerState
+	fresh := false
 	for _, peer := range shuffle(append([]*PeerState(nil), peers...)) {
 		if peer.consensusPeerState.GetHeight() < ec.height {
 			continue
 		}
 		eligible = append(eligible, peer)
-		if !ec.claims[peer].refused {
+		if c := ec.claims[peer]; !c.refused {
 			accepted = append(accepted, peer)
+			fresh = fresh || c.outstanding() > 0 || c.expired.IsEmpty()
 		}
 	}
-	if len(accepted) == 0 {
+	if !fresh {
 		accepted = eligible
 	}
 	sort.SliceStable(accepted, func(i, j int) bool {

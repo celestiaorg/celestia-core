@@ -936,3 +936,35 @@ func TestHandedOffTipRequeuesExpiredClaim(t *testing.T) {
 		return entry.block.IsComplete()
 	}, 5*time.Second, 20*time.Millisecond)
 }
+
+// TestRefusedPeerAskedOnceOthersExpired asserts that a peer refused at an entry is a
+// candidate again once every other peer there expired, and that the scan then asks it.
+func TestRefusedPeerAskedOnceOthersExpired(t *testing.T) {
+	t.Run("candidates", func(t *testing.T) {
+		f := newClaimFixture(t, 2, 4)
+		refused, other := f.ps(0), f.ps(1)
+		expired := createBitArray(2*int(f.parts.Total()), []int{0})
+		ec := &entryClaims{height: f.height, claims: map[*PeerState]claim{
+			refused: {refused: true, expired: expired},
+			other:   {expired: expired},
+		}}
+		require.Contains(t, ec.candidates(f.r.getPeers()), refused, "the other peer expired")
+		ec.claims[other] = claim{}
+		require.NotContains(t, ec.candidates(f.r.getPeers()), refused, "the other peer is fresh")
+	})
+	t.Run("scan", func(t *testing.T) {
+		f := newClaimFixture(t, 2, 4)
+		f.r.retryWants()
+		next := f.height + 1
+		addCatchupEntry(f.r, next, 0, f.parts.Header())
+		f.age(0, f.height, 2*CatchupRequestTimeout)
+		f.age(1, f.height, 3*CatchupRequestTimeout/2)
+		// peer 0 serves a higher entry, peer 1 delivers nothing.
+		busy := f.ps(0)
+		busy.AddRequests(next, 0, createBitArray(int(f.parts.Total())*2, []int{0}))
+		busy.ReceivedPart(next, 0, 0)
+		f.r.scan()
+		require.True(t, busy.Claim(f.height, 0).refused)
+		require.NotEmpty(t, f.asked(0, f.height), "the refused peer is asked once the other expired")
+	})
+}
