@@ -44,9 +44,10 @@ func (blockProp *Reactor) scan() {
 	peers := blockProp.getPeers()
 	// before expiry, so a behind tip's expired requests are not asked of other announcers.
 	blockProp.catchUpBehindTip(entries, peers)
-	// after a stall, such as a paused process, expiry waits a scan: the heights and parts
-	// peers sent meanwhile are not read yet.
-	if !blockProp.stalled() {
+	// after a stall, such as a paused process, expiry and hand-off wait a scan: the heights
+	// and parts peers sent meanwhile are not read yet.
+	stalled := blockProp.stalled()
+	if !stalled {
 		credits := lastCredits(peers)
 		for _, prop := range entries {
 			for _, peer := range peers {
@@ -56,7 +57,7 @@ func (blockProp *Reactor) scan() {
 	}
 	blockProp.claimMtx.Lock()
 	defer blockProp.claimMtx.Unlock()
-	blockProp.handOffIdleTip(entries, peers)
+	blockProp.handOffIdleTip(entries, peers, stalled)
 	blockProp.claimPass(entries, peers, func(*proposalData) bool { return true })
 }
 
@@ -83,10 +84,15 @@ func (blockProp *Reactor) isCurrentTipLocked(prop *proposalData) bool {
 
 // handOffIdleTip makes the current tip a catch-up entry once no peer holds a request there
 // and it gained no part for requestTimeout: nothing else asks for it when its requester
-// left, a want failed to send or no peer announced it. The caller must hold claimMtx.
-func (blockProp *Reactor) handOffIdleTip(entries []*proposalData, peers []*PeerState) {
+// left, a want failed to send or no peer announced it. After a stall it restarts every
+// entry's progress window instead. The caller must hold claimMtx.
+func (blockProp *Reactor) handOffIdleTip(entries []*proposalData, peers []*PeerState, stalled bool) {
 	now := time.Now()
 	for _, prop := range entries {
+		if stalled {
+			prop.partCount, prop.lastProgress = prop.block.Count(), now
+			continue
+		}
 		if count := prop.block.Count(); count != prop.partCount {
 			prop.partCount, prop.lastProgress = count, now
 		}

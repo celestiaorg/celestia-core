@@ -393,6 +393,23 @@ func TestIdleTipHandedToClaimPass(t *testing.T) {
 	require.True(t, asked[5])
 }
 
+// TestStalledScanSkipsHandOff asserts that the first scan after a stall does not hand off
+// an idle tip, as its parts sent meanwhile are not read yet, but restarts its window.
+func TestStalledScanSkipsHandOff(t *testing.T) {
+	r, _, cb, _ := newTipFixture(t, 3)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	setTipProgress(r, h, round, time.Hour)
+	r.lastScan.Store(time.Now().Add(-2 * time.Second).UnixNano())
+	r.scan()
+	entry := tipEntry(r, h, round)
+	r.pmtx.Lock()
+	require.False(t, entry.catchup || entry.handedOff, "the scan after a stall hands off nothing")
+	r.pmtx.Unlock()
+	r.claimMtx.Lock()
+	require.Less(t, time.Since(entry.lastProgress), r.requestTimeout, "the window restarts")
+	r.claimMtx.Unlock()
+}
+
 // TestRemovedPeerReopensRequestLimit asserts that a part held at the request limit by a
 // removed peer is requested from a fresh have.
 func TestRemovedPeerReopensRequestLimit(t *testing.T) {
