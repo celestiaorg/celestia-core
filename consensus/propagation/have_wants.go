@@ -603,9 +603,7 @@ func (blockProp *Reactor) handleWants(peer p2p.ID, wants *proptypes.WantParts) {
 		return
 	}
 
-	// Skip the parts this peer was already sent MaxServesPerPart times.
-	blockHash := parts.Original().Header().Hash
-	toSend := p.UnservedParts(height, cachedRound, blockHash, canSend)
+	srv := newPartServer(p, height, cachedRound, parts.Original().Header().Hash, int(parts.Total()))
 
 	// Only keep per-peer request state for a proposal cached at exactly this
 	// height and round, which pruning bounds. Wants answered from the block
@@ -613,32 +611,30 @@ func (blockProp *Reactor) handleWants(peer p2p.ID, wants *proptypes.WantParts) {
 	// state caps refuse the counter, serve the want without it as well.
 	untrackedRemaining := int(wants.MissingPartsCount)
 	tracked := blockProp.hasCachedRound(height, round) && p.SetRemainingRequests(height, round, untrackedRemaining)
-	var sentParts []int
-	for _, partIndex := range toSend.GetTrueIndices() {
+	for _, partIndex := range canSend.GetTrueIndices() {
 		if tracked && p.GetRemainingRequests(height, round) <= 0 || !tracked && untrackedRemaining <= 0 {
 			break
 		}
 		part, _ := parts.GetPart(uint32(partIndex))
-		rpart := &propproto.RecoveryPart{
-			Height: height,
-			Round:  round,
-			Index:  uint32(partIndex),
-			Data:   part.Bytes,
-		}
-		if wants.Prove {
-			rpart.Proof = *part.Proof.ToProto()
-		}
-		e := p2p.Envelope{
-			ChannelID: DataChannel,
-			Message:   rpart,
-		}
-
+		res := srv.send(partIndex, func() *propproto.RecoveryPart {
+			rpart := &propproto.RecoveryPart{
+				Height: height,
+				Round:  round,
+				Index:  uint32(partIndex),
+				Data:   part.Bytes,
+			}
+			if wants.Prove {
+				rpart.Proof = *part.Proof.ToProto()
+			}
+			return rpart
+		})
 		// The peer's send queue is full, so stop.
-		if !p.peer.TrySend(e) {
-			blockProp.Logger.Debug("failed to send part", "peer", peer, "height", height, "round", round, "part", partIndex)
+		if res == stopped {
 			break
 		}
-		sentParts = append(sentParts, partIndex)
+		if res == refused {
+			continue
+		}
 		if tracked {
 			p.DecreaseRemainingRequests(height, round, 1)
 		} else {
@@ -647,7 +643,6 @@ func (blockProp *Reactor) handleWants(peer p2p.ID, wants *proptypes.WantParts) {
 		// p.SetHave(height, round, int(partIndex))
 		schema.WriteBlockPart(blockProp.traceClient, height, round, part.Index, wants.Prove, string(peer), schema.Upload)
 	}
-	p.RecordServedParts(height, cachedRound, blockHash, sentParts)
 
 	// for parts that we don't have, but they still want, store the wants.
 	stillMissing := wants.Parts.Sub(canSend)
@@ -681,6 +676,8 @@ func (blockProp *Reactor) handleStoredWants(p *PeerState, wants *proptypes.WantP
 	// The peer chooses the round, so count its remaining requests locally
 	// instead of in its PeerState, which pruning would not bound.
 	remaining := int(wants.MissingPartsCount)
+	srv := newPartServer(p, height, round, meta.BlockID.PartSetHeader.Hash, total)
+	srv.stored, srv.capped, srv.budget = true, false, blockProp.storedPartsBudget
 	for _, partIndex := range wants.Parts.GetTrueIndices() {
 		// Indices are ascending, so the rest are parity parts.
 		if partIndex >= total {
@@ -689,31 +686,28 @@ func (blockProp *Reactor) handleStoredWants(p *PeerState, wants *proptypes.WantP
 		if remaining <= 0 {
 			break
 		}
-		if !blockProp.storedPartsBudget.allow() {
-			blockProp.Logger.Debug("stored parts budget exhausted", "peer", peer, "height", height)
-			break
-		}
-		part := blockProp.store.LoadBlockPart(height, partIndex)
-		if part == nil {
-			blockProp.Logger.Error("stored block part not found", "height", height, "part", partIndex)
-			return
-		}
-		e := p2p.Envelope{
-			ChannelID: DataChannel,
-			Message: &propproto.RecoveryPart{
+		res := srv.send(partIndex, func() *propproto.RecoveryPart {
+			part := blockProp.store.LoadBlockPart(height, partIndex)
+			if part == nil {
+				blockProp.Logger.Error("stored block part not found", "height", height, "part", partIndex)
+				return nil
+			}
+			return &propproto.RecoveryPart{
 				Height: height,
 				Round:  round,
 				Index:  part.Index,
 				Data:   part.Bytes,
 				Proof:  *part.Proof.ToProto(),
-			},
-		}
-		if !p.peer.TrySend(e) {
-			blockProp.Logger.Debug("failed to send stored part", "peer", peer, "height", height, "part", partIndex)
+			}
+		})
+		if res == stopped {
 			break
 		}
+		if res == refused {
+			continue
+		}
 		remaining--
-		schema.WriteBlockPart(blockProp.traceClient, height, round, part.Index, true, string(peer), schema.Upload)
+		schema.WriteBlockPart(blockProp.traceClient, height, round, uint32(partIndex), true, string(peer), schema.Upload)
 	}
 }
 
@@ -937,14 +931,29 @@ func (blockProp *Reactor) admitPart(p *PeerState, part *proptypes.RecoveryPart) 
 // clearWants checks the wantState to see if any peers want the given part, if
 // so, it attempts to send them that part.
 func (blockProp *Reactor) clearWants(part *proptypes.RecoveryPart, proof merkle.Proof) {
+	var (
+		blockHash []byte
+		size      int
+	)
 	for _, peer := range blockProp.getPeers() {
 		if peer.WantsPart(part.Height, part.Round, part.Index) {
 			if peer.GetRemainingRequests(part.Height, part.Round) <= 0 {
 				continue
 			}
-			e := p2p.Envelope{
-				ChannelID: DataChannel,
-				Message: &propproto.RecoveryPart{
+			if blockHash == nil {
+				blockProp.pmtx.Lock()
+				prop := blockProp.proposals[part.Height][part.Round]
+				if prop != nil {
+					blockHash, size = prop.block.Original().Header().Hash, int(prop.block.Total())
+				}
+				blockProp.pmtx.Unlock()
+				if blockHash == nil {
+					return
+				}
+			}
+			srv := newPartServer(peer, part.Height, part.Round, blockHash, size)
+			res := srv.send(int(part.Index), func() *propproto.RecoveryPart {
+				return &propproto.RecoveryPart{
 					Height: part.Height,
 					Round:  part.Round,
 					Index:  part.Index,
@@ -955,11 +964,9 @@ func (blockProp *Reactor) clearWants(part *proptypes.RecoveryPart, proof merkle.
 						LeafHash: proof.LeafHash,
 						Aunts:    proof.Aunts,
 					},
-				},
-			}
-
-			if !peer.peer.TrySend(e) {
-				blockProp.Logger.Error("failed to send part", "peer", peer.peer.ID(), "height", part.Height, "round", part.Round, "part", part.Index)
+				}
+			})
+			if res != served {
 				continue
 			}
 

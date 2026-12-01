@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -67,9 +68,11 @@ type PeerState struct {
 	canRequest        chan struct{}
 	remainingRequests map[int64]map[int32]int
 
-	// servedParts counts the parts sent to the peer, by height and round.
-	// Entries are pruned on commit.
-	servedParts map[int64]map[int32]*servedParts
+	// servedParts counts the cached parts sent to the peer, by height and round, and
+	// storedServed the stored parts, by height. Each keeps its highest 16 heights (x 32
+	// rounds for cached), one byte per part, and is not pruned on commit.
+	servedParts  map[int64]map[int32]*servedParts
+	storedServed map[int64]*servedParts
 
 	logger log.Logger
 
@@ -106,6 +109,7 @@ func newPeerState(ctx context.Context, peer p2p.Peer, logger log.Logger) *PeerSt
 		canRequest:          make(chan struct{}, 1),
 		remainingRequests:   make(map[int64]map[int32]int),
 		servedParts:         make(map[int64]map[int32]*servedParts),
+		storedServed:        make(map[int64]*servedParts),
 		consensusPeerState:  noOpPSE{},
 		unverifiedProposals: make(map[int64]*proptypes.CompactBlock),
 	}
@@ -188,12 +192,12 @@ func admitLowest[V any](m map[int64]V, key int64, limit int) bool {
 
 // admitEvictLowest makes room for key in m, which holds at most limit keys,
 // by evicting the lowest key when m is full and key is not present.
-func admitEvictLowest[V any](m map[int32]V, key int32, limit int) {
+func admitEvictLowest[K int32 | int64, V any](m map[K]V, key K, limit int) {
 	if _, ok := m[key]; ok || len(m) < limit {
 		return
 	}
 	first := true
-	var lowest int32
+	var lowest K
 	for k := range m {
 		if first || k < lowest {
 			lowest, first = k, false
@@ -541,11 +545,6 @@ func (d *PeerState) prune(prunePastHeight int64) {
 			delete(d.remainingRequests, height)
 		}
 	}
-	for height := range d.servedParts {
-		if height < prunePastHeight {
-			delete(d.servedParts, height)
-		}
-	}
 	// Prune unverified proposals for heights <= prunePastHeight
 	for height := range d.unverifiedProposals {
 		if height <= prunePastHeight {
@@ -672,47 +671,76 @@ type servedParts struct {
 	counts []uint8
 }
 
-// UnservedParts returns the wanted parts that were sent to the peer fewer than
-// MaxServesPerPart times. Counts for another block at this height and round
-// are dropped.
-func (d *PeerState) UnservedParts(height int64, round int32, blockHash []byte, wanted *bits.BitArray) *bits.BitArray {
+// admitServe reports whether part index may be sent to the peer for s and, if
+// so, counts it as sent. A part sent before needs s.resend, and, if s.capped,
+// fewer than MaxServesPerPart sends.
+func (d *PeerState) admitServe(s *partServer, index int) bool {
 	d.mtx.Lock()
 	defer d.mtx.Unlock()
 
-	served := d.servedPartsForBlock(height, round, blockHash, wanted.Size())
-
-	// Start from everything the peer wants and drop the parts it was already
-	// sent MaxServesPerPart times.
-	unserved := wanted.Copy()
-	for _, partIndex := range wanted.GetTrueIndices() {
-		reachedLimit := served.counts[partIndex] >= MaxServesPerPart
-		if reachedLimit {
-			unserved.SetIndex(partIndex, false)
-		}
+	served := d.servedPartsFor(s)
+	if index < 0 || index >= len(served.counts) {
+		return false
 	}
-	return unserved
+	count := served.counts[index]
+	if count > 0 && (!s.resend || s.capped && count >= MaxServesPerPart) {
+		return false
+	}
+	if count < math.MaxUint8 {
+		served.counts[index]++
+	}
+	return true
 }
 
-// servedPartsForBlock returns this peer's counts for the block at this height
-// and round. It starts new counts, all zero, if there are none yet or if the
-// existing ones are for another block. The caller must hold mtx.
-func (d *PeerState) servedPartsForBlock(height int64, round int32, blockHash []byte, partCount int) *servedParts {
-	if d.servedParts[height] == nil {
-		d.servedParts[height] = make(map[int32]*servedParts)
+// unserve takes back admitServe's count of a part that was not sent.
+func (d *PeerState) unserve(s *partServer, index int) {
+	d.mtx.Lock()
+	defer d.mtx.Unlock()
+
+	var served *servedParts
+	if s.stored {
+		served = d.storedServed[s.height]
+	} else {
+		served = d.servedParts[s.height][s.round]
+	}
+	if served == nil || !bytes.Equal(served.blockHash, s.blockHash) || index < 0 || index >= len(served.counts) {
+		return
+	}
+	if served.counts[index] > 0 {
+		served.counts[index]--
+	}
+}
+
+// servedPartsFor returns this peer's counts for the block s serves, started at zero if
+// none exist or they are for another block, evicting the lowest height or round when full.
+// The caller must hold mtx.
+func (d *PeerState) servedPartsFor(s *partServer) *servedParts {
+	if s.stored {
+		existing := d.storedServed[s.height]
+		if existing != nil && existing.isForBlock(s.blockHash, s.size) {
+			return existing
+		}
+		admitEvictLowest(d.storedServed, s.height, MaxPeerStateHeights)
+		fresh := &servedParts{blockHash: s.blockHash, counts: make([]uint8, s.size)}
+		d.storedServed[s.height] = fresh
+		return fresh
 	}
 
-	existing := d.servedParts[height][round]
-	if existing != nil && existing.isForBlock(blockHash, partCount) {
+	admitEvictLowest(d.servedParts, s.height, MaxPeerStateHeights)
+	rounds := d.servedParts[s.height]
+	if rounds == nil {
+		rounds = make(map[int32]*servedParts)
+		d.servedParts[s.height] = rounds
+	}
+	existing := rounds[s.round]
+	if existing != nil && existing.isForBlock(s.blockHash, s.size) {
 		return existing
 	}
-
-	// First want for this block, or the block at this round was replaced:
+	// First send of this block, or the block at this round was replaced:
 	// nothing has been sent yet, so every counter starts at zero.
-	fresh := &servedParts{
-		blockHash: blockHash,
-		counts:    make([]uint8, partCount),
-	}
-	d.servedParts[height][round] = fresh
+	admitEvictLowest(rounds, s.round, MaxPeerStateRoundsPerHeight)
+	fresh := &servedParts{blockHash: s.blockHash, counts: make([]uint8, s.size)}
+	rounds[s.round] = fresh
 	return fresh
 }
 
@@ -722,27 +750,6 @@ func (s *servedParts) isForBlock(blockHash []byte, partCount int) bool {
 	sameHash := bytes.Equal(s.blockHash, blockHash)
 	sameSize := len(s.counts) == partCount
 	return sameHash && sameSize
-}
-
-// RecordServedParts counts one send of each given part to the peer. It does
-// nothing if another block is now tracked at this height and round.
-func (d *PeerState) RecordServedParts(height int64, round int32, blockHash []byte, partIndices []int) {
-	d.mtx.Lock()
-	defer d.mtx.Unlock()
-
-	served := d.servedParts[height][round]
-	if served == nil || !bytes.Equal(served.blockHash, blockHash) {
-		return
-	}
-	for _, partIndex := range partIndices {
-		if partIndex < 0 || partIndex >= len(served.counts) {
-			continue
-		}
-		// Stop counting at the limit so the counter can't overflow.
-		if served.counts[partIndex] < MaxServesPerPart {
-			served.counts[partIndex]++
-		}
-	}
 }
 
 type partState struct {

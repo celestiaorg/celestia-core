@@ -233,7 +233,7 @@ func TestHandleWantsCountsOnlySentParts(t *testing.T) {
 }
 
 // A part that this node did not have when the peer asked is sent once when it
-// arrives. Repeating the want afterwards is still capped.
+// arrives, and that send counts toward the cap.
 func TestHandleWantsCapsRepeatedWantsAfterParkedWant(t *testing.T) {
 	r, _ := newStoredBlockReactor(t)
 	rp := addRecordingPeer(t, r, 1_000_000)
@@ -261,7 +261,7 @@ func TestHandleWantsCapsRepeatedWantsAfterParkedWant(t *testing.T) {
 	sends := sendsPerPart(rp)
 	require.Len(t, sends, total)
 	for index, count := range sends {
-		require.Equal(t, MaxServesPerPart+1, count, "part %d", index)
+		require.Equal(t, MaxServesPerPart, count, "part %d", index)
 	}
 }
 
@@ -387,60 +387,70 @@ func TestHandleWantsWhileBlockIsReplaced(t *testing.T) {
 	}
 }
 
-func TestPeerState_UnservedParts(t *testing.T) {
-	const height, round = int64(3), int32(0)
+func TestPeerState_AdmitServe(t *testing.T) {
+	const height, round, size = int64(3), int32(0), 4
 	blockA, blockB := []byte("block a"), []byte("block b")
-	wanted := createBitArray(4, []int{0, 2})
+	server := func(ps *PeerState, block []byte) *partServer {
+		return &partServer{p: ps, height: height, round: round, blockHash: block, size: size, capped: true, resend: true}
+	}
 
-	t.Run("a part is unserved until it was sent MaxServesPerPart times", func(t *testing.T) {
+	t.Run("a part is served until it was sent MaxServesPerPart times", func(t *testing.T) {
 		ps := newTestPeerState()
 		for i := 0; i < MaxServesPerPart; i++ {
-			require.Equal(t, []int{0, 2}, ps.UnservedParts(height, round, blockA, wanted).GetTrueIndices())
-			ps.RecordServedParts(height, round, blockA, []int{0})
+			require.True(t, ps.admitServe(server(ps, blockA), 0))
 		}
-		require.Equal(t, []int{2}, ps.UnservedParts(height, round, blockA, wanted).GetTrueIndices())
+		require.False(t, ps.admitServe(server(ps, blockA), 0))
+		require.True(t, ps.admitServe(server(ps, blockA), 2))
 	})
 
 	t.Run("another block at the same round starts from zero", func(t *testing.T) {
 		ps := newTestPeerState()
-		ps.UnservedParts(height, round, blockA, wanted)
 		for i := 0; i < MaxServesPerPart; i++ {
-			ps.RecordServedParts(height, round, blockA, []int{0, 2})
+			ps.admitServe(server(ps, blockA), 0)
 		}
-		require.Empty(t, ps.UnservedParts(height, round, blockA, wanted).GetTrueIndices())
-		require.Equal(t, []int{0, 2}, ps.UnservedParts(height, round, blockB, wanted).GetTrueIndices())
+		require.False(t, ps.admitServe(server(ps, blockA), 0))
+		require.True(t, ps.admitServe(server(ps, blockB), 0))
 	})
 
-	t.Run("sends of a replaced block are not counted for the new one", func(t *testing.T) {
+	t.Run("a part sent before needs resend", func(t *testing.T) {
 		ps := newTestPeerState()
-		ps.UnservedParts(height, round, blockA, wanted)
-		ps.UnservedParts(height, round, blockB, wanted)
-		for i := 0; i < MaxServesPerPart; i++ {
-			ps.RecordServedParts(height, round, blockA, []int{0, 2})
-		}
-		require.Equal(t, []int{0, 2}, ps.UnservedParts(height, round, blockB, wanted).GetTrueIndices())
+		s := server(ps, blockA)
+		s.resend = false
+		require.True(t, ps.admitServe(s, 0))
+		require.False(t, ps.admitServe(s, 0))
 	})
 
-	t.Run("recording without a tracked block or with a bad index does nothing", func(t *testing.T) {
+	t.Run("unserve takes back a count, and ignores another block or a bad index", func(t *testing.T) {
 		ps := newTestPeerState()
 		require.NotPanics(t, func() {
-			ps.RecordServedParts(height, round, blockA, []int{0})
-			ps.UnservedParts(height, round, blockA, wanted)
-			ps.RecordServedParts(height, round, blockA, []int{-1, 4})
+			ps.unserve(server(ps, blockA), 0)
+			require.True(t, ps.admitServe(server(ps, blockA), 0))
+			ps.unserve(server(ps, blockB), 0)
+			ps.unserve(server(ps, blockA), -1)
+			ps.unserve(server(ps, blockA), size)
+			require.False(t, ps.admitServe(server(ps, blockA), -1))
+			require.False(t, ps.admitServe(server(ps, blockA), size))
 		})
-		require.Equal(t, []int{0, 2}, ps.UnservedParts(height, round, blockA, wanted).GetTrueIndices())
+		require.Equal(t, uint8(1), ps.servedParts[height][round].counts[0])
+		ps.unserve(server(ps, blockA), 0)
+		ps.unserve(server(ps, blockA), 0)
+		require.Zero(t, ps.servedParts[height][round].counts[0])
 	})
 
-	t.Run("prune and delete drop the counts", func(t *testing.T) {
+	t.Run("prune keeps the counts and delete drops them", func(t *testing.T) {
 		ps := newTestPeerState()
-		ps.UnservedParts(height, round, blockA, wanted)
-		ps.UnservedParts(height, round+1, blockA, wanted)
-		ps.UnservedParts(height+1, round, blockA, wanted)
+		s := server(ps, blockA)
+		ps.admitServe(s, 0)
+		s.round++
+		ps.admitServe(s, 0)
+		s.height++
+		ps.admitServe(s, 0)
 
+		ps.prune(height + 2)
+		require.Len(t, ps.servedParts, 2, "commit does not prune served parts")
 		ps.DeleteRound(height, round)
 		require.Len(t, ps.servedParts[height], 1)
-		ps.prune(height + 1)
-		require.NotContains(t, ps.servedParts, height)
+		ps.DeleteHeight(height)
 		ps.DeleteHeight(height + 1)
 		require.Empty(t, ps.servedParts)
 	})
