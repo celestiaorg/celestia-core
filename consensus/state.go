@@ -2239,7 +2239,13 @@ func (cs *State) enterCommit(height int64, commitRound int32) {
 
 			cs.evsw.FireEvent(types.EventValidBlock, &cs.rs)
 		} else {
-			cs.fetchUnknownBlock(commitRound, blockID.PartSetHeader)
+			// Always register the commit. A replay can restore the header
+			// while the propagator holds no entry, and an incomplete entry
+			// of an older round is only fetched once AddCommitment marks it
+			// for catch-up. For an entry that is complete or already marked,
+			// the call changes nothing.
+			psh := blockID.PartSetHeader
+			cs.propagator.AddCommitment(height, commitRound, &psh)
 		}
 	}
 }
@@ -3697,12 +3703,13 @@ func (cs *State) useHeldBlock(round int32, blockID types.BlockID) bool {
 	return false
 }
 
-// fetchUnknownBlock asks the propagator for the block with a polka or commit at
-// round when ProposalBlockParts has its header but the propagator has no entry
-// for it. After a restart, WAL replay restores a peer's proposal without its
-// parts while the propagator starts empty, so nothing else requests the block,
-// and the commit step has no timeout. An entry the propagator already holds for
-// this part set is left alone: it fetches the block itself. An entry for
+// fetchUnknownBlock asks the propagator for the block with a polka at round
+// when ProposalBlockParts has its header but the propagator has no entry for
+// it. After a restart, WAL replay restores a peer's proposal without its parts
+// while the propagator starts empty, so nothing else requests the block. An
+// entry the propagator already holds for this part set is left alone: the
+// polka is for the current round, whose entry the propagator fetches itself,
+// and marking it for catch-up would skip the precommit delay. An entry for
 // another part set is replaced.
 func (cs *State) fetchUnknownBlock(round int32, psh types.PartSetHeader) {
 	if _, parts, has := cs.propagator.GetProposal(cs.rs.Height, round); has && parts.HasHeader(psh) {

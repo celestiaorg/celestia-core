@@ -19,7 +19,8 @@ func TestInvalidHavePartHash(t *testing.T) {
 	t.Skip("skipping TestInvalidHavePartHash until the issue is fixed")
 	p2pCfg := cfg.DefaultP2PConfig()
 	nodes := 2
-	reactors, _ := createTestReactors(nodes, p2pCfg, false, "")
+	reactors, leakedSwitches := createTestReactors(nodes, p2pCfg, false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	r1, r2 := reactors[0], reactors[1]
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
@@ -86,7 +87,8 @@ func TestInvalidHavePartHash(t *testing.T) {
 func TestHandleHavesDoesNotBlock(t *testing.T) {
 	p2pCfg := cfg.DefaultP2PConfig()
 	nodes := 2
-	reactors, _ := createTestReactors(nodes, p2pCfg, false, "")
+	reactors, leakedSwitches := createTestReactors(nodes, p2pCfg, false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	r1, r2 := reactors[0], reactors[1]
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)

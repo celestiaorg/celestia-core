@@ -114,7 +114,8 @@ func createTestReactors(n int, p2pCfg *cfg.P2PConfig, tracer bool, traceDir stri
 
 func TestCountRequests(t *testing.T) {
 	// Create 4 reactors - one to test and 3 peers
-	reactors, _ := testBlockPropReactors(4, cfg.DefaultP2PConfig())
+	reactors, leakedSwitches := testBlockPropReactors(4, cfg.DefaultP2PConfig())
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	reactor := reactors[0]
 	peer1Reactor := reactors[1]
 	peer2Reactor := reactors[2]
@@ -153,7 +154,8 @@ func TestCountRequests(t *testing.T) {
 }
 
 func TestHandleHavesAndWantsAndRecoveryParts(t *testing.T) {
-	reactors, _ := testBlockPropReactors(3, cfg.DefaultP2PConfig())
+	reactors, leakedSwitches := testBlockPropReactors(3, cfg.DefaultP2PConfig())
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	reactor1 := reactors[0]
 	reactor2 := reactors[1]
 	reactor3 := reactors[2]
@@ -254,7 +256,8 @@ func TestHandleHavesAndWantsAndRecoveryParts(t *testing.T) {
 }
 
 func TestInvalidPart(t *testing.T) {
-	reactors, _ := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+	reactors, leakedSwitches := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	reactor1 := reactors[0]
 	reactor2 := reactors[1]
 
@@ -436,7 +439,8 @@ func TestPropagationSmokeTest(t *testing.T) {
 
 	nodes := 10
 
-	reactors, _ := createTestReactors(nodes, p2pCfg, false, "")
+	reactors, leakedSwitches := createTestReactors(nodes, p2pCfg, false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() {
@@ -489,7 +493,8 @@ func TestPropagationSmokeTest(t *testing.T) {
 }
 
 func TestValidateCompactBlock_InvalidLastLen(t *testing.T) {
-	reactors, _ := testBlockPropReactors(1, cfg.DefaultP2PConfig())
+	reactors, leakedSwitches := testBlockPropReactors(1, cfg.DefaultP2PConfig())
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() {
 		cleanup(t)
@@ -512,7 +517,8 @@ func TestValidateCompactBlock_InvalidLastLen(t *testing.T) {
 
 func TestStopPeerForError(t *testing.T) {
 	t.Run("invalid compact block: incorrect original part set hash", func(t *testing.T) {
-		reactors, _ := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+		reactors, leakedSwitches := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+		stopSwitchesOnCleanup(t, leakedSwitches)
 		reactor1 := reactors[0]
 		reactor2 := reactors[1]
 		cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
@@ -528,7 +534,8 @@ func TestStopPeerForError(t *testing.T) {
 		assert.Nil(t, reactor1.getPeer(reactor2.self))
 	})
 	t.Run("invalid message", func(t *testing.T) {
-		reactors, _ := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+		reactors, leakedSwitches := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+		stopSwitchesOnCleanup(t, leakedSwitches)
 		reactor1 := reactors[0]
 		reactor2 := reactors[1]
 		reactor2Peer := reactor1.getPeer(reactor2.self).peer
@@ -546,7 +553,8 @@ func TestStopPeerForError(t *testing.T) {
 	})
 	t.Run("have part for unknown proposal", func(t *testing.T) {
 		t.Skip() // skipping for now
-		reactors, _ := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+		reactors, leakedSwitches := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+		stopSwitchesOnCleanup(t, leakedSwitches)
 		reactor1 := reactors[0]
 		reactor2 := reactors[1]
 		require.NotNil(t, reactor1.getPeer(reactor2.self))
@@ -559,7 +567,8 @@ func TestStopPeerForError(t *testing.T) {
 	})
 	t.Run("want part for unknown proposal", func(t *testing.T) {
 		t.Skip() // skipping for now
-		reactors, _ := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+		reactors, leakedSwitches := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+		stopSwitchesOnCleanup(t, leakedSwitches)
 		reactor1 := reactors[0]
 		reactor2 := reactors[1]
 		require.NotNil(t, reactor1.getPeer(reactor2.self))
@@ -572,7 +581,8 @@ func TestStopPeerForError(t *testing.T) {
 	})
 	t.Run("recovery part for unknown proposal", func(t *testing.T) {
 		t.Skip() // skipping for now
-		reactors, _ := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+		reactors, leakedSwitches := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+		stopSwitchesOnCleanup(t, leakedSwitches)
 		reactor1 := reactors[0]
 		reactor2 := reactors[1]
 		require.NotNil(t, reactor1.getPeer(reactor2.self))
@@ -754,7 +764,8 @@ func TestPeerStateEditor(t *testing.T) {
 	t.Cleanup(func() {
 		cleanup(t)
 	})
-	reactors, _ := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+	reactors, leakedSwitches := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	r0 := reactors[0]
 	r1 := reactors[1]
 	r1pID := r1.self
