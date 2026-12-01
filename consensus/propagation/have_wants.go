@@ -508,6 +508,9 @@ func (blockProp *Reactor) sendWant(ps *PeerState, want *proptypes.WantParts) {
 		blockProp.Logger.Error("failed to send part state", "peer", ps.peer.ID(), "height", want.Height, "round", want.Round)
 		return
 	}
+	if prop, _, _ := blockProp.entryAt(want.Height, want.Round); prop != nil {
+		prop.firstWant.CompareAndSwap(0, time.Now().UnixNano())
+	}
 
 	schema.WriteBlockPartState(
 		blockProp.traceClient,

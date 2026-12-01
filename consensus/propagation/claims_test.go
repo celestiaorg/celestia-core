@@ -2143,6 +2143,58 @@ func TestHonestTipNotHandedOff(t *testing.T) {
 	}
 }
 
+// TestProgressFloor asserts that a window must gain a sixteenth of the parts still needed,
+// from RetryBacklogMin to twice that, and RetryBacklogMin in the first window.
+func TestProgressFloor(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		needed, missing, gained int
+		first, slow             bool
+	}{
+		{name: "8 parts/s, 1024-part block", needed: 1024, missing: 1024, gained: 8},
+		{name: "2 parts/s, 256-part block", needed: 256, missing: 256, gained: 2, slow: true},
+		{name: "5 parts/s, 1024-part block", needed: 1024, missing: 1024, gained: 5, slow: true},
+		{name: "5 parts/s, 1024-part block, first window", needed: 1024, missing: 1024, gained: 5, first: true},
+		{name: "4 parts/s, 32-part block", needed: 32, missing: 32, gained: 4},
+		{name: "last 2 parts", needed: 2, missing: 2, gained: 2},
+	} {
+		require.Equal(t, tc.slow, tc.gained < progressFloor(tc.needed, tc.missing, tc.first), tc.name)
+	}
+}
+
+// TestTipWindowStartsAtFirstWant asserts that a tip's first window starts at its first
+// want, or at its creation if none was sent, so a withheld block hands off after about
+// the request timeout.
+func TestTipWindowStartsAtFirstWant(t *testing.T) {
+	t.Run("no want sent", func(t *testing.T) {
+		r, _, cb, _ := newTipFixture(t, 3)
+		h, round := cb.Proposal.Height, cb.Proposal.Round
+		setTipProgress(r, h, round, r.requestTimeout/2)
+		r.scan()
+		require.False(t, handedOff(r, cb), "within the first window")
+		setTipProgress(r, h, round, r.requestTimeout)
+		r.scan()
+		require.True(t, handedOff(r, cb))
+	})
+	t.Run("want sent late", func(t *testing.T) {
+		r, peers, cb, total := newTipFixture(t, 3)
+		h, round := cb.Proposal.Height, cb.Proposal.Round
+		setTipProgress(r, h, round, time.Hour)
+		entry := tipEntry(r, h, round)
+		for i, rp := range peers[:2] {
+			r.sendWant(r.getPeer(rp.ID()), &proptypes.WantParts{Height: h, Round: round, Parts: createBitArray(total, []int{i})})
+		}
+		first := entry.firstWant.Load()
+		require.NotZero(t, first)
+		r.scan()
+		require.False(t, handedOff(r, cb), "the first window starts at the first want")
+		require.Equal(t, first, entry.firstWant.Load(), "the first want is kept")
+		entry.firstWant.Store(time.Now().Add(-r.requestTimeout).UnixNano())
+		r.scan()
+		require.True(t, handedOff(r, cb))
+	})
+}
+
 // TestHandOffWidensWithoutProgress asserts that a handed-off tip its sender and the fastest
 // peer both trickle is asked of a third peer within a window, which completes it.
 func TestHandOffWidensWithoutProgress(t *testing.T) {

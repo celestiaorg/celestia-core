@@ -21,9 +21,12 @@ type proposalData struct {
 	// consensus, so each proposal is forwarded at most once.
 	forwarded bool
 	// windowAt is when the scan last measured the entry's progress and windowCount its part
-	// count then; the scan reads and writes them under claimMtx.
+	// count then, and judged whether it judged a window yet; the scan reads and writes them
+	// under claimMtx. firstWant is when a want was first sent, in Unix nanoseconds, or zero.
 	windowAt    time.Time
 	windowCount uint32
+	judged      bool
+	firstWant   atomic.Int64
 	// created is when the entry was added; behind marks a tip entry the claim pass alone
 	// fetches because the network moved past it.
 	created time.Time

@@ -96,11 +96,11 @@ func (blockProp *Reactor) isCurrentTipLocked(prop *proposalData) bool {
 		height == blockProp.height && round == blockProp.round
 }
 
-// handOffIdleTip measures each entry's progress over windows of requestTimeout. The current
-// tip, if it gained fewer than RetryBacklogMin parts, or than it misses, becomes a catch-up
-// entry whatever its requests: its announcers may trickle, withhold it or be gone. A
-// handed-off entry that still gains too few fans out to one more peer. The caller must
-// hold claimMtx. After a stall it restarts every entry's window instead.
+// handOffIdleTip measures each entry's progress over windows of requestTimeout, the first
+// from the first want. The current tip, if it gained fewer parts than progressFloor,
+// becomes a catch-up entry whatever its requests: its announcers may trickle, withhold it
+// or be gone. A handed-off entry that still gains too few fans out to one more peer. The
+// caller must hold claimMtx. After a stall it restarts every entry's window instead.
 func (blockProp *Reactor) handOffIdleTip(entries []*proposalData, stalled bool) {
 	now := time.Now()
 	for _, prop := range entries {
@@ -108,14 +108,21 @@ func (blockProp *Reactor) handOffIdleTip(entries []*proposalData, stalled bool) 
 			prop.windowAt, prop.windowCount = now, prop.block.Count()
 			continue
 		}
-		if now.Sub(prop.windowAt) < blockProp.requestTimeout {
+		start := prop.windowAt
+		if first := time.Unix(0, prop.firstWant.Load()); !prop.judged && first.After(start) {
+			start = first // nothing was asked before the first want
+		}
+		if now.Sub(start) < blockProp.requestTimeout {
 			continue
 		}
+		first := !prop.judged
+		prop.judged = true
 		count := prop.block.Count()
 		gained := int(count) - int(prop.windowCount)
 		prop.windowAt, prop.windowCount = now, count
+		needed := int(countRemainingParts(int(prop.block.Total()), int(count)))
 		missing := len(prop.block.MissingOriginal().GetTrueIndices())
-		if gained >= min(RetryBacklogMin, missing) || prop.block.IsComplete() {
+		if gained >= progressFloor(needed, missing, first) || prop.block.IsComplete() {
 			continue
 		}
 		if blockProp.tipHandoff.Load() && blockProp.isCurrentTip(prop) {
@@ -128,6 +135,17 @@ func (blockProp *Reactor) handOffIdleTip(entries []*proposalData, stalled bool) 
 		}
 		blockProp.pmtx.Unlock()
 	}
+}
+
+// progressFloor returns how many parts an entry must gain in a window: a sixteenth of the
+// parts it still needs, from RetryBacklogMin to twice that, or RetryBacklogMin in its first
+// window, at most the originals it misses.
+func progressFloor(needed, missing int, first bool) int {
+	floor := RetryBacklogMin
+	if !first {
+		floor = min(max(RetryBacklogMin, needed/16), 2*RetryBacklogMin)
+	}
+	return min(floor, missing)
 }
 
 // catchUpBehindTip makes the tip entry a catch-up entry that only the claim pass fetches
