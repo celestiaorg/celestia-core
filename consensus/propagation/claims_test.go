@@ -2177,7 +2177,7 @@ func TestProgressFloor(t *testing.T) {
 		{name: "4 parts/s, 32-part block", needed: 32, missing: 32, gained: 4},
 		{name: "last 2 parts", needed: 2, missing: 2, gained: 2},
 	} {
-		require.Equal(t, tc.slow, tc.gained < progressFloor(tc.needed, tc.missing, tc.first), tc.name)
+		require.Equal(t, tc.slow, tc.gained < min(progressFloor(tc.needed, tc.first), tc.missing), tc.name)
 	}
 }
 

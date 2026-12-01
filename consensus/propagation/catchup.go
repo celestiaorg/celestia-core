@@ -61,7 +61,7 @@ func (blockProp *Reactor) scan() {
 	}
 	blockProp.claimMtx.Lock()
 	defer blockProp.claimMtx.Unlock()
-	blockProp.handOffIdleTip(entries, stalled)
+	blockProp.measureProgress(entries, stalled)
 	blockProp.claimPass(entries, peers, nil, stolen)
 }
 
@@ -96,12 +96,10 @@ func (blockProp *Reactor) isCurrentTipLocked(prop *proposalData) bool {
 		height == blockProp.height && round == blockProp.round
 }
 
-// handOffIdleTip measures each entry's progress over windows of requestTimeout, the first
-// from the first want. The current tip, if it gained fewer parts than progressFloor,
-// becomes a catch-up entry whatever its requests: its announcers may trickle, withhold it
-// or be gone. A handed-off entry that still gains too few fans out to one more peer. The
-// caller must hold claimMtx. After a stall it restarts every entry's window instead.
-func (blockProp *Reactor) handOffIdleTip(entries []*proposalData, stalled bool) {
+// measureProgress judges each entry's progress over windows of requestTimeout, the first from
+// its first want. A tip that gains too few parts is handed off, a handed-off entry fans out
+// wider. After a stall the windows restart instead. The caller must hold claimMtx.
+func (blockProp *Reactor) measureProgress(entries []*proposalData, stalled bool) {
 	now := time.Now()
 	for _, prop := range entries {
 		if stalled {
@@ -120,9 +118,12 @@ func (blockProp *Reactor) handOffIdleTip(entries []*proposalData, stalled bool) 
 		count := prop.block.Count()
 		gained := int(count) - int(prop.windowCount)
 		prop.windowAt, prop.windowCount = now, count
+		if prop.block.IsComplete() {
+			continue
+		}
+		// a window that gains the floor, or every missing original, is not slow.
 		needed := int(countRemainingParts(int(prop.block.Total()), int(count)))
-		missing := len(prop.block.MissingOriginal().GetTrueIndices())
-		if gained >= progressFloor(needed, missing, first) || prop.block.IsComplete() {
+		if gained >= progressFloor(needed, first) || gained >= countSetParts(prop.block.MissingOriginal()) {
 			continue
 		}
 		if blockProp.tipHandoff.Load() && blockProp.isCurrentTip(prop) {
@@ -138,14 +139,12 @@ func (blockProp *Reactor) handOffIdleTip(entries []*proposalData, stalled bool) 
 }
 
 // progressFloor returns how many parts an entry must gain in a window: a sixteenth of the
-// parts it still needs, from RetryBacklogMin to twice that, or RetryBacklogMin in its first
-// window, at most the originals it misses.
-func progressFloor(needed, missing int, first bool) int {
-	floor := RetryBacklogMin
-	if !first {
-		floor = min(max(RetryBacklogMin, needed/16), 2*RetryBacklogMin)
+// parts it still needs, from RetryBacklogMin to twice that, or RetryBacklogMin at first.
+func progressFloor(needed int, first bool) int {
+	if first {
+		return RetryBacklogMin
 	}
-	return min(floor, missing)
+	return min(max(RetryBacklogMin, needed/16), 2*RetryBacklogMin)
 }
 
 // catchUpBehindTip makes the tip entry a catch-up entry that only the claim pass fetches
@@ -339,22 +338,22 @@ func (ec *entryClaims) accepted(peers []*PeerState) []*PeerState {
 	return accepted
 }
 
-// heldRate returns the peer's held rate up to windowMax, as its window and backlog read it.
-func (blockProp *Reactor) heldRate(peer *PeerState) int {
+// cappedRate returns the peer's held rate up to windowMax, as its window and backlog read it.
+func (blockProp *Reactor) cappedRate(peer *PeerState) int {
 	return min(peer.HeldRate(), blockProp.windowMax)
 }
 
 // window returns how many catch-up parts one peer may have outstanding at an entry: one
 // second of its held rate, clamped to the reactor's window bounds.
 func (blockProp *Reactor) window(peer *PeerState) int {
-	return max(blockProp.heldRate(peer), blockProp.windowMin)
+	return max(blockProp.cappedRate(peer), blockProp.windowMin)
 }
 
 // backlog returns the original parts asked of the peer and still missing at incomplete entries
 // above the committed height, and the most it may hold: RetryPeerBacklog of its held rate
 // capped at windowMax, so up to 2*windowMax, and at least RetryBacklogMin.
 func (blockProp *Reactor) backlog(peer *PeerState) (live, limit int) {
-	rate := blockProp.heldRate(peer)
+	rate := blockProp.cappedRate(peer)
 	limit = max(RetryBacklogMin, int(math.Ceil(RetryPeerBacklog.Seconds()*float64(rate))))
 	requests := peer.AllRequests()
 	asked := make(map[*proposalData]*bits.BitArray, len(requests))
@@ -483,10 +482,7 @@ func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll 
 			return
 		}
 	}
-	asked := bits.NewBitArray(parts.Size())
-	for _, index := range indices {
-		asked.SetIndex(index, true)
-	}
+	asked := bitsOf(parts.Size(), indices)
 	if !blockProp.askParts(ec, peer, asked) {
 		return
 	}
@@ -566,7 +562,7 @@ func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen m
 	now := time.Now()
 	askedBy := now.Add(-blockProp.requestTimeout)
 	idleBy := now.Add(-blockProp.catchupTimeout)
-	claimed := ec.singleClaimed(askedBy, now, blockProp.windowMax)
+	claimed := blockProp.singleClaimed(ec, askedBy, now)
 	for _, thief := range cands {
 		if len(claimed) == 0 {
 			return
@@ -576,7 +572,7 @@ func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen m
 			ec.claimantCount >= ec.maxClaimants {
 			continue
 		}
-		single := victimFor(claimed, thief.HeldRate(), idleBy, c.expired) // uncapped, unlike heldRate
+		single := victimFor(claimed, thief.HeldRate(), idleBy, c.expired) // uncapped, unlike cappedRate
 		if single == nil {
 			continue
 		}
@@ -587,14 +583,10 @@ func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen m
 		if n <= 0 {
 			continue
 		}
-		parts := bits.NewBitArray(single.Size())
-		for _, index := range indices[len(indices)-n:] {
-			parts.SetIndex(index, true)
-		}
-		if blockProp.askParts(ec, thief, parts) {
+		if blockProp.askParts(ec, thief, bitsOf(single.Size(), indices[len(indices)-n:])) {
 			stolen[thief] = true
 			ec.claimantCount++
-			claimed = ec.singleClaimed(askedBy, now, blockProp.windowMax)
+			claimed = blockProp.singleClaimed(ec, askedBy, now)
 		}
 	}
 }
@@ -609,7 +601,7 @@ type singleClaim struct {
 
 // singleClaimed returns the claims of the claimants last asked by askedBy that hold missing
 // parts no other peer was asked for: a younger ask has had no time to be served.
-func (ec *entryClaims) singleClaimed(askedBy, now time.Time, windowMax int) []singleClaim {
+func (blockProp *Reactor) singleClaimed(ec *entryClaims, askedBy, now time.Time) []singleClaim {
 	var claimed []singleClaim
 	for peer, c := range ec.claims {
 		if c.outstanding() == 0 || c.askedAt.After(askedBy) {
@@ -627,16 +619,15 @@ func (ec *entryClaims) singleClaimed(askedBy, now time.Time, windowMax int) []si
 				active = c.lastPartAt
 			}
 			claimed = append(claimed, singleClaim{parts: single, rate: peer.Rate(now),
-				held: min(peer.HeldRate(), windowMax), active: active})
+				held: blockProp.cappedRate(peer), active: active})
 		}
 	}
 	return claimed
 }
 
-// victimFor returns the parts, without those expired at the thief, of the claim a thief of
-// held rate thiefRate takes over, or nil. Of the claimants idle there since idleBy, or else
-// sending at under half that rate now and under a third of it held, the slowest now, then
-// the one holding the most.
+// victimFor returns the parts, less those expired at the thief, of the claim a thief of held
+// rate thiefRate takes over, or nil: the slowest claim idle since idleBy or well below that
+// rate, then the largest.
 func victimFor(claimed []singleClaim, thiefRate int, idleBy time.Time, expired *bits.BitArray) *bits.BitArray {
 	var (
 		best      *bits.BitArray
@@ -797,6 +788,15 @@ func (blockProp *Reactor) serveCommitted(height int64) {
 			blockProp.clearWants(&proptypes.RecoveryPart{Height: height, Round: round, Index: part.Index, Data: part.Bytes}, part.Proof)
 		}
 	}
+}
+
+// bitsOf returns a bit array of size with the indices set.
+func bitsOf(size int, indices []int) *bits.BitArray {
+	ba := bits.NewBitArray(size)
+	for _, index := range indices {
+		ba.SetIndex(index, true)
+	}
+	return ba
 }
 
 func shuffle[T any](slice []T) []T {

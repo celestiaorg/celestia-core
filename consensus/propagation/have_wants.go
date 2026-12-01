@@ -580,7 +580,8 @@ func (blockProp *Reactor) expireRequests(ps *PeerState, height int64, round int3
 		}
 	}
 	// nobody else waiting at a catch-up entry means the others are idle, not stalled.
-	othersIdle := catchup && !othersHold(credits, ps, height, round)
+	othersHeld := catchup && othersHold(credits, ps, height, round)
+	othersIdle := catchup && !othersHeld
 	if !otherDelivered && !othersIdle && now.Sub(c.clock) < 2*timeout {
 		return
 	}
@@ -595,7 +596,7 @@ func (blockProp *Reactor) expireRequests(ps *PeerState, height int64, round int3
 		ps.DecreaseConcurrentReqs(int64(len(cleared.GetTrueIndices())))
 	}
 	// not while another claimant holds a handed-off entry's parts, so none is asked thrice.
-	if !catchup || handedOff && !othersHold(credits, ps, height, round) {
+	if !catchup || handedOff && !othersHeld {
 		blockProp.requeueExpired(ps, height, round, cleared.Sub(prop.block.BitArray()))
 	}
 }

@@ -898,9 +898,8 @@ func (d *PeerState) LastCredit() time.Time {
 	return d.lastCreditAt
 }
 
-// Rate returns the requested parts per second the peer sends now: its parts in the last
-// second, or half those in the last two if more, so a trickler's gap reads 1, not 0; over the
-// time since the oldest if all rateSamples are that recent, so a burst counts at once.
+// Rate returns the requested parts per second the peer sends now, over the last one or two
+// seconds, so a trickler reads 1, not 0, and a burst counts at once.
 func (d *PeerState) Rate(now time.Time) int {
 	d.mtx.RLock()
 	defer d.mtx.RUnlock()
@@ -922,22 +921,27 @@ func (d *PeerState) Rate(now time.Time) int {
 	return max(second, (two+1)/2)
 }
 
-// HeldRate returns the parts per second the peer sends while serving us: its last rateSamples
-// credited parts over the time they kept it busy, however long ago, and at most its credits
-// since the last reset, which two catch-up claims of it expiring unserved in a row zero.
+// HeldRate returns the parts per second the peer sent while busy serving us, however long
+// ago. Two unserved catch-up claims in a row reset it.
 func (d *PeerState) HeldRate() int {
 	d.mtx.RLock()
 	defer d.mtx.RUnlock()
-	n := min(d.nCredits, rateSamples)
+	n, busy := d.busyLocked()
 	if n == 0 {
 		return 0
 	}
-	var busy time.Duration
+	// the parts of one read share a gap, so a burst reads no more than the parts it delivered.
+	return min(int(float64(n)/max(busy, time.Millisecond).Seconds()), d.nCredits)
+}
+
+// busyLocked returns how many credits the rate samples and the time they kept the peer busy.
+// The caller must hold mtx.
+func (d *PeerState) busyLocked() (n int, busy time.Duration) {
+	n = min(d.nCredits, rateSamples)
 	for _, c := range d.credits[:n] {
 		busy += c.busy
 	}
-	// the parts of one read share a gap, so a burst reads no more than the parts it delivered.
-	return min(int(float64(n)/max(busy, time.Millisecond).Seconds()), d.nCredits)
+	return n, busy
 }
 
 // ExpireClaim clears the requests at height and round unless they were refreshed after
@@ -1001,10 +1005,8 @@ func (d *PeerState) HasRequests(height int64, round int32) bool {
 	return rdata != nil && !rdata.requests.IsEmpty()
 }
 
-// ReceivedPart records a part the peer sent for any request, even an expired one. The
-// first copy of each part keeps its other requests outstanding, clears refused there and
-// counts toward its rate, busy from at the earliest, or, if we paused, for its mean busy
-// time. Requests cleared on expiry stay cleared.
+// ReceivedPart records a part the peer sent for any request, even an expired one. Its first
+// copy clears refused and is credited to the peer's rate, see creditLocked.
 func (d *PeerState) ReceivedPart(height int64, round int32, index uint32, from time.Time, paused bool) {
 	d.mtx.Lock()
 	defer d.mtx.Unlock()
@@ -1022,10 +1024,8 @@ func (d *PeerState) ReceivedPart(height int64, round int32, index uint32, from t
 	d.creditLocked(now, rdata.busySince, from, paused)
 }
 
-// creditLocked records a credited part at now, of an entry busy since askedAt, toward the
-// peer's rate, busy since the latest of askedAt, from and its last credit. If paused, our
-// pause hides its busy time, so it is busy for the mean of its samples, and adds none if
-// it has none. The caller must hold mtx.
+// creditLocked credits a part at now, busy since the latest of askedAt, from and the last
+// credit, or for the mean busy time if we paused. The caller must hold mtx.
 func (d *PeerState) creditLocked(now, askedAt, from time.Time, paused bool) {
 	since := d.lastCreditAt
 	if askedAt.After(since) {
@@ -1037,15 +1037,11 @@ func (d *PeerState) creditLocked(now, askedAt, from time.Time, paused bool) {
 	d.lastCreditAt, d.unserved = now, 0
 	busy := now.Sub(since)
 	if paused {
-		n := min(d.nCredits, rateSamples)
+		n, total := d.busyLocked()
 		if n == 0 {
 			return
 		}
-		busy = 0
-		for _, c := range d.credits[:n] {
-			busy += c.busy
-		}
-		busy /= time.Duration(n)
+		busy = total / time.Duration(n)
 	}
 	d.credits[d.nCredits%rateSamples] = credit{at: now, busy: busy}
 	d.nCredits++
