@@ -513,10 +513,12 @@ func queuedAt(reactor *Reactor, signer []byte, key types.TxKey) []uint64 {
 // in time: the request moves on, but peer keeps its slot for a late reply.
 func expireRequest(t *testing.T, reactor *Reactor, key types.TxKey, peer uint16) {
 	t.Helper()
-	reactor.requests.mtx.Lock()
-	require.Equal(t, peer, reactor.requests.requestsByTx[key])
-	delete(reactor.requests.requestsByTx, key)
-	reactor.requests.mtx.Unlock()
+	rq := reactor.requests
+	rq.mtx.Lock()
+	require.Equal(t, peer, rq.requestsByTx[key])
+	rq.requestsByPeer[peer][key].Stop()
+	rq.timeOut(key, peer)
+	rq.mtx.Unlock()
 	reactor.onRequestTimeout(key, peer)
 }
 

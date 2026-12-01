@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/fortytw2/leaktest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/cometbft/cometbft/types"
@@ -346,14 +347,17 @@ func TestRequestSchedulerClearAllRequestsFromKeepsOtherPeersRequest(t *testing.T
 		close(rerequested)
 	}))
 	<-rerequested
-	require.True(t, requests.Has(peerA, key)) // late-response slot
+	require.True(t, requests.Has(peerA, key)) // timed out, awaiting a late response
 
-	// the late-response slot is dropped but not returned for re-request
+	// the timed-out request is dropped but not returned for re-request
 	require.Empty(t, requests.ClearAllRequestsFrom(peerA))
 	require.False(t, requests.Has(peerA, key))
 	require.Equal(t, 0, requests.CountForPeer(peerA))
 	require.Equal(t, peerB, requests.ForTx(key))
 	require.True(t, requests.Has(peerB, key))
+	requests.mtx.Lock()
+	require.NotContains(t, requests.lateByPeer, peerA)
+	requests.mtx.Unlock()
 
 	// a request the peer still owns is cleared and returned
 	owned := newRequestScheduler(time.Minute, time.Minute)
@@ -363,4 +367,168 @@ func TestRequestSchedulerClearAllRequestsFromKeepsOtherPeersRequest(t *testing.T
 	require.Len(t, cleared, 1)
 	require.Contains(t, cleared, key)
 	require.Zero(t, owned.ForTx(key))
+}
+
+// timeOutAll adds a request to peer for each key and waits until all of them
+// timed out.
+func timeOutAll(t *testing.T, requests *requestScheduler, peer uint16, keys []types.TxKey) {
+	var wg sync.WaitGroup
+	wg.Add(len(keys))
+	for _, key := range keys {
+		require.True(t, requests.Add(key, peer, func(types.TxKey, uint16) { wg.Done() }))
+	}
+	wg.Wait()
+}
+
+func testKeys(prefix string, n int) []types.TxKey {
+	keys := make([]types.TxKey, n)
+	for i := range keys {
+		keys[i] = types.Tx(fmt.Sprintf("%s-%d", prefix, i)).Key()
+	}
+	return keys
+}
+
+// TestRequestSchedulerTimedOutRequestsFreeSlots checks that timed-out requests
+// don't count toward maxRequestsPerPeer while their late responses are still
+// accepted.
+func TestRequestSchedulerTimedOutRequestsFreeSlots(t *testing.T) {
+	requests := newRequestScheduler(time.Millisecond, time.Minute)
+	t.Cleanup(requests.Close)
+	var peerA, peerB uint16 = 1, 2
+
+	keys := testKeys("timed-out", maxRequestsPerPeer)
+	timeOutAll(t, requests, peerA, keys)
+	require.Zero(t, requests.CountForPeer(peerA))
+
+	// the peer can be asked for other txs, but not again for these
+	requests.mtx.Lock()
+	requests.responseTime = time.Minute
+	requests.mtx.Unlock()
+	require.True(t, requests.Add(types.Tx("new").Key(), peerA, nil))
+	require.Equal(t, 1, requests.CountForPeer(peerA))
+	require.False(t, requests.Add(keys[0], peerA, nil))
+
+	// a late response is still recognized and leaves a re-request in flight
+	require.True(t, requests.Add(keys[0], peerB, nil))
+	require.True(t, requests.Has(peerA, keys[0]))
+	require.True(t, requests.MarkReceived(peerA, keys[0]))
+	require.False(t, requests.Has(peerA, keys[0]))
+	require.False(t, requests.MarkReceived(peerA, keys[0]))
+	require.Equal(t, peerB, requests.ForTx(keys[0]))
+
+	// clearing the peer returns only its open request
+	cleared := requests.ClearAllRequestsFrom(peerA)
+	require.Len(t, cleared, 1)
+	require.Contains(t, cleared, types.Tx("new").Key())
+	require.False(t, requests.Has(peerA, keys[1]))
+}
+
+// TestRequestSchedulerTimeoutMarksLateBeforeCallback checks that when the
+// timeout callback runs, the slot is already free and the same peer can't be
+// asked for the tx again.
+func TestRequestSchedulerTimeoutMarksLateBeforeCallback(t *testing.T) {
+	requests := newRequestScheduler(time.Millisecond, time.Minute)
+	t.Cleanup(requests.Close)
+	var peerA uint16 = 1
+	key := types.Tx("tx").Key()
+
+	done := make(chan struct{})
+	require.True(t, requests.Add(key, peerA, func(cbKey types.TxKey, peer uint16) {
+		defer close(done)
+		assert.Zero(t, requests.CountForPeer(peer))
+		assert.True(t, requests.Has(peer, cbKey))
+		assert.False(t, requests.Add(cbKey, peer, nil))
+	}))
+	<-done
+}
+
+// TestRequestSchedulerLateRequestsBounded checks that at most
+// maxLateRequestsPerPeer timed-out requests are kept per peer.
+func TestRequestSchedulerLateRequestsBounded(t *testing.T) {
+	requests := newRequestScheduler(time.Millisecond, time.Minute)
+	t.Cleanup(requests.Close)
+	var peerA uint16 = 1
+
+	keys := testKeys("late", maxLateRequestsPerPeer+maxRequestsPerPeer)
+	for i := 0; i < len(keys); i += maxRequestsPerPeer {
+		timeOutAll(t, requests, peerA, keys[i:i+maxRequestsPerPeer])
+	}
+	requests.mtx.Lock()
+	require.Len(t, requests.lateByPeer[peerA], maxLateRequestsPerPeer)
+	requests.mtx.Unlock()
+	require.True(t, requests.Has(peerA, keys[0]))
+	require.False(t, requests.Has(peerA, keys[len(keys)-1]))
+}
+
+// TestRequestSchedulerLateRequestExpires checks that a timed-out request is
+// forgotten after the late response window.
+func TestRequestSchedulerLateRequestExpires(t *testing.T) {
+	requests := newRequestScheduler(time.Millisecond, 5*time.Millisecond)
+	t.Cleanup(requests.Close)
+	var peerA uint16 = 1
+	key := types.Tx("tx").Key()
+
+	timeOutAll(t, requests, peerA, []types.TxKey{key})
+	require.Eventually(t, func() bool { return !requests.Has(peerA, key) }, time.Second, time.Millisecond)
+	requests.mtx.Lock()
+	require.Empty(t, requests.lateByPeer)
+	requests.mtx.Unlock()
+	require.True(t, requests.Add(key, peerA, nil))
+}
+
+// TestRequestSchedulerConcurrentTimeouts races timeouts against every other
+// operation and checks the scheduler's maps stay consistent.
+func TestRequestSchedulerConcurrentTimeouts(t *testing.T) {
+	requests := newRequestScheduler(100*time.Microsecond, time.Millisecond)
+	t.Cleanup(requests.Close)
+
+	const peers = 4
+	keys := testKeys("race", 64)
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 2000; i++ {
+				key := keys[(i*7+w)%len(keys)]
+				peer := uint16(1 + (i+w)%peers)
+				switch (i + w) % 5 {
+				case 0, 1:
+					requests.Add(key, peer, func(k types.TxKey, _ uint16) {
+						requests.Add(k, peer%peers+1, nil)
+					})
+				case 2:
+					requests.MarkReceived(peer, key)
+				case 3:
+					requests.Remove(key, peer)
+				case 4:
+					if i%50 == 0 {
+						requests.ClearAllRequestsFrom(peer)
+					} else {
+						requests.Has(peer, key)
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	requests.mtx.Lock()
+	defer requests.mtx.Unlock()
+	for key, owner := range requests.requestsByTx {
+		require.Contains(t, requests.requestsByPeer[owner], key)
+	}
+	for peer, set := range requests.requestsByPeer {
+		require.NotEmpty(t, set)
+		require.LessOrEqual(t, len(set), maxRequestsPerPeer)
+		for key := range set {
+			require.Equal(t, peer, requests.requestsByTx[key])
+		}
+	}
+	for peer, set := range requests.lateByPeer {
+		require.NotEmpty(t, set)
+		for key := range set {
+			require.NotContains(t, requests.requestsByPeer[peer], key)
+		}
+	}
 }

@@ -7,25 +7,37 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
-const defaultGlobalRequestTimeout = 1 * time.Hour
+const (
+	// defaultLateResponseWindow is how long a timed-out request is remembered
+	// so a late response is still accepted. After seenEntryTTL the tx's seen
+	// entry is pruned, so the peer is no longer asked for it anyway.
+	defaultLateResponseWindow = seenEntryTTL
+
+	// maxLateRequestsPerPeer bounds the timed-out requests remembered per peer.
+	maxLateRequestsPerPeer = 10 * maxRequestsPerPeer
+)
 
 // requestScheduler tracks the lifecycle of outbound transaction requests.
 type requestScheduler struct {
 	mtx sync.Mutex
 
-	// responseTime is the time the scheduler
-	// waits for a response from a peer before
-	// invoking the callback
+	// responseTime is how long the scheduler waits for a response before
+	// the request times out and the callback is invoked.
 	responseTime time.Duration
 
-	// globalTimeout represents the longest duration
-	// to wait for any late response (after the reponseTime).
-	// After this period the request is garbage collected.
-	globalTimeout time.Duration
+	// lateResponseWindow is how long a timed-out request is kept in
+	// lateByPeer, waiting for a late response.
+	lateResponseWindow time.Duration
 
-	// requestsByPeer is a lookup table of requests by peer.
-	// Multiple tranasctions can be requested by a single peer at one
+	// requestsByPeer holds each peer's open requests, which count toward
+	// maxRequestsPerPeer. requestsByPeer[peer][key] exists iff
+	// requestsByTx[key] == peer.
 	requestsByPeer map[uint16]requestSet
+
+	// lateByPeer holds each peer's timed-out requests. They don't count
+	// toward maxRequestsPerPeer, but a late response to them is accepted and
+	// the peer is not asked for the same tx again while they are kept.
+	lateByPeer map[uint16]map[types.TxKey]struct{}
 
 	// requestsByTx is a lookup table for requested txs.
 	// There can only be one request per tx.
@@ -34,12 +46,13 @@ type requestScheduler struct {
 
 type requestSet map[types.TxKey]*time.Timer
 
-func newRequestScheduler(responseTime, globalTimeout time.Duration) *requestScheduler {
+func newRequestScheduler(responseTime, lateResponseWindow time.Duration) *requestScheduler {
 	return &requestScheduler{
-		responseTime:   responseTime,
-		globalTimeout:  globalTimeout,
-		requestsByPeer: make(map[uint16]requestSet),
-		requestsByTx:   make(map[types.TxKey]uint16),
+		responseTime:       responseTime,
+		lateResponseWindow: lateResponseWindow,
+		requestsByPeer:     make(map[uint16]requestSet),
+		lateByPeer:         make(map[uint16]map[types.TxKey]struct{}),
+		requestsByTx:       make(map[types.TxKey]uint16),
 	}
 }
 
@@ -51,6 +64,37 @@ func (r *requestScheduler) deletePeerRequest(peer uint16, key types.TxKey) {
 	if len(r.requestsByPeer[peer]) == 0 {
 		delete(r.requestsByPeer, peer)
 	}
+}
+
+// deleteLateRequest removes key from the peer's late set, dropping the set
+// once empty. Caller must hold r.mtx.
+func (r *requestScheduler) deleteLateRequest(peer uint16, key types.TxKey) {
+	delete(r.lateByPeer[peer], key)
+	if len(r.lateByPeer[peer]) == 0 {
+		delete(r.lateByPeer, peer)
+	}
+}
+
+// timeOut closes peer's open request for key, freeing its slot, and keeps it
+// in the late set unless that set is full. It returns whether the request was
+// still open and whether it was kept as late. Caller must hold r.mtx.
+func (r *requestScheduler) timeOut(key types.TxKey, peer uint16) (open, late bool) {
+	if r.requestsByTx[key] != peer {
+		return false, false
+	}
+	delete(r.requestsByTx, key)
+	r.deletePeerRequest(peer, key)
+	// With the late set full, no marker is kept: a late response is then
+	// dropped as unrequested, and the peer is still not asked again because
+	// the timeout callback drops it as a source for the tx.
+	if len(r.lateByPeer[peer]) >= maxLateRequestsPerPeer {
+		return true, false
+	}
+	if _, ok := r.lateByPeer[peer]; !ok {
+		r.lateByPeer[peer] = make(map[types.TxKey]struct{})
+	}
+	r.lateByPeer[peer][key] = struct{}{}
+	return true, true
 }
 
 func (r *requestScheduler) Add(key types.TxKey, peer uint16, onTimeout func(key types.TxKey, peer uint16)) bool {
@@ -66,44 +110,43 @@ func (r *requestScheduler) Add(key types.TxKey, peer uint16, onTimeout func(key 
 	}
 
 	// the per-peer limit is enforced here, under the lock, so concurrent
-	// requesters can't race a peer past it
+	// requesters can't race a peer past it. Only open requests count.
 	if len(r.requestsByPeer[peer]) >= maxRequestsPerPeer {
 		return false
 	}
 
-	// A timed-out request keeps its peer slot for late responses. Don't ask the
-	// same peer for the tx again until that slot is cleared.
-	if _, ok := r.requestsByPeer[peer][key]; ok {
+	// Don't ask a peer again for a tx it timed out on while its late response
+	// is still awaited.
+	if _, ok := r.lateByPeer[peer][key]; ok {
 		return false
 	}
 
 	timer := time.AfterFunc(r.responseTime, func() {
 		r.mtx.Lock()
-		// The request may have been fulfilled by another peer while this callback
-		// was waiting on the lock; if so, skip the timeout logic.
-		if r.requestsByTx[key] != peer {
-			r.mtx.Unlock()
+		// The request may have been fulfilled or cleared while this callback
+		// was waiting on the lock; if so, skip the timeout logic. The slot is
+		// freed and the late marker set in one step, so the callback below
+		// can't ask the same peer again.
+		open, late := r.timeOut(key, peer)
+		r.mtx.Unlock()
+		if !open {
 			return
 		}
-		delete(r.requestsByTx, key)
-		r.mtx.Unlock()
 
 		// trigger callback. Callback can `Add` the tx back to the scheduler
 		if onTimeout != nil {
 			onTimeout(key, peer)
 		}
 
-		// We set another timeout because the peer could still send
-		// a late response after the first timeout and it's important
-		// to recognize that it is a transaction in response to a
-		// request and not a new transaction being broadcasted to the entire
-		// network. This timer cannot be stopped and is used to ensure
-		// garbage collection.
-		time.AfterFunc(r.globalTimeout, func() {
-			r.mtx.Lock()
-			defer r.mtx.Unlock()
-			r.deletePeerRequest(peer, key)
-		})
+		// Forget the late marker after the window. This timer cannot be
+		// stopped; it is a no-op if the marker is already gone.
+		if late {
+			time.AfterFunc(r.lateResponseWindow, func() {
+				r.mtx.Lock()
+				defer r.mtx.Unlock()
+				r.deleteLateRequest(peer, key)
+			})
+		}
 	})
 	if _, ok := r.requestsByPeer[peer]; !ok {
 		r.requestsByPeer[peer] = requestSet{key: timer}
@@ -121,19 +164,20 @@ func (r *requestScheduler) ForTx(key types.TxKey) uint16 {
 	return r.requestsByTx[key]
 }
 
+// Has reports whether key was requested from peer, either still open or timed
+// out and awaiting a late response.
 func (r *requestScheduler) Has(peer uint16, key types.TxKey) bool {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
 
-	requestSet, ok := r.requestsByPeer[peer]
-	if !ok {
-		return false
+	if _, ok := r.requestsByPeer[peer][key]; ok {
+		return true
 	}
-	_, ok = requestSet[key]
+	_, ok := r.lateByPeer[peer][key]
 	return ok
 }
 
-// CountForPeer returns the number of active requests to a specific peer.
+// CountForPeer returns the number of open requests to a specific peer.
 func (r *requestScheduler) CountForPeer(peer uint16) int {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
@@ -141,28 +185,24 @@ func (r *requestScheduler) CountForPeer(peer uint16) int {
 	return len(r.requestsByPeer[peer])
 }
 
-// ClearAllRequestsFrom drops every request slot held by peer and returns the
-// requests that peer still owned. Slots kept only for late responses, whose tx
-// has since been re-requested from another peer, are dropped without touching
-// that peer's request and are not returned.
+// ClearAllRequestsFrom drops every request held by peer and returns its open
+// requests. Its timed-out requests, whose tx may have been re-requested from
+// another peer, are dropped without touching that peer's request.
 func (r *requestScheduler) ClearAllRequestsFrom(peer uint16) requestSet {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
 
+	delete(r.lateByPeer, peer)
 	requests, ok := r.requestsByPeer[peer]
 	if !ok {
 		return requestSet{}
 	}
-	owned := make(requestSet, len(requests))
 	for tx, timer := range requests {
 		timer.Stop()
-		if r.requestsByTx[tx] == peer {
-			delete(r.requestsByTx, tx)
-			owned[tx] = timer
-		}
+		delete(r.requestsByTx, tx)
 	}
 	delete(r.requestsByPeer, peer)
-	return owned
+	return requests
 }
 
 // Remove drops the request for key if it still belongs to peer. This prevents
@@ -183,28 +223,24 @@ func (r *requestScheduler) Remove(key types.TxKey, peer uint16) bool {
 	return true
 }
 
+// MarkReceived records peer's response for key and returns whether key was
+// requested from peer. A late response leaves any re-request of the tx to
+// another peer in flight.
 func (r *requestScheduler) MarkReceived(peer uint16, key types.TxKey) bool {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
 
-	if _, ok := r.requestsByPeer[peer]; !ok {
-		return false
-	}
-
 	if timer, ok := r.requestsByPeer[peer][key]; ok {
 		timer.Stop()
-	} else {
-		return false
-	}
-
-	delete(r.requestsByPeer[peer], key)
-	// A late response only clears the request if it still belongs to
-	// this peer; after a timeout the tx may have been re-requested from
-	// someone else, and that request is still in flight.
-	if r.requestsByTx[key] == peer {
+		r.deletePeerRequest(peer, key)
 		delete(r.requestsByTx, key)
+		return true
 	}
-	return true
+	if _, ok := r.lateByPeer[peer][key]; ok {
+		r.deleteLateRequest(peer, key)
+		return true
+	}
+	return false
 }
 
 // Close stops all timers and clears all requests.
