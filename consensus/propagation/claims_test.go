@@ -1958,3 +1958,44 @@ func TestUnservedStrikeOncePerAsk(t *testing.T) {
 	f.r.scan()
 	require.Zero(t, ps.HeldRate(), "a claim asked after it is a second")
 }
+
+// TestTakeOverVictimByRate asserts that a take-over needs the victim slow now and held: a
+// peer as fast as the thief whose current rate dips is spared, a formerly fast one that
+// trickles is not, and of two slow claimants the slower now is the victim, not the larger.
+func TestTakeOverVictimByRate(t *testing.T) {
+	t.Run("equal share, jittery rate", func(t *testing.T) {
+		f, victim, thief := takeOverFixture(t, 0, 0)
+		f.r.windowMax = 64 // above the held rates
+		setHeldRate(victim, 20, 1500*time.Millisecond)
+		setHeldRate(thief, 20, 1500*time.Millisecond)
+		require.Less(t, 2*victim.Rate(time.Now()), thief.HeldRate())
+		f.r.scan()
+		require.Empty(t, f.asked(1, f.height))
+	})
+	t.Run("formerly fast, trickling", func(t *testing.T) {
+		f, victim, thief := takeOverFixture(t, 0, 0)
+		f.r.windowMax = 64
+		now := time.Now()
+		setHeldRate(victim, 40, 3*time.Second)
+		creditAt(victim, now.Add(-3*time.Second), now.Add(-2*time.Second))
+		creditAt(victim, now.Add(-2*time.Second), now.Add(-time.Second))
+		setHeldRate(thief, 40, time.Second)
+		require.Less(t, 3*victim.HeldRate(), 40)
+		f.r.scan()
+		require.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7}, f.asked(1, f.height))
+	})
+	t.Run("slower, not larger", func(t *testing.T) {
+		f := newClaimFixture(t, 3, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+		large, small, thief := f.ps(0), f.ps(1), f.ps(2)
+		total := 2 * int(f.parts.Total())
+		large.AddRequests(f.height, 0, createBitArray(total, []int{0, 1, 2, 3, 4, 5}))
+		small.AddRequests(f.height, 0, createBitArray(total, []int{6, 7}))
+		f.age(0, f.height, 1500*time.Millisecond)
+		f.age(1, f.height, 1500*time.Millisecond)
+		setRate(large, 6)
+		setRate(small, 1)
+		setHeldRate(thief, 40, time.Second)
+		f.r.scan()
+		require.Equal(t, []int{6, 7}, f.asked(2, f.height))
+	})
+}
