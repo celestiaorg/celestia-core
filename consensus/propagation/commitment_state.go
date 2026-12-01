@@ -28,10 +28,12 @@ type proposalData struct {
 	// fetches because the network moved past it.
 	created time.Time
 	behind  bool
-	// handedOff marks a tip entry handed to the claim pass while idle, and from is the peer
-	// that sent the entry's compact block, if any.
+	// handedOff marks a tip entry the claim pass took over because it was idle, not behind.
 	handedOff bool
-	from      p2p.ID
+	// committed marks the entry AddCommitment named as the height's committed block.
+	committed bool
+	// from is the peer that sent the entry's compact block, if any.
+	from p2p.ID
 }
 
 // newProposalData returns an entry for cb whose parts are tracked in block.
@@ -168,9 +170,11 @@ func (p *ProposalCache) unfinishedHeights() []*proposalData {
 			continue
 		}
 
+		// a committed entry is the only one that matters at its height.
 		var prop *proposalData
 		for _, pd := range heightData {
-			if prop == nil || pd.compactBlock.Proposal.Round > prop.compactBlock.Proposal.Round {
+			if prop == nil || pd.committed && !prop.committed ||
+				pd.committed == prop.committed && pd.compactBlock.Proposal.Round > prop.compactBlock.Proposal.Round {
 				prop = pd
 			}
 		}
@@ -181,10 +185,13 @@ func (p *ProposalCache) unfinishedHeights() []*proposalData {
 		// Treat catchup proposals as "unfinished" even if all parts are present.
 		// This lets the consensus layer know it should skip delayed precommit when
 		// replaying cached proposals to catch up. A tip fetched as catch-up is not one.
-		if prop.catchup && !prop.behind {
+		if prop.catchup && !prop.behind && !prop.handedOff {
 			data = append(data, prop)
 		} else {
 			check = append(check, prop)
+		}
+		if prop.committed {
+			continue
 		}
 		// a commit can be for an older round than the newest proposal we hold.
 		for _, pd := range heightData {

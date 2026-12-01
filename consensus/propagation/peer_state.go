@@ -76,6 +76,9 @@ type PeerState struct {
 	// rounds for cached), one byte per part, and is not pruned on commit.
 	servedParts  map[int64]map[int32]*servedParts
 	storedServed map[int64]*servedParts
+	// serveMtx serializes the partServers of this peer, so two cannot both see an
+	// empty send queue and queue the same part. Take it before mtx.
+	serveMtx sync.Mutex
 
 	logger log.Logger
 
@@ -262,16 +265,15 @@ func (d *PeerState) GetRemainingRequests(height int64, round int32) int {
 	return d.remainingRequests[height][round]
 }
 
+// DecreaseConcurrentReqs lowers the concurrent request count by sub, to zero at least. It
+// may run concurrently with other updates of the count.
 func (d *PeerState) DecreaseConcurrentReqs(sub int64) {
-	concurrentReqs := d.concurrentReqs.Load()
-	if concurrentReqs == 0 {
-		return
+	for {
+		current := d.concurrentReqs.Load()
+		if current == 0 || d.concurrentReqs.CompareAndSwap(current, max(current-sub, 0)) {
+			return
+		}
 	}
-	if concurrentReqs < sub {
-		d.concurrentReqs.Store(0)
-		return
-	}
-	d.concurrentReqs.Store(d.concurrentReqs.Load() - sub)
 }
 
 // AddHaves sets the haves for a given height and round.

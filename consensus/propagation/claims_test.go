@@ -10,6 +10,7 @@ import (
 
 	proptypes "github.com/cometbft/cometbft/consensus/propagation/types"
 	"github.com/cometbft/cometbft/libs/bits"
+	cmtrand "github.com/cometbft/cometbft/libs/rand"
 	propproto "github.com/cometbft/cometbft/proto/tendermint/propagation"
 	"github.com/cometbft/cometbft/state"
 	"github.com/cometbft/cometbft/types"
@@ -1603,4 +1604,269 @@ func TestSlowQueueDoesNotStallSinglePart(t *testing.T) {
 		require.Equal(t, 1, scans(f, slow, fast, next))
 		require.True(t, entry(f, next).block.IsComplete())
 	})
+}
+
+// TestCommittedRoundAloneUnfinished asserts that once a round is committed, an incomplete
+// catch-up entry for another round at that height is no longer unfinished.
+func TestCommittedRoundAloneUnfinished(t *testing.T) {
+	f := newClaimFixture(t, 0, 4)
+	psh := f.parts.Header()
+	f.r.AddCommitment(f.height, 1, &psh)
+	entries := f.r.sortedUnfinished()
+	require.Len(t, entries, 1)
+	require.Equal(t, int32(1), entries[0].compactBlock.Proposal.Round)
+}
+
+// TestRequeueExpiredSurvivesDeletedRound asserts that requeueing expired parts does not
+// panic when an announcer's round is deleted meanwhile, as by a prune.
+func TestRequeueExpiredSurvivesDeletedRound(t *testing.T) {
+	r, peers, cb, total := newTipFixture(t, 2)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	expired, announcer := r.getPeer(peers[0].ID()), r.getPeer(peers[1].ID())
+	parts := createBitArray(total, []int{0, 1, 2})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20000; i++ {
+			announcer.AddHaves(h, round, parts)
+			announcer.DeleteRound(h, round)
+		}
+	}()
+	require.NotPanics(t, func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				r.requeueExpired(expired, h, round, parts)
+				for len(announcer.receivedHaves) > 0 {
+					<-announcer.receivedHaves
+				}
+			}
+		}
+	})
+}
+
+// newRoundsFixture is a claim fixture whose round 0 entry is a never served catch-up entry
+// of 100 parts, as for a cached compact block, with the fixture's block as round 1.
+func newRoundsFixture(t *testing.T) *claimFixture {
+	f := newClaimFixture(t, 2, 4)
+	f.r.claimants = 1
+	addCatchupEntry(f.r, f.height, 0, types.PartSetHeader{Total: 100, Hash: cmtrand.Bytes(32)})
+	f.r.retryWants()
+	n, _ := f.claimants(f.height)
+	require.Equal(t, 1, n, "round 0 has its claimant")
+	return f
+}
+
+// roundWants returns how many wants were sent for round.
+func (f *claimFixture) roundWants(round int32) int {
+	n := 0
+	for _, rp := range f.peers {
+		for _, want := range rp.sentWantMsgs() {
+			if want.Round == round {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// fillRound delivers every part asked at round until its entry completes.
+func (f *claimFixture) fillRound(t *testing.T, entry *proposalData, round int32) {
+	require.Eventually(t, func() bool {
+		for i, rp := range f.peers {
+			reqs, ok := f.ps(i).OutstandingRequests(f.height, round)
+			if !ok {
+				continue
+			}
+			for _, index := range reqs.GetTrueIndices() {
+				part := f.parts.GetPart(index)
+				f.r.handleRecoveryPart(rp.ID(), &proptypes.RecoveryPart{Height: f.height, Round: round, Index: part.Index, Data: part.Bytes, Proof: &part.Proof})
+			}
+		}
+		f.r.retryWants()
+		return entry.block.IsComplete()
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// TestOtherRoundDoesNotHoldClaims asserts that a round with unclaimed parts does not keep
+// another round of its height from gaining claimants, and that once a round is committed
+// no other round of its height is asked for.
+func TestOtherRoundDoesNotHoldClaims(t *testing.T) {
+	t.Run("uncommitted", func(t *testing.T) {
+		f := newRoundsFixture(t)
+		entry := addCatchupEntry(f.r, f.height, 1, f.parts.Header())
+		f.r.retryWants()
+		require.Positive(t, f.roundWants(1), "round 1 gains a claimant on the first pass")
+		f.fillRound(t, entry, 1)
+	})
+	t.Run("committed", func(t *testing.T) {
+		f := newRoundsFixture(t)
+		before := f.roundWants(0)
+		psh := f.parts.Header()
+		f.r.AddCommitment(f.height, 1, &psh)
+		f.r.retryWants()
+		require.Positive(t, f.roundWants(1), "round 1 gains a claimant on the first pass")
+		f.fillRound(t, tipEntry(f.r, f.height, 1), 1)
+		f.r.scan()
+		require.Equal(t, before, f.roundWants(0), "no want goes to round 0 after the commitment")
+	})
+}
+
+// TestHandedOffTipRequeuesExpiredClaim reproduces a withheld proposal: the idle tip's
+// hand-off claim goes to a silent peer, then another peer announces every part. The
+// silent claim expires at the tip timeout, its parts are asked of the announcer, and the
+// block completes.
+func TestHandedOffTipRequeuesExpiredClaim(t *testing.T) {
+	r, peers, cb, parts := newTipFixtureParts(t, 1)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	silent := r.getPeer(peers[0].ID())
+	setTipProgress(r, h, round, r.requestTimeout)
+	r.scan()
+	claimed, ok := silent.OutstandingRequests(h, round)
+	require.True(t, ok)
+	require.NotEmpty(t, claimed.GetTrueIndices(), "the hand-off claim goes to the silent peer")
+	claimed = claimed.Copy()
+
+	rp := addRecordingPeer(t, r, 0)
+	announcer := r.getPeer(rp.ID())
+	announcer.SetConsensusPeerState(&MockPeerStateEditor{height: h})
+	t.Cleanup(announcer.cancel)
+	go r.requestFromPeer(announcer)
+	deliver := func() {
+		reqs, ok := announcer.OutstandingRequests(h, round)
+		if !ok {
+			return
+		}
+		for _, index := range reqs.GetTrueIndices() {
+			part := parts.GetPart(index)
+			r.handleRecoveryPart(rp.ID(), &proptypes.RecoveryPart{Height: h, Round: round, Index: part.Index, Data: part.Bytes, Proof: &part.Proof})
+		}
+	}
+	all := &proptypes.HaveParts{Height: h, Round: round}
+	for i := 0; i < int(parts.Total()); i++ {
+		all.Parts = append(all.Parts, proptypes.PartMetaData{Index: uint32(i), Hash: cb.PartsHashes[i]})
+	}
+	r.handleHaves(rp.ID(), all)
+	time.Sleep(100 * time.Millisecond)
+	for _, index := range claimed.GetTrueIndices() {
+		require.False(t, askedIndex(rp, index), "part %d is held by the silent claim", index)
+	}
+
+	// the announcer serves the rest, so the silent claim expires at the tip timeout.
+	deliver()
+	ageRequests(silent, h, round, r.requestTimeout)
+	r.scan()
+	require.Eventually(t, func() bool {
+		for _, index := range claimed.GetTrueIndices() {
+			if !askedIndex(rp, index) {
+				return false
+			}
+		}
+		return true
+	}, time.Second, 5*time.Millisecond, "the expired claim is asked of the announcer")
+
+	entry := tipEntry(r, h, round)
+	require.Eventually(t, func() bool {
+		deliver()
+		if silent.HasRequests(h, round) {
+			ageRequests(silent, h, round, r.requestTimeout)
+		}
+		r.scan()
+		return entry.block.IsComplete()
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
+// TestRefusedPeerAskedOnceOthersExpired asserts that a peer refused at an entry is a
+// candidate again once every other peer there expired, and that the scan then asks it.
+func TestRefusedPeerAskedOnceOthersExpired(t *testing.T) {
+	t.Run("candidates", func(t *testing.T) {
+		f := newClaimFixture(t, 2, 4)
+		refused, other := f.ps(0), f.ps(1)
+		expired := createBitArray(2*int(f.parts.Total()), []int{0})
+		ec := &entryClaims{height: f.height, claims: map[*PeerState]claim{
+			refused: {refused: true, expired: expired},
+			other:   {expired: expired},
+		}}
+		require.Contains(t, ec.candidates(f.r.getPeers()), refused, "the other peer expired")
+		ec.claims[other] = claim{}
+		require.NotContains(t, ec.candidates(f.r.getPeers()), refused, "the other peer is fresh")
+	})
+	t.Run("scan", func(t *testing.T) {
+		f := newClaimFixture(t, 2, 4)
+		f.r.retryWants()
+		next := f.height + 1
+		addCatchupEntry(f.r, next, 0, f.parts.Header())
+		f.age(0, f.height, 2*CatchupRequestTimeout)
+		f.age(1, f.height, 3*CatchupRequestTimeout/2)
+		// peer 0 serves a higher entry, peer 1 delivers nothing.
+		busy := f.ps(0)
+		busy.AddRequests(next, 0, createBitArray(int(f.parts.Total())*2, []int{0}))
+		busy.ReceivedPart(next, 0, 0, time.Time{})
+		f.r.scan()
+		require.True(t, busy.Claim(f.height, 0).refused)
+		require.NotEmpty(t, f.asked(0, f.height), "the refused peer is asked once the other expired")
+	})
+}
+
+// TestRefillSkipsTipAndEmptiedClaim asserts that a part event at a tip entry does not wait
+// for the claim lock, and that a refill sends nothing to a peer whose requests expired
+// while it waited for the lock.
+func TestRefillSkipsTipAndEmptiedClaim(t *testing.T) {
+	t.Run("tip", func(t *testing.T) {
+		r, peers, cb, total := newTipFixture(t, 1)
+		h, round := cb.Proposal.Height, cb.Proposal.Round
+		ps := r.getPeer(peers[0].ID())
+		ps.AddRequests(h, round, createBitArray(total, []int{0, 1}))
+		r.claimMtx.Lock()
+		defer r.claimMtx.Unlock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.refill(ps, h, round)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("a tip part event waited for the claim lock")
+		}
+	})
+	t.Run("emptied claim", func(t *testing.T) {
+		f := newClaimFixture(t, 1, 4)
+		ps := f.ps(0)
+		ps.AddRequests(f.height, 0, createBitArray(2*int(f.parts.Total()), []int{0}))
+		f.r.claimMtx.Lock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			f.r.refill(ps, f.height, 0)
+		}()
+		time.Sleep(100 * time.Millisecond) // the refill waits for the claim lock
+		f.age(0, f.height, 3*CatchupRequestTimeout)
+		require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false))
+		f.r.claimMtx.Unlock()
+		<-done
+		require.Zero(t, f.peers[0].sentWants(), "a peer with no request left is no claimant")
+	})
+}
+
+// TestPartEventAfterRequestCleared asserts that a part event reaches the peer's request
+// loop only once the part's request is cleared, so a refill counts it as arrived.
+func TestPartEventAfterRequestCleared(t *testing.T) {
+	f := newClaimFixture(t, 1, 4)
+	f.r.retryWants()
+	ps := f.ps(0)
+	ps.mtx.RLock() // holds back the request clearing, not the reads before it
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.deliver(0, 0)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	events := len(ps.receivedParts)
+	ps.mtx.RUnlock()
+	<-done
+	require.Zero(t, events, "no part event before the request is cleared")
+	require.Len(t, ps.receivedParts, 1)
 }

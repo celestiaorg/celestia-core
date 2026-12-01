@@ -135,24 +135,30 @@ func (blockProp *Reactor) catchUpBehindTip(entries []*proposalData, peers []*Pee
 	}
 }
 
-// behind reports whether the node is behind at the tip entry prop: a peer is two heights
-// above it, or one height above and prop is incomplete for requestTimeout. One height
-// alone is every validator but the first to commit.
+// behind reports whether the node is behind at the tip entry prop: enough peers, at least
+// two of several and a third, are two heights above it, or one height above and prop is
+// incomplete for requestTimeout. Peer heights are unverified, so one peer is not enough.
 func (blockProp *Reactor) behind(prop *proposalData, peers []*PeerState, now time.Time) bool {
+	if len(peers) == 0 {
+		return false
+	}
 	height := prop.compactBlock.Proposal.Height
-	next := false
+	one, two := 0, 0
 	for _, peer := range peers {
 		peerHeight := peer.consensusPeerState.GetHeight()
 		if peerHeight >= height+2 {
-			return true
+			two++
 		}
-		next = next || peerHeight == height+1
+		if peerHeight >= height+1 {
+			one++
+		}
 	}
-	return next && now.Sub(prop.created) >= blockProp.requestTimeout
+	need := max(min(2, len(peers)), (len(peers)+2)/3)
+	return two >= need || one >= need && now.Sub(prop.created) >= blockProp.requestTimeout
 }
 
 // catchUpTip makes prop, if still the current tip entry, a catch-up entry, marked behind
-// if behind.
+// if behind, else handed off.
 func (blockProp *Reactor) catchUpTip(prop *proposalData, behind bool) {
 	blockProp.pmtx.Lock()
 	tip := blockProp.isCurrentTipLocked(prop)
@@ -240,19 +246,22 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 }
 
 // candidates returns the peers at or above the entry's height, without the ones refused
-// there unless all are, existing claimants first, then the others by held rate, fastest first.
+// there while another is fresh: asked, or with nothing expired. Existing claimants come
+// first, then the others by held rate, fastest first.
 func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 	var eligible, accepted []*PeerState
+	fresh := false
 	for _, peer := range shuffle(append([]*PeerState(nil), peers...)) {
 		if peer.consensusPeerState.GetHeight() < ec.height {
 			continue
 		}
 		eligible = append(eligible, peer)
-		if !ec.claims[peer].refused {
+		if c := ec.claims[peer]; !c.refused {
 			accepted = append(accepted, peer)
+			fresh = fresh || c.outstanding() > 0 || c.expired.IsEmpty()
 		}
 	}
-	if len(accepted) == 0 {
+	if !fresh {
 		accepted = eligible
 	}
 	rates := make(map[*PeerState]int, len(accepted))
@@ -315,29 +324,33 @@ func (blockProp *Reactor) backlog(peer *PeerState) (live, limit int) {
 }
 
 // claimPass asks peers for the unclaimed parts of the catch-up entries, in order. An entry
-// gains claimants only while no lower entry has unclaimed parts. Only entries for which
-// send reports true are asked. A non-nil stolen enables take-overs, once per thief.
+// gains claimants only while no entry at a lower height has unclaimed parts; another round
+// of its height does not hold it. Only entries for which send reports true are asked.
+// A non-nil stolen enables take-overs, once per thief.
 func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState, send func(*proposalData) bool, stolen map[*PeerState]bool) {
-	lowerUnclaimed := false
+	lower, here, cur := false, false, int64(-1)
 	for _, prop := range entries {
 		ec := blockProp.loadClaims(prop, peers)
 		if ec == nil {
 			continue
 		}
+		if ec.height != cur {
+			lower, here, cur = lower || here, false, ec.height
+		}
 		if send(prop) {
 			cands := ec.candidates(peers)
 			expiredAll := ec.expiredAtAll(cands)
 			for _, peer := range cands {
-				blockProp.claimFor(ec, peer, expiredAll, !lowerUnclaimed, false)
+				blockProp.claimFor(ec, peer, expiredAll, !lower, false)
 			}
-			if ec.claimantCount == 0 && !lowerUnclaimed {
+			if ec.claimantCount == 0 && !lower {
 				blockProp.claimFloor(ec, cands, expiredAll)
 			}
 			if stolen != nil && ec.unclaimed.IsEmpty() {
 				blockProp.takeOver(ec, cands, stolen)
 			}
 		}
-		lowerUnclaimed = lowerUnclaimed || !ec.unclaimed.IsEmpty()
+		here = here || !ec.unclaimed.IsEmpty()
 	}
 }
 
@@ -466,8 +479,9 @@ func (blockProp *Reactor) askParts(ec *entryClaims, peer *PeerState, parts *bits
 func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 	blockProp.pmtx.Lock()
 	prop := blockProp.proposals[height][round]
+	catchup := prop != nil && prop.catchup
 	blockProp.pmtx.Unlock()
-	if prop == nil {
+	if !catchup {
 		return
 	}
 	c := peer.Claim(height, round)
@@ -480,8 +494,8 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 	if ec == nil {
 		return
 	}
-	// the peer may have been removed since its part arrived.
-	if _, ok := ec.claims[peer]; !ok {
+	// the peer may have been removed, refused or left with no request since its part arrived.
+	if c := ec.claims[peer]; c.refused || c.outstanding() == 0 {
 		return
 	}
 	blockProp.claimFor(ec, peer, ec.expiredAtAll(ec.candidates(blockProp.getPeers())), true, false)
@@ -589,6 +603,7 @@ func (blockProp *Reactor) addBlock(height int64, round int32, parts *types.PartS
 		return
 	default:
 		entry.compactBlock, entry.catchup, entry.behind, entry.forwarded = prop.compactBlock, prop.catchup, prop.behind, prop.forwarded
+		entry.handedOff, entry.committed, entry.from = prop.handedOff, prop.committed, prop.from
 	}
 	blockProp.proposals[height][round] = entry
 
@@ -617,7 +632,9 @@ func (blockProp *Reactor) AddCommitment(height int64, round int32, psh *types.Pa
 		if existingPSH.Total == psh.Total && bytes.Equal(existingPSH.Hash, psh.Hash) {
 			// a proposal we hold only partly may be committed after we moved on to a later round.
 			// Its parts may still be arriving, so the scan, not an immediate retry, re-requests it.
-			if existing := blockProp.proposals[height][round]; !existing.catchup && !existing.block.IsComplete() {
+			existing := blockProp.proposals[height][round]
+			existing.committed = true
+			if !existing.catchup && !existing.block.IsComplete() {
 				existing.catchup = true
 			}
 			return
@@ -636,7 +653,7 @@ func (blockProp *Reactor) AddCommitment(height int64, round int32, psh *types.Pa
 	// built only now: an entry that already holds this part set needs none.
 	combinedSet := proptypes.NewCombinedPartSetFromOriginal(types.NewPartSetFromHeader(*psh, types.BlockPartSizeBytes), true)
 	entry := newProposalData(&proptypes.CompactBlock{Proposal: types.Proposal{Height: height, Round: round}}, combinedSet)
-	entry.catchup = true
+	entry.catchup, entry.committed = true, true
 	blockProp.proposals[height][round] = entry
 
 	// increment the local copies of the height and round

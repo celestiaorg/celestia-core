@@ -472,6 +472,7 @@ func TestHandleCachedCompactBlockRejectsConflictBeforeForwarding(t *testing.T) {
 	reactors, leakedSwitches := createTestReactors(1, p2pCfg, false, "")
 	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0]
+	n1.tipHandoff.Store(false) // a slow run would hand the idle tip A to the claim pass
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() {
@@ -860,8 +861,9 @@ func TestRecoveryPartReadsNoStore(t *testing.T) {
 
 func testCommit(block *types.Block, ps *types.PartSet) *types.Commit {
 	return &types.Commit{
-		Height:  block.Height,
-		BlockID: types.BlockID{Hash: block.Hash(), PartSetHeader: ps.Header()},
+		Height:     block.Height,
+		BlockID:    types.BlockID{Hash: block.Hash(), PartSetHeader: ps.Header()},
+		Signatures: []types.CommitSig{types.NewCommitSigAbsent()},
 	}
 }
 
