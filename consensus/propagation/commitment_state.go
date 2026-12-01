@@ -23,16 +23,22 @@ type proposalData struct {
 	// the entry was created; the scan reads and writes them under claimMtx.
 	partCount    uint32
 	lastProgress time.Time
+	// created is when the entry was added; behind marks a tip entry the claim pass alone
+	// fetches because the network moved past it.
+	created time.Time
+	behind  bool
 }
 
 // newProposalData returns an entry for cb whose parts are tracked in block.
 func newProposalData(cb *proptypes.CompactBlock, block *proptypes.CombinedPartSet) *proposalData {
+	now := time.Now()
 	return &proposalData{
 		compactBlock: cb,
 		block:        block,
 		maxRequests:  bits.NewBitArray(int(block.Total())),
 		partCount:    block.Count(),
-		lastProgress: time.Now(),
+		lastProgress: now,
+		created:      now,
 	}
 }
 
@@ -160,8 +166,8 @@ func (p *ProposalCache) unfinishedHeights() []*proposalData {
 
 		// Treat catchup proposals as "unfinished" even if all parts are present.
 		// This lets the consensus layer know it should skip delayed precommit when
-		// replaying cached proposals to catch up.
-		if prop.catchup {
+		// replaying cached proposals to catch up. A tip fetched as catch-up is not one.
+		if prop.catchup && !prop.behind {
 			data = append(data, prop)
 		} else {
 			check = append(check, prop)
@@ -203,6 +209,15 @@ func (p *ProposalCache) safeRelevant(height int64, round int32) bool {
 	p.pmtx.Lock()
 	defer p.pmtx.Unlock()
 	return p.relevant(height, round)
+}
+
+// requestsHaves reports whether haves at height and round are requested: the entry is
+// relevant and not one the claim pass alone fetches.
+func (p *ProposalCache) requestsHaves(height int64, round int32) bool {
+	p.pmtx.Lock()
+	defer p.pmtx.Unlock()
+	prop := p.proposals[height][round]
+	return p.relevant(height, round) && (prop == nil || !prop.behind)
 }
 
 // isCatchup reports whether the entry at height and round is a catch-up entry.

@@ -10,11 +10,89 @@ import (
 	"github.com/cometbft/cometbft/libs/bits"
 )
 
+// setPeerHeights reports every peer of r at height.
+func setPeerHeights(r *Reactor, height int64) {
+	for _, ps := range r.getPeers() {
+		ps.SetConsensusPeerState(&MockPeerStateEditor{height: height})
+	}
+}
+
+// setCreated moves the creation of the entry at height and round back by d.
+func setCreated(r *Reactor, height int64, round int32, d time.Duration) {
+	r.claimMtx.Lock()
+	defer r.claimMtx.Unlock()
+	r.proposals[height][round].created = time.Now().Add(-d)
+}
+
 // tipEntry returns the entry at height and round.
 func tipEntry(r *Reactor, height int64, round int32) *proposalData {
 	r.pmtx.Lock()
 	defer r.pmtx.Unlock()
 	return r.proposals[height][round]
+}
+
+// TestBehindTipBecomesCatchup asserts that the tip entry is fetched as a catch-up entry once
+// a peer is two heights ahead, or one height ahead with the entry incomplete for the
+// request timeout, and never at the true tip or for a cached proposal two heights ahead.
+func TestBehindTipBecomesCatchup(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		ahead  int64 // height of one peer above the entry's, the others at it
+		cached bool  // a peer sent a proposal two heights ahead
+		age    time.Duration
+		want   bool
+	}{
+		{name: "true tip", ahead: 0, age: time.Hour, want: false},
+		{name: "peer at h+1, fresh entry", ahead: 1, age: 0, want: false},
+		{name: "peer at h+1, entry incomplete for the timeout", ahead: 1, age: RequestTimeout, want: true},
+		{name: "peer at h+2", ahead: 2, age: 0, want: true},
+		{name: "cached proposal at h+2", cached: true, age: 0, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, peers, cb, _ := newTipFixture(t, 3)
+			h, round := cb.Proposal.Height, cb.Proposal.Round
+			r.getPeer(peers[0].ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + tc.ahead})
+			if tc.cached {
+				require.True(t, r.getPeer(peers[1].ID()).StoreUnverifiedProposal(newTestCompactBlock(h+2, 0)))
+			}
+			setCreated(r, h, round, tc.age)
+			entry := tipEntry(r, h, round)
+			require.Equal(t, tc.want, r.behind(entry, r.getPeers(), time.Now()))
+			r.scan()
+			r.pmtx.Lock()
+			catchup, behind := entry.catchup, entry.behind
+			r.pmtx.Unlock()
+			require.Equal(t, tc.want, catchup)
+			require.Equal(t, tc.want, behind)
+		})
+	}
+}
+
+// TestBehindTipLeavesCatchingUpOnceComplete asserts that a tip fetched as catch-up counts
+// as catching up only while incomplete, completed by its parts or by consensus adding the
+// block: peers must not turn off the precommit delay.
+func TestBehindTipLeavesCatchingUpOnceComplete(t *testing.T) {
+	for _, added := range []bool{false, true} {
+		r, peers, cb, parts := newTipFixtureParts(t, 2)
+		h, round := cb.Proposal.Height, cb.Proposal.Round
+		r.getPeer(peers[0].ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 2})
+		r.scan()
+		entry := tipEntry(r, h, round)
+		r.pmtx.Lock()
+		require.True(t, entry.catchup && entry.behind)
+		r.pmtx.Unlock()
+		require.True(t, r.IsCatchingUp(), "an incomplete entry")
+		if added {
+			r.AddBlock(h, round, parts)
+		} else {
+			for i := 0; i < int(parts.Total()); i++ {
+				_, err := entry.block.AddOriginalPart(parts.GetPart(i))
+				require.NoError(t, err)
+			}
+		}
+		require.True(t, tipEntry(r, h, round).block.IsComplete())
+		require.False(t, r.IsCatchingUp())
+	}
 }
 
 // parityHave announces the first parity part of cb.
@@ -34,6 +112,53 @@ func askedIndex(rp *recordingPeer, index int) bool {
 		}
 	}
 	return false
+}
+
+// TestBehindTipHavesRecordedNotRequested asserts that a have at an entry the node is behind
+// on is recorded, for gossip, but sends no want, from a new have or one queued before, while
+// at an idle tip handed to the claim pass a have still sends one.
+func TestBehindTipHavesRecordedNotRequested(t *testing.T) {
+	for _, behind := range []bool{true, false} {
+		r, peers, cb, _ := newTipFixture(t, 3)
+		h, round := cb.Proposal.Height, cb.Proposal.Round
+		announcer := r.getPeer(peers[1].ID())
+		editor := &MockPeerStateEditor{height: h}
+		announcer.SetConsensusPeerState(editor)
+		if behind {
+			r.getPeer(peers[0].ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 2})
+		} else {
+			setTipProgress(r, h, round, time.Hour)
+			editor.height = h - 1 // never a claimant, so its request budget stays free
+		}
+		r.scan()
+		entry := tipEntry(r, h, round)
+		r.pmtx.Lock()
+		require.True(t, entry.catchup)
+		require.Equal(t, behind, entry.behind)
+		r.pmtx.Unlock()
+
+		have, index := parityHave(cb)
+		r.handleHaves(peers[1].ID(), have)
+		haves, _ := announcer.GetHaves(h, round)
+		require.True(t, haves.GetIndex(index), "the have is recorded")
+		require.Contains(t, editor.blockParts, BlockPartCall{Height: h, Round: round, Index: index})
+		t.Cleanup(announcer.cancel)
+		if !behind {
+			require.Len(t, announcer.receivedHaves, 1)
+			go r.requestFromPeer(announcer)
+			require.Eventually(t, func() bool { return askedIndex(peers[1], index) }, time.Second, 5*time.Millisecond,
+				"a handed-off tip keeps the have path")
+			continue
+		}
+		require.Empty(t, announcer.receivedHaves, "a have at a behind entry is not queued")
+
+		// a have queued before the entry was marked behind sends no want either.
+		announcer.receivedHaves <- request{height: h, round: round, index: uint32(index)}
+		go r.requestFromPeer(announcer)
+		announcer.RequestsReady()
+		time.Sleep(200 * time.Millisecond)
+		require.False(t, askedIndex(peers[1], index), "a queued have at a behind entry sends no want")
+	}
 }
 
 // TestHavesSkipParityOfPeerAbove asserts that a parity part is not asked of a peer above the
@@ -59,9 +184,107 @@ func TestHavesSkipParityOfPeerAbove(t *testing.T) {
 	require.Eventually(t, func() bool { return askedIndex(peers[1], index) }, time.Second, 5*time.Millisecond)
 }
 
+// TestBehindTipNoReaskStorm reproduces a re-ask storm: 3 of 7 announcers hold the tip requests
+// at a pause, the network moves 2 heights on, and on resume parts trickle in, each peer silent
+// 1.2 s every other round. Tip expiry re-asks each round; as catch-up, each part once at most.
+func TestBehindTipNoReaskStorm(t *testing.T) {
+	r, peers, cb, parts := newTipFixtureParts(t, 7)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	// 1.2 s of silence must stay within catch-up's timeout however slow the scan is to start.
+	r.catchupTimeout = 5 * time.Second
+	states := make([]*PeerState, len(peers))
+	for i, rp := range peers {
+		states[i] = r.getPeer(rp.ID())
+		t.Cleanup(states[i].cancel)
+		go r.requestFromPeer(states[i])
+	}
+	originals := len(cb.PartsHashes) / 2
+	all := &proptypes.HaveParts{Height: h, Round: round}
+	for i := 0; i < originals; i++ {
+		all.Parts = append(all.Parts, proptypes.PartMetaData{Index: uint32(i), Hash: cb.PartsHashes[i]})
+	}
+	settle := func() {
+		prev := -1
+		require.Eventually(t, func() bool {
+			n := 0
+			for _, rp := range peers {
+				n += rp.sentWants()
+			}
+			stable := n == prev
+			prev = n
+			return stable
+		}, 2*time.Second, 50*time.Millisecond)
+	}
+	for _, rp := range peers {
+		r.handleHaves(rp.ID(), all)
+		settle()
+	}
+	outstanding := 0
+	for _, ps := range states {
+		if reqs, ok := ps.OutstandingRequests(h, round); ok {
+			outstanding += len(reqs.GetTrueIndices())
+		}
+	}
+	require.Equal(t, originals, outstanding, "the tip asks for each part once")
+
+	// copies returns the most peers asked for one original part.
+	copies := func() (most int) {
+		for i := 0; i < originals; i++ {
+			n := 0
+			for _, rp := range peers {
+				if askedIndex(rp, i) {
+					n++
+				}
+			}
+			most = max(most, n)
+		}
+		return most
+	}
+
+	before := make([]int, len(peers))
+	for i, rp := range peers {
+		before[i] = rp.sentWants()
+	}
+	setPeerHeights(r, h+2) // paused: the network commits two heights
+	for _, ps := range states {
+		if _, ok := ps.OutstandingRequests(h, round); ok {
+			ageRequests(ps, h, round, 20*time.Second)
+		}
+	}
+	r.scan()
+	settle()
+	for step := 0; step < 8; step++ {
+		for i, ps := range states {
+			reqs, ok := ps.OutstandingRequests(h, round)
+			if !ok {
+				continue
+			}
+			if indices := reqs.GetTrueIndices(); (i+step)%2 == 0 && len(indices) > 0 {
+				part := parts.GetPart(indices[0])
+				r.handleRecoveryPart(peers[i].ID(), &proptypes.RecoveryPart{Height: h, Round: round,
+					Index: part.Index, Data: part.Bytes, Proof: &part.Proof})
+			}
+		}
+		// the others are silent for 1.2 s at the scan, past the tip timeout, within catch-up's.
+		for i, ps := range states {
+			if _, ok := ps.OutstandingRequests(h, round); ok && (i+step)%2 != 0 {
+				ageRequests(ps, h, round, 1200*time.Millisecond)
+			}
+		}
+		r.scan()
+		settle()
+	}
+	require.LessOrEqual(t, copies(), 2, "each part is asked again at most once after the pause")
+	for i, rp := range peers {
+		for _, want := range rp.sentWantMsgs()[before[i]:] {
+			require.True(t, want.Prove, "after the pause only the claim pass asks")
+		}
+	}
+}
+
 // TestStalledScanSkipsExpiry reproduces a resume after SIGSTOP, with 20 s old tip requests:
-// the first scan expires nothing, so no have asks again, and the next one expires them. A
-// scan after a short gap expires at once.
+// the first scan expires nothing, so no have asks again; once peers are two heights ahead
+// only the claim pass fetches the entry. A scan after a short gap still expires.
 func TestStalledScanSkipsExpiry(t *testing.T) {
 	for _, stalled := range []bool{true, false} {
 		r, peers, cb, total := newTipFixture(t, 2)
@@ -87,9 +310,21 @@ func TestStalledScanSkipsExpiry(t *testing.T) {
 		require.Empty(t, announcer.receivedHaves)
 		require.Zero(t, peers[0].sentWants()+peers[1].sentWants())
 
+		setPeerHeights(r, h+2)
 		r.scan()
-		reqs, _ = holder.OutstandingRequests(h, round)
-		require.True(t, reqs.IsEmpty(), "the stalled requests expire a scan later")
+		entry := tipEntry(r, h, round)
+		r.pmtx.Lock()
+		require.True(t, entry.behind)
+		r.pmtx.Unlock()
+		require.Empty(t, announcer.receivedHaves)
+		require.Empty(t, holder.receivedHaves)
+		wants := append(peers[0].sentWantMsgs(), peers[1].sentWantMsgs()...)
+		require.NotEmpty(t, wants)
+		for _, want := range wants {
+			require.True(t, want.Prove, "only the claim pass asks")
+		}
+		reqs, _ = announcer.OutstandingRequests(h, round)
+		require.Subset(t, reqs.GetTrueIndices(), []int{0, 1, 2}, "the stalled requests expire a scan later")
 	}
 }
 

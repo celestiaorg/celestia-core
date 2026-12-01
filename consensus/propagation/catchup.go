@@ -42,6 +42,8 @@ func (blockProp *Reactor) scan() {
 	defer func() { blockProp.lastScan.Store(time.Now().UnixNano()) }()
 	entries := blockProp.sortedUnfinished()
 	peers := blockProp.getPeers()
+	// before expiry, so a behind tip's expired requests are not asked of other announcers.
+	blockProp.catchUpBehindTip(entries, peers)
 	// after a stall, such as a paused process, expiry waits a scan: the heights and parts
 	// peers sent meanwhile are not read yet.
 	if !blockProp.stalled() {
@@ -100,16 +102,47 @@ func (blockProp *Reactor) handOffIdleTip(entries []*proposalData, peers []*PeerS
 		if outstanding > 0 {
 			continue
 		}
-		blockProp.catchUpTip(prop)
+		blockProp.catchUpTip(prop, false)
 	}
 }
 
-// catchUpTip makes prop, if still the current tip entry, a catch-up entry.
-func (blockProp *Reactor) catchUpTip(prop *proposalData) {
+// catchUpBehindTip makes the tip entry a catch-up entry that only the claim pass fetches
+// once the node is behind: tip requests ask every announcer again each second.
+func (blockProp *Reactor) catchUpBehindTip(entries []*proposalData, peers []*PeerState) {
+	now := time.Now()
+	for _, prop := range entries {
+		if !blockProp.isCurrentTip(prop) || prop.block.IsComplete() {
+			continue
+		}
+		if blockProp.behind(prop, peers, now) {
+			blockProp.catchUpTip(prop, true)
+		}
+	}
+}
+
+// behind reports whether the node is behind at the tip entry prop: a peer is two heights
+// above it, or one height above and prop is incomplete for requestTimeout. One height
+// alone is every validator but the first to commit.
+func (blockProp *Reactor) behind(prop *proposalData, peers []*PeerState, now time.Time) bool {
+	height := prop.compactBlock.Proposal.Height
+	next := false
+	for _, peer := range peers {
+		peerHeight := peer.consensusPeerState.GetHeight()
+		if peerHeight >= height+2 {
+			return true
+		}
+		next = next || peerHeight == height+1
+	}
+	return next && now.Sub(prop.created) >= blockProp.requestTimeout
+}
+
+// catchUpTip makes prop, if still the current tip entry, a catch-up entry, marked behind
+// if behind.
+func (blockProp *Reactor) catchUpTip(prop *proposalData, behind bool) {
 	blockProp.pmtx.Lock()
 	tip := blockProp.isCurrentTipLocked(prop)
 	if tip {
-		prop.catchup = true
+		prop.catchup, prop.behind = true, behind
 	}
 	blockProp.pmtx.Unlock()
 	if !tip {
@@ -375,7 +408,7 @@ func (blockProp *Reactor) addBlock(height int64, round int32, parts *types.PartS
 	case prop.block.IsComplete():
 		return
 	default:
-		entry.compactBlock, entry.catchup, entry.forwarded = prop.compactBlock, prop.catchup, prop.forwarded
+		entry.compactBlock, entry.catchup, entry.behind, entry.forwarded = prop.compactBlock, prop.catchup, prop.behind, prop.forwarded
 	}
 	blockProp.proposals[height][round] = entry
 
