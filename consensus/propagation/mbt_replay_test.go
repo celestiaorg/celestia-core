@@ -373,7 +373,6 @@ func newMBTDriver(t *testing.T, m *mbtFixtures, tr *itfTrace, mode mbtMode) *mbt
 		observe: d.observe,
 	})
 	d.r = d.f.r
-	d.r.ticker.Stop() // retries are driven by retryWants steps
 	require.Len(t, d.f.peers, 2)
 	for i, name := range []string{"p1", "p2"} {
 		d.peers[name] = d.f.peers[i]

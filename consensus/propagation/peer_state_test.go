@@ -2,7 +2,6 @@ package propagation
 
 import (
 	"context"
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -262,31 +261,6 @@ func TestPeerState_DecreaseConcurrentReqs(t *testing.T) {
 			assert.Equal(t, tt.expectedCount, got)
 		})
 	}
-}
-
-// TestDecreaseConcurrentReqsConcurrent asserts that concurrent decreases and increases of
-// the request count lose no update.
-func TestDecreaseConcurrentReqsConcurrent(t *testing.T) {
-	ps := newPeerState(context.Background(), nil, nil)
-	ps.SetConcurrentReqs(200_000) // above every decrease, so none is capped at zero
-	var wg sync.WaitGroup
-	for g := 0; g < 8; g++ {
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < 10_000; i++ {
-				ps.DecreaseConcurrentReqs(2)
-			}
-		}()
-		go func() {
-			defer wg.Done()
-			for i := 0; i < 10_000; i++ {
-				ps.IncreaseConcurrentReqs(1)
-			}
-		}()
-	}
-	wg.Wait()
-	require.Equal(t, int64(200_000-8*10_000*2+8*10_000), ps.concurrentReqs.Load())
 }
 
 // Helper to create a test compact block

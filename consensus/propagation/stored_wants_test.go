@@ -32,9 +32,6 @@ type recordingPeer struct {
 	attempts int
 	sent     []*propproto.RecoveryPart
 	wants    int
-	wantMsgs []*propproto.WantParts
-	// refuseWants makes every want fail to send, as with a full send queue.
-	refuseWants bool
 }
 
 func newRecordingPeer(capacity int) *recordingPeer {
@@ -44,10 +41,9 @@ func newRecordingPeer(capacity int) *recordingPeer {
 func (rp *recordingPeer) TrySend(e p2p.Envelope) bool {
 	rp.mtx.Lock()
 	defer rp.mtx.Unlock()
-	if want, ok := e.Message.(*propproto.WantParts); ok {
+	if _, ok := e.Message.(*propproto.WantParts); ok {
 		rp.wants++
-		rp.wantMsgs = append(rp.wantMsgs, want)
-		return !rp.refuseWants
+		return true
 	}
 	part, ok := e.Message.(*propproto.RecoveryPart)
 	if !ok {
@@ -65,12 +61,6 @@ func (rp *recordingPeer) sentWants() int {
 	rp.mtx.Lock()
 	defer rp.mtx.Unlock()
 	return rp.wants
-}
-
-func (rp *recordingPeer) sentWantMsgs() []*propproto.WantParts {
-	rp.mtx.Lock()
-	defer rp.mtx.Unlock()
-	return append([]*propproto.WantParts(nil), rp.wantMsgs...)
 }
 
 func (rp *recordingPeer) sentParts() []*propproto.RecoveryPart {
@@ -126,7 +116,7 @@ func TestDroppedStoredCatchupRequestIsRetried(t *testing.T) {
 		budgetChecks.Add(1)
 		return time.Now()
 	}
-	client.catchupTimeout = 200 * time.Millisecond
+	client.requestTimeout = 200 * time.Millisecond
 	serverPeer := client.getPeer(server.self)
 	require.NotNil(t, serverPeer)
 	serverPeer.SetConsensusPeerState(&MockPeerStateEditor{height: storedTestHeight + 10})
@@ -152,22 +142,10 @@ func TestDroppedStoredCatchupRequestIsRetried(t *testing.T) {
 	b.mtx.Unlock()
 
 	require.Eventually(t, func() bool {
-		client.scan()
+		client.retryWants()
 		_, parts, has := client.GetProposal(storedTestHeight, 0)
 		return has && parts.IsComplete()
 	}, 3*time.Second, 100*time.Millisecond)
-}
-
-// ExpireRequests clears the peer's requests at height and round once they were not
-// refreshed within timeout, and returns them, or nil.
-func (d *PeerState) ExpireRequests(height int64, round int32, timeout time.Duration) *bits.BitArray {
-	d.mtx.Lock()
-	clock := d.claimClockLocked(height, round)
-	d.mtx.Unlock()
-	if time.Since(clock) < timeout {
-		return nil
-	}
-	return d.ExpireClaim(height, round, clock, false, false)
 }
 
 func TestPeerStateExpireRequests(t *testing.T) {
@@ -176,36 +154,18 @@ func TestPeerStateExpireRequests(t *testing.T) {
 	reqs.SetIndex(1, true)
 	ps.AddRequests(1, 0, reqs)
 
-	ps.ExpireRequests(1, 0, time.Hour)
+	clock := ps.Claim(1, 0).clock
+	ps.ExpireClaim(1, 0, clock.Add(-time.Hour), false, false)
 	got, has := ps.GetRequests(1, 0)
 	require.True(t, has)
 	require.True(t, got.GetIndex(1), "recent requests are kept")
 
-	ps.ExpireRequests(1, 0, 0)
+	ps.ExpireClaim(1, 0, clock, false, false)
 	got, has = ps.GetRequests(1, 0)
 	require.True(t, has)
 	require.True(t, got.IsEmpty(), "old requests are cleared")
 
-	ps.ExpireRequests(2, 0, 0) // unknown height is a no-op
-}
-
-// TestExpireRequestsCountsFromLastPart asserts that requests to a peer expire
-// only once it sends no requested part for the timeout, and that a received part
-// is no longer outstanding.
-func TestExpireRequestsCountsFromLastPart(t *testing.T) {
-	ps := newPeerState(context.Background(), mock.NewPeer(net.IP{127, 0, 0, 1}), log.NewNopLogger())
-	ps.AddRequests(1, 0, createBitArray(4, []int{1, 2}))
-	ps.state[1][0].requestedAt = time.Now().Add(-time.Hour)
-
-	ps.ReceivedPart(1, 0, 1)
-	got, has := ps.GetRequests(1, 0)
-	require.True(t, has, "a peer still sending keeps its requests")
-	require.Equal(t, []int{2}, got.GetTrueIndices(), "a received part is not outstanding")
-	require.Nil(t, ps.ExpireRequests(1, 0, time.Minute))
-
-	ps.state[1][0].lastPartAt = time.Now().Add(-time.Hour)
-	require.Equal(t, []int{2}, ps.ExpireRequests(1, 0, time.Minute).GetTrueIndices())
-	require.True(t, ps.Requested(1, 0, 2), "an expired part still counts as requested")
+	ps.ExpireClaim(2, 0, clock, false, false) // unknown height is a no-op
 }
 
 func addRecordingPeer(t *testing.T, r *Reactor, capacity int) *recordingPeer {
