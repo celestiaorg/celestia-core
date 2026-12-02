@@ -29,6 +29,9 @@ func TestMarshalJSON(t *testing.T) {
 				},
 			},
 		},
+		Cosigners: []TxSigner{
+			{Address: []byte("cosigner"), Sequence: 3},
+		},
 	}
 	b, err = json.Marshal(&r1)
 	assert.Nil(t, err)
