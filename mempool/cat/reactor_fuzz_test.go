@@ -100,9 +100,11 @@ func FuzzReactorReceive(f *testing.F) {
 		require.Zero(t, h.pool.seenTracker.Len())
 		h.r.requests.mtx.Lock()
 		byTx, byPeer := len(h.r.requests.requestsByTx), len(h.r.requests.requestsByPeer)
+		late := len(h.r.requests.lateByPeer)
 		h.r.requests.mtx.Unlock()
 		require.Zero(t, byTx)
 		require.Zero(t, byPeer)
+		require.Zero(t, late)
 	})
 }
 
@@ -445,13 +447,17 @@ func (h *catFuzzHarness) step(in *fzInput) {
 	h.checkSent()
 }
 
-// timeout replicates the request scheduler's response timer firing.
+// timeout replicates the request scheduler's timers firing: the response
+// timer of an open request, or the expiry of a timed-out one.
 func (h *catFuzzHarness) timeout(i int, b byte) {
 	pid := h.peerID(i)
 	rq := h.r.requests
 	rq.mtx.Lock()
-	keys := make([]cmttypes.TxKey, 0, len(rq.requestsByPeer[pid]))
+	keys := make([]cmttypes.TxKey, 0, len(rq.requestsByPeer[pid])+len(rq.lateByPeer[pid]))
 	for k := range rq.requestsByPeer[pid] {
+		keys = append(keys, k)
+	}
+	for k := range rq.lateByPeer[pid] {
 		keys = append(keys, k)
 	}
 	sort.Slice(keys, func(a, c int) bool { return bytes.Compare(keys[a][:], keys[c][:]) < 0 })
@@ -460,17 +466,15 @@ func (h *catFuzzHarness) timeout(i int, b byte) {
 		return
 	}
 	key := keys[int(b)%len(keys)]
-	if rq.requestsByTx[key] != pid {
-		if b&0x80 != 0 { // late-response slot garbage-collected
-			rq.requestsByPeer[pid][key].Stop()
-			rq.deletePeerRequest(pid, key)
+	if _, late := rq.lateByPeer[pid][key]; late {
+		if b&0x80 != 0 { // late-response marker garbage-collected
+			rq.deleteLateRequest(pid, key)
 		}
 		rq.mtx.Unlock()
 		return
 	}
-	delete(rq.requestsByTx, key)
 	rq.mtx.Unlock()
-	h.r.onRequestTimeout(key, pid)
+	expireRequest(h.t, h.r, key, pid)
 }
 
 // checkSent validates every message the reactor sent during the last op.
@@ -560,6 +564,20 @@ func (h *catFuzzHarness) checkRequests(active func(uint16) bool) {
 	for key, owner := range rq.requestsByTx {
 		_, ok := rq.requestsByPeer[owner][key]
 		require.True(t, ok, "request owner has no slot")
+	}
+	for pid, set := range rq.requestsByPeer {
+		for key := range set {
+			require.Equal(t, pid, rq.requestsByTx[key], "open request not owned by its peer")
+		}
+	}
+	for pid, set := range rq.lateByPeer {
+		require.True(t, active(pid), "late requests held for inactive peer %d", pid)
+		require.NotEmpty(t, set)
+		require.LessOrEqual(t, len(set), maxLateRequestsPerPeer)
+		for key := range set {
+			_, open := rq.requestsByPeer[pid][key]
+			require.False(t, open, "request both open and late")
+		}
 	}
 }
 
