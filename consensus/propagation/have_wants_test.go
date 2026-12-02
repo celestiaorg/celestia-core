@@ -203,7 +203,7 @@ func TestHandleWantsTracksOnlyCachedRounds(t *testing.T) {
 
 	// n1 has committed height 1 and moved on to height 2.
 	prop, ps, block, _ := createTestProposal(t, sm, pv, 1, 0, 2, 1000)
-	n1.store.SaveBlock(block, ps, testCommit(block, ps))
+	n1.store.SaveBlock(block, ps, &types.Commit{Height: 1})
 	n1.pmtx.Lock()
 	n1.height = 2
 	n1.pmtx.Unlock()

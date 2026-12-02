@@ -102,7 +102,7 @@ func loadFuzzFixtures(tb testing.TB) *fuzzFixtures {
 		stored.ProposerAddress = fx.pub.Address()
 		storedParts, err := stored.MakePartSet(cmttypes.BlockPartSizeBytes)
 		require.NoError(tb, err)
-		fx.store.SaveBlock(stored, storedParts, testCommit(stored, storedParts))
+		fx.store.SaveBlock(stored, storedParts, &cmttypes.Commit{Height: fuzzStoredHeight})
 		fx.stored = storedParts
 
 		a := deterministicTxs(5, 30_000, 50_000, 70_000, 40_000, 60_000)
