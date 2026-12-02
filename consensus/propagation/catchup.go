@@ -458,17 +458,18 @@ func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll 
 	c := ec.claims[peer]
 	outstanding, window := c.outstanding(), blockProp.window(peer)
 	joined := ec.joined(c)
-	// a peer holding only requests from before the hand-off joins without waiting on them.
+	// a peer holding only requests from before the hand-off joins without waiting on them,
+	// and is asked nothing unless it joins, so the claimants stay bounded.
 	joins := !joined && newClaimant && ec.claimantCount < ec.maxClaimants
 	switch {
 	case joins:
-	case !joined && outstanding == 0:
+	case !joined:
 		return
 	case outstanding > window/2:
 		return
 	}
 	parts := ec.unclaimed
-	if ec.fanOut && (joined || joins) {
+	if ec.fanOut {
 		parts = ec.missing
 		if c.requests != nil {
 			parts = parts.Sub(c.requests)
