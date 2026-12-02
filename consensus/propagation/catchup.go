@@ -97,6 +97,14 @@ func (blockProp *Reactor) isCurrentTipLocked(prop *proposalData) bool {
 		height == blockProp.height && round == blockProp.round
 }
 
+// tipOrHandedOffLocked reports whether prop is the entry at the current height and round,
+// a tip or a handed-off tip. The caller must hold pmtx.
+func (blockProp *Reactor) tipOrHandedOffLocked(prop *proposalData) bool {
+	height, round := prop.compactBlock.Proposal.Height, prop.compactBlock.Proposal.Round
+	return blockProp.proposals[height][round] == prop && (!prop.catchup || prop.handedOff) &&
+		height == blockProp.height && round == blockProp.round
+}
+
 // measureProgress judges each entry's progress over windows of requestTimeout, the first from
 // its first want. A tip that gains too few parts is handed off, a handed-off entry fans out
 // wider. After a stall the windows restart instead. The caller must hold claimMtx.
@@ -148,12 +156,16 @@ func progressFloor(needed int, first bool) int {
 	return min(max(RetryBacklogMin, needed/16), 2*RetryBacklogMin)
 }
 
-// catchUpBehindTip makes the tip entry a catch-up entry that only the claim pass fetches
-// once the node is behind: tip requests ask every announcer again each second.
+// catchUpBehindTip makes the tip entry, handed off or not, a catch-up entry that only the
+// claim pass fetches once the node is behind: tip requests ask every announcer again each
+// second, and a handed-off tip fans out.
 func (blockProp *Reactor) catchUpBehindTip(entries []*proposalData, peers []*PeerState) {
 	now := time.Now()
 	for _, prop := range entries {
-		if !blockProp.isCurrentTip(prop) || prop.block.IsComplete() {
+		blockProp.pmtx.Lock()
+		tip := blockProp.tipOrHandedOffLocked(prop)
+		blockProp.pmtx.Unlock()
+		if !tip || prop.block.IsComplete() {
 			continue
 		}
 		if blockProp.behind(prop, peers, now) {
@@ -191,13 +203,15 @@ func (blockProp *Reactor) behind(prop *proposalData, peers []*PeerState, now tim
 }
 
 // catchUpTip makes prop, if still the current tip entry, a catch-up entry, marked behind
-// if behind, else handed off.
+// if behind, else handed off. A handed-off tip found behind stops fanning out.
 func (blockProp *Reactor) catchUpTip(prop *proposalData, behind bool) {
 	blockProp.pmtx.Lock()
-	tip := blockProp.isCurrentTipLocked(prop)
+	tip := blockProp.isCurrentTipLocked(prop) || behind && blockProp.tipOrHandedOffLocked(prop)
 	if tip {
 		prop.catchup, prop.behind, prop.handedOff = true, behind, !behind
-		if !behind {
+		if behind {
+			prop.handedAt, prop.widen = time.Time{}, 0
+		} else {
 			prop.handedAt = time.Now()
 		}
 	}

@@ -2371,6 +2371,44 @@ func TestHandOffWidenBoundedByClaimants(t *testing.T) {
 	}
 }
 
+// TestHandedOffTipFoundBehindStopsFanOut asserts that a handed-off tip the network moved
+// past becomes a behind entry: it no longer fans out, and a slow window does not widen it.
+func TestHandedOffTipFoundBehindStopsFanOut(t *testing.T) {
+	r, peers, cb, _, _ := handOffFixture(t, true)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	r.claimants = 3
+	r.scan()
+	require.True(t, handedOff(r, cb))
+	setTipProgress(r, h, round, r.requestTimeout)
+	r.scan()
+	entry := tipEntry(r, h, round)
+	r.pmtx.Lock()
+	require.Equal(t, 1, entry.widen, "a slow window widens the hand-off")
+	r.pmtx.Unlock()
+
+	for _, rp := range peers[:2] { // two of three, see behind
+		r.getPeer(rp.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 1})
+	}
+	setCreated(r, h, round, r.requestTimeout)
+	r.scan()
+	r.pmtx.Lock()
+	require.True(t, entry.behind)
+	require.False(t, entry.handedOff)
+	require.Zero(t, entry.widen)
+	r.pmtx.Unlock()
+	r.claimMtx.Lock()
+	ec := r.loadClaims(entry, r.getPeers())
+	r.claimMtx.Unlock()
+	require.NotNil(t, ec)
+	require.False(t, ec.fanOut)
+
+	setTipProgress(r, h, round, r.requestTimeout)
+	r.scan()
+	r.pmtx.Lock()
+	require.Zero(t, entry.widen, "a behind entry does not widen")
+	r.pmtx.Unlock()
+}
+
 // TestDroppedPushAsksSenderAndFastest asserts that a cached compact block of one part, whose
 // sender's push was dropped, is asked of its sender, though slowest, and the fastest peer.
 func TestDroppedPushAsksSenderAndFastest(t *testing.T) {
