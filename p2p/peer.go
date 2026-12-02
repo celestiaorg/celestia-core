@@ -511,9 +511,14 @@ func createMConnection(
 		onPeerError(p, r, "p2p")
 	}
 
+	peerDescs := make([]*cmtconn.ChannelDescriptor, len(chDescs))
+	for i, d := range chDescs {
+		peerDescs[i] = d.ForPeer(string(p.ID()))
+	}
+
 	return cmtconn.NewMConnectionWithConfig(
 		conn,
-		chDescs,
+		peerDescs,
 		onReceive,
 		onError,
 		config,
