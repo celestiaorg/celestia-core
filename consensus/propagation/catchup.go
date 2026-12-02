@@ -356,7 +356,9 @@ func (blockProp *Reactor) askParts(ec *entryClaims, peer *PeerState, parts *bits
 		blockProp.Logger.Error("failed to send want part", "peer", peer.peer.ID(), "height", ec.height, "round", ec.round)
 		return false
 	}
-	schema.WriteCatchupRequest(blockProp.traceClient, ec.height, ec.round, parts.String(), string(peer.peer.ID()))
+	if blockProp.traceClient.IsCollecting(schema.CatchupRequestsTable) {
+		schema.WriteCatchupRequest(blockProp.traceClient, ec.height, ec.round, parts.String(), string(peer.peer.ID()))
+	}
 	c := ec.claims[peer]
 	if c.requests == nil {
 		c.requests = parts.Copy()
