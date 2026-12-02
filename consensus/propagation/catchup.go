@@ -140,7 +140,7 @@ func (blockProp *Reactor) measureProgress(entries []*proposalData, stalled bool)
 			continue
 		}
 		blockProp.pmtx.Lock()
-		if prop.handedOff && RetryHandOffPeers+prop.widen < retryClaimants {
+		if prop.handedOff && RetryHandOffPeers+prop.widen < retryClaimants() {
 			prop.widen++
 		}
 		blockProp.pmtx.Unlock()
@@ -273,13 +273,13 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 	current := blockProp.proposals[height][round] == prop && prop.catchup
 	atHeight := height == blockProp.height
 	handedOff, handedAt, behind, from := prop.handedOff, prop.handedAt, prop.behind, prop.from
-	maxFanOut := min(RetryHandOffPeers+prop.widen, retryClaimants)
+	maxFanOut := min(RetryHandOffPeers+prop.widen, retryClaimants())
 	blockProp.pmtx.Unlock()
 	if !current {
 		return nil
 	}
 	ec := &entryClaims{prop: prop, height: height, round: round, claims: make(map[*PeerState]claim, len(peers)),
-		maxClaimants: retryClaimants}
+		maxClaimants: retryClaimants()}
 	var sender *PeerState
 	for _, peer := range peers {
 		c := peer.Claim(height, round)
@@ -369,13 +369,13 @@ func (ec *entryClaims) accepted(peers []*PeerState) []*PeerState {
 
 // cappedRate returns the peer's held rate up to retryWindowMax, as its window and backlog read it.
 func (blockProp *Reactor) cappedRate(peer *PeerState) int {
-	return min(peer.HeldRate(), retryWindowMax)
+	return min(peer.HeldRate(), retryWindowMax())
 }
 
 // window returns how many catch-up parts one peer may have outstanding at an entry: one
 // second of its held rate, clamped to the reactor's window bounds.
 func (blockProp *Reactor) window(peer *PeerState) int {
-	return max(blockProp.cappedRate(peer), retryWindowMin)
+	return max(blockProp.cappedRate(peer), retryWindowMin())
 }
 
 // backlog returns the original parts asked of the peer and still missing at incomplete entries
@@ -603,7 +603,7 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen map[*PeerState]bool) {
 	now := time.Now()
 	askedBy := now.Add(-blockProp.requestTimeout)
-	idleBy := now.Add(-catchupTimeout)
+	idleBy := now.Add(-catchupTimeout())
 	claimed := blockProp.singleClaimed(ec, askedBy, now)
 	for _, thief := range cands {
 		if len(claimed) == 0 {

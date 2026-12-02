@@ -387,7 +387,7 @@ func newCopyFixture(t *testing.T, peers int) *copyFixture {
 	x := f.ps(0)
 	x.AddRequests(f.height, 0, createBitArray(int(parts.Total())*2, []int{0, 1}))
 	require.Equal(t, []int{0, 1}, f.outstanding(0))
-	ageRequests(x, f.height, 0, 2*catchupTimeout)
+	ageRequests(x, f.height, 0, 2*catchupTimeout())
 	return f
 }
 
@@ -449,7 +449,7 @@ func TestRequestedCopyHoldsClaim(t *testing.T) {
 func TestRepeatedCopyDoesNotHoldClaim(t *testing.T) {
 	f := newCopyFixture(t, 2)
 	f.deliver(0, 0, false)
-	ageRequests(f.ps(0), f.height, 0, 2*catchupTimeout)
+	ageRequests(f.ps(0), f.height, 0, 2*catchupTimeout())
 	f.deliver(0, 0, false)
 	f.r.scan()
 	require.Empty(t, f.outstanding(0))
