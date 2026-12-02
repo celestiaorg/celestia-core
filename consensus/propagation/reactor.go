@@ -73,6 +73,14 @@ const (
 	CatchupRequestTimeout = 2 * time.Second
 )
 
+// The catch-up timeout, window and claimants the reactor uses; tests override them via
+// export_test.go.
+var (
+	catchupTimeout = CatchupRequestTimeout
+	retryWindow    = RetryWindow
+	retryClaimants = RetryClaimants
+)
+
 type Reactor struct {
 	p2p.BaseReactor // BaseService + p2p.Switch
 
@@ -95,15 +103,11 @@ type Reactor struct {
 	// block store per second to serve catchup wants, across all peers.
 	storedPartsBudget *tokenBucket
 
-	// requestTimeout and catchupTimeout are how long tip and catch-up requests to a peer
-	// stay outstanding while it sends no requested part.
-	requestTimeout, catchupTimeout time.Duration
-	// window and claimants bound the catch-up requests per peer and entry.
-	window, claimants int
+	// requestTimeout is how long tip requests to a peer stay outstanding while it sends no
+	// requested part.
+	requestTimeout time.Duration
 	// claimMtx serializes choosing unclaimed parts with sending their wants.
 	claimMtx sync.Mutex
-	// tipHandoff hands an idle tip entry nobody is asked for to the claim pass; tests turn it off.
-	tipHandoff atomic.Bool
 	// lastScan is when the last scan ended, in Unix nanoseconds, or zero.
 	lastScan atomic.Int64
 
@@ -159,11 +163,7 @@ func NewReactor(
 
 		storedPartsBudget: newTokenBucket(StoredPartsPerSecond, float64(types.MaxBlockPartsCount)),
 		requestTimeout:    RequestTimeout,
-		catchupTimeout:    CatchupRequestTimeout,
-		window:            RetryWindow,
-		claimants:         RetryClaimants,
 	}
-	reactor.tipHandoff.Store(true)
 	for _, option := range options {
 		option(reactor)
 	}
