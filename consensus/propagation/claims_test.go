@@ -1094,12 +1094,12 @@ func TestStallingThiefLosesRate(t *testing.T) {
 	setHeldRate(thief, 20, 10*time.Second)
 	f.r.scan()
 	require.Equal(t, []int{4, 5, 6, 7}, f.asked(1, f.height))
-	f.age(1, f.height, 2*catchupTimeout)
+	f.age(1, f.height, 2*catchupTimeout())
 	f.deliver(0, 0)
 	f.r.scan()
 	require.Equal(t, 20, thief.HeldRate(), "one unserved claim keeps the held rate")
 	require.NotEmpty(t, f.asked(1, f.height), "and the thief takes over again")
-	f.age(1, f.height, 2*catchupTimeout)
+	f.age(1, f.height, 2*catchupTimeout())
 	f.deliver(0, 1)
 	f.r.scan()
 	require.Zero(t, thief.HeldRate(), "a second in a row voids it")
@@ -1165,7 +1165,7 @@ func TestLostAskKeepsThiefRate(t *testing.T) {
 	slow.AddRequests(f.height, 0, createBitArray(2*total, []int{0, 1, 2, 3, 4, 5, 6, 7}))
 	fast.AddRequests(f.height, 0, createBitArray(2*total, []int{total, total + 1, total + 2, total + 3}))
 	setHeldRate(fast, 40, 10*time.Second)
-	f.age(1, f.height, 2*catchupTimeout)
+	f.age(1, f.height, 2*catchupTimeout())
 	f.deliver(0, 0)
 	f.r.scan()
 	require.Empty(t, f.asked(1, f.height), "the lost ask expired")
@@ -2089,15 +2089,15 @@ func TestUnservedStrikeOncePerAsk(t *testing.T) {
 	ps.AddRequests(f.height, 0, createBitArray(total, []int{0, 1}))
 	ps.AddRequests(next, 0, createBitArray(total, []int{0, 1}))
 	setHeldRate(ps, 40, 10*time.Second)
-	f.age(0, f.height, 3*catchupTimeout)
-	f.age(0, next, 3*catchupTimeout)
+	f.age(0, f.height, 3*catchupTimeout())
+	f.age(0, next, 3*catchupTimeout())
 	f.r.scan()
 	require.False(t, ps.Claim(f.height, 0).expired.IsEmpty(), "both claims expired")
 	require.False(t, ps.Claim(next, 0).expired.IsEmpty())
 	require.Equal(t, 40, ps.HeldRate(), "one scan's expiries are one strike")
 
 	ps.AddRequests(next, 0, createBitArray(total, []int{2}))
-	f.age(0, next, 3*catchupTimeout)
+	f.age(0, next, 3*catchupTimeout())
 	f.r.scan()
 	require.Zero(t, ps.HeldRate(), "a claim asked after it is a second")
 }
@@ -2111,7 +2111,7 @@ func TestPartlyServedExpiryNoStrike(t *testing.T) {
 	setHeldRate(ps, 40, 10*time.Second)
 	ps.ReceivedPart(f.height, 0, 0, time.Time{}, false)
 	// the ask, then its one answer, both past the catch-up timeout
-	asked := time.Now().Add(-3 * catchupTimeout)
+	asked := time.Now().Add(-3 * catchupTimeout())
 	ps.mtx.Lock()
 	rdata := ps.state[f.height][0]
 	rdata.requestedAt, rdata.busySince = asked, asked
@@ -2132,7 +2132,7 @@ func TestPartlyServedExpiryNoStrike(t *testing.T) {
 func TestTakeOverVictimByRate(t *testing.T) {
 	t.Run("equal share, jittery rate", func(t *testing.T) {
 		f, victim, thief := takeOverFixture(t, 0, 0)
-		setRetryWindow(t, retryWindowMin, 64) // above the held rates
+		setRetryWindow(t, retryWindowMin(), 64) // above the held rates
 		victim.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{8}))
 		f.age(0, f.height, 1500*time.Millisecond)
 		victim.ReceivedPart(f.height, 0, 8, time.Time{}, false) // a part since the ask
@@ -2144,7 +2144,7 @@ func TestTakeOverVictimByRate(t *testing.T) {
 	})
 	t.Run("formerly fast, trickling", func(t *testing.T) {
 		f, victim, thief := takeOverFixture(t, 0, 0)
-		setRetryWindow(t, retryWindowMin, 64)
+		setRetryWindow(t, retryWindowMin(), 64)
 		now := time.Now()
 		setHeldRate(victim, 40, 3*time.Second)
 		creditAt(victim, now.Add(-3*time.Second), now.Add(-2*time.Second))
@@ -2174,7 +2174,7 @@ func TestTakeOverVictimByRate(t *testing.T) {
 // that got no part since its ask: the victim's past speed says nothing of this claim.
 func TestUnservedClaimTakenOverDespiteHeldRate(t *testing.T) {
 	f, victim, thief := takeOverFixture(t, 0, 0)
-	setRetryWindow(t, retryWindowMin, 64) // above the held rates
+	setRetryWindow(t, retryWindowMin(), 64) // above the held rates
 	setHeldRate(victim, 40, 1500*time.Millisecond)
 	setHeldRate(thief, 30, time.Second)
 	require.Less(t, 2*victim.Rate(time.Now()), thief.HeldRate(), "slow now")
@@ -2239,7 +2239,7 @@ func TestStalledClaimTakenOverAtAnyRate(t *testing.T) {
 	victim, thief := f.ps(0), f.ps(1)
 	total := 2 * int(f.parts.Total())
 	victim.AddRequests(f.height, 1, createBitArray(total, []int{0, 1, 2, 3, 4, 5, 6, 7}))
-	ageRequests(victim, f.height, 1, catchupTimeout)
+	ageRequests(victim, f.height, 1, catchupTimeout())
 	victim.AddRequests(f.height, 0, createBitArray(total, []int{0, 1, 2, 3}))
 	for i := range 4 {
 		victim.ReceivedPart(f.height, 0, uint32(i), time.Time{}, false)
@@ -2434,7 +2434,7 @@ func TestHandOffWidenBoundedByClaimants(t *testing.T) {
 	r.pmtx.Lock()
 	widen := entry.widen
 	r.pmtx.Unlock()
-	require.Equal(t, retryClaimants-RetryHandOffPeers, widen)
+	require.Equal(t, retryClaimants()-RetryHandOffPeers, widen)
 	for _, rp := range peers {
 		require.NotEmpty(t, askedIndices(rp))
 	}
