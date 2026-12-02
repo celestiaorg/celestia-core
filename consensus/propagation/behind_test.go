@@ -191,10 +191,10 @@ func TestHavesSkipParityOfPeerAbove(t *testing.T) {
 // at a pause, the network moves 2 heights on, and on resume parts trickle in, each peer silent
 // 1.2 s every other round. Tip expiry re-asks each round; as catch-up, each part once at most.
 func TestBehindTipNoReaskStorm(t *testing.T) {
+	// 1.2 s of silence must stay within catch-up's timeout however slow the scan is to start.
+	setCatchupTimeout(t, 5*time.Second)
 	r, peers, cb, parts := newTipFixtureParts(t, 7)
 	h, round := cb.Proposal.Height, cb.Proposal.Round
-	// 1.2 s of silence must stay within catch-up's timeout however slow the scan is to start.
-	r.catchupTimeout = 5 * time.Second
 	states := make([]*PeerState, len(peers))
 	for i, rp := range peers {
 		states[i] = r.getPeer(rp.ID())
@@ -337,7 +337,9 @@ func TestSlowScanKeepsExpiry(t *testing.T) {
 	r, peers, cb, total := newTipFixture(t, 2)
 	h, round := cb.Proposal.Height, cb.Proposal.Round
 	holder := r.getPeer(peers[0].ID())
-	r.tipHandoff.Store(false) // the slow scan would hand the idle tip to the claim pass
+	// progress a minute ahead keeps the tip from idling through the slow scan, which would
+	// hand it to the claim pass.
+	setTipProgress(r, h, round, -time.Minute)
 	locked := make(chan struct{})
 	go func() {
 		r.claimMtx.Lock()
