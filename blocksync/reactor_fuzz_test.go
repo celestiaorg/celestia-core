@@ -235,7 +235,7 @@ func (h *bsHarness) schedule() {
 		if peer := pool.pickIncrAvailablePeer(height, ignore, prev); peer != nil {
 			bpr.mtx.Lock()
 			bpr.peerID = peer.id
-			bpr.requestedFromPeers[peer.id] = time.Now()
+			bpr.requestedFromPeers[peer.id] = struct{}{}
 			bpr.mtx.Unlock()
 		}
 	}

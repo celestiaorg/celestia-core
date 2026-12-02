@@ -788,7 +788,7 @@ func TestAddBlockFromReconnectedPeer(t *testing.T) {
 	pool.mtx.Lock()
 	req := newBPRequester(pool, 1)
 	req.peerID = "A"
-	req.requestedFromPeers["A"] = time.Now()
+	req.requestedFromPeers["A"] = struct{}{}
 	pool.requesters[1] = req
 	pool.mtx.Unlock()
 
@@ -832,7 +832,7 @@ func assignRequest(t *testing.T, pool *BlockPool, height int64, peerID p2p.ID) {
 		pool.requesters[height] = req
 	}
 	req.peerID = peerID
-	req.requestedFromPeers[peerID] = time.Now()
+	req.requestedFromPeers[peerID] = struct{}{}
 }
 
 func testBlock(height int64) (*types.Block, *types.ExtendedCommit) {
@@ -1097,31 +1097,51 @@ func TestGetRetryTimeoutBacksOff(t *testing.T) {
 	}
 }
 
-// TestAddBlockRecordsRequestLatency checks that a late answer from a peer the
-// request was moved away from is timed from its own request, and only once.
-func TestAddBlockRecordsRequestLatency(t *testing.T) {
+// TestLateAnswerIsTimed checks that a peer whose request was moved to another
+// peer is timed from its own request when it answers late, even after the
+// height was applied, and only once.
+func TestLateAnswerIsTimed(t *testing.T) {
 	pool := NewBlockPool(1, make(chan BlockRequest, 10), make(chan peerError, 10))
 	pool.SetLogger(log.TestingLogger())
 	pool.SetPeerRange("A", 1, 10)
 	pool.SetPeerRange("B", 1, 10)
 
+	assignRequest(t, pool, 1, "A")
 	pool.mtx.Lock()
-	req := newBPRequester(pool, 1)
-	req.peerID = "B"
-	req.requestedFromPeers["A"] = time.Now().Add(-8 * time.Second)
-	req.requestedFromPeers["B"] = time.Now().Add(-time.Second)
-	pool.requesters[1] = req
+	pool.peers["A"].sentAt[1] = time.Now().Add(-8 * time.Second)
+	pool.abandonPeerRequest("A", 1) // the retry moves the request to B
 	pool.mtx.Unlock()
+	assignRequest(t, pool, 1, "B")
 
 	block, extCommit := testBlock(1)
 	require.NoError(t, pool.AddBlock("B", block, extCommit, 100))
-	// A's answer arrives after B's: not stored, but timed from A's request.
-	require.NoError(t, pool.AddBlock("A", block, extCommit, 100))
-	// A resend adds no sample.
-	require.NoError(t, pool.AddBlock("A", block, extCommit, 100))
+	pool.PopRequest()
+	// A answers after height 1 was applied.
+	require.Error(t, pool.AddBlock("A", block, extCommit, 100))
+	require.Error(t, pool.AddBlock("A", block, extCommit, 100)) // a resend adds no sample
 
 	pool.mtx.Lock()
 	defer pool.mtx.Unlock()
 	require.Len(t, pool.requestLatencies.samples, 2)
 	assert.GreaterOrEqual(t, pool.requestLatencies.max(100), 8*time.Second)
+	assert.Empty(t, pool.peers["A"].sentAt)
+}
+
+// TestSentAtForgetsOldRequests checks that requests a silent peer never
+// answers do not accumulate.
+func TestSentAtForgetsOldRequests(t *testing.T) {
+	pool := NewBlockPool(1, make(chan BlockRequest, 10), make(chan peerError, 10))
+	pool.SetLogger(log.TestingLogger())
+	pool.SetPeerRange("A", 1, 1000)
+
+	pool.mtx.Lock()
+	defer pool.mtx.Unlock()
+	peer := pool.peers["A"]
+	peer.incrPending(1)
+	peer.incrPending(2)
+	pool.height = 2 + defaultMaxRequesters
+	peer.incrPending(pool.height)
+	assert.NotContains(t, peer.sentAt, int64(1))
+	assert.Contains(t, peer.sentAt, int64(2))
+	assert.Contains(t, peer.sentAt, pool.height)
 }

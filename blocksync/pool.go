@@ -451,11 +451,11 @@ func (pool *BlockPool) addBlock(peerID p2p.ID, block *types.Block, extCommit *ty
 		// A late block answers this peer's request, if it still has one, but
 		// does not reset its timeout since it is not stored. We do not
 		// disconnect for it: an honest slow peer can send one.
-		peer.blockReceived(block.Height, blockSize, false)
+		pool.addLatency(peer.blockReceived(block.Height, blockSize, false), blockSize)
 		return fmt.Errorf("got an already committed block #%d (possibly from the slow peer %s)", block.Height, peerID), false
 	}
 
-	blockSet, sentAt, err := requester.setBlock(block, extCommit, peerID)
+	blockSet, err := requester.setBlock(block, extCommit, peerID)
 	if err != nil {
 		// Check if this peer was recently banned. If so, this is likely a race condition
 		// where the block arrived after the peer was banned and reset from the requester.
@@ -472,19 +472,12 @@ func (pool *BlockPool) addBlock(peerID p2p.ID, block *types.Block, extCommit *ty
 	}
 	peer := pool.peers[peerID]
 	if peer != nil {
-		peer.blockReceived(block.Height, blockSize, blockSet)
+		pool.addLatency(peer.blockReceived(block.Height, blockSize, blockSet), blockSize)
 	}
 
-	// Late answers count too, so a slower honest peer raises the timeout
-	// instead of having every request to it retried.
-	if !sentAt.IsZero() {
-		pool.requestLatencies.add(time.Since(sentAt), blockSize)
-	}
 	if blockSet {
 		pool.lastReceivedBlocks.Add(blockSize)
-	}
-	pool.recalculateParams()
-	if blockSet {
+		pool.recalculateParams()
 		pool.Logger.Trace("Block added, current maxPending",
 			"height", block.Height,
 			"peer", peerID,
@@ -646,6 +639,17 @@ func (pool *BlockPool) banPeer(peerID p2p.ID) {
 	pool.bannedPeers[peerID] = cmttime.Now()
 }
 
+// addLatency records how long a peer took to answer a request, if it was
+// timed. Late answers count too, so a slower honest peer raises the timeout
+// instead of having every request to it retried.
+// CONTRACT: pool.mtx must be locked.
+func (pool *BlockPool) addLatency(latency time.Duration, blockSize int) {
+	if latency > 0 {
+		pool.requestLatencies.add(latency, blockSize)
+		pool.recalculateParams()
+	}
+}
+
 // getRetryTimeout returns the retry timeout for a request that has already
 // timed out `retries` times: it doubles with each one, up to the size-based cap.
 func (pool *BlockPool) getRetryTimeout(retries int) time.Duration {
@@ -781,6 +785,10 @@ type bpPeer struct {
 	// height. Its values sum to numPending.
 	pendingHeights map[int64]int32
 
+	// sentAt holds when each height was first requested from this peer, until
+	// the peer answers. It outlives abandonPending so late answers are timed.
+	sentAt map[int64]time.Time
+
 	// abandoned is set when a request to this peer is re-sent to another peer
 	// before it answered. Until a block from this peer is stored, its timeout
 	// keeps running even when nothing is pending with it, so the peer cannot
@@ -800,6 +808,7 @@ func newBPPeer(pool *BlockPool, peerID p2p.ID, base int64, height int64) *bpPeer
 		logger:     log.NewNopLogger(),
 	}
 	peer.pendingHeights = make(map[int64]int32)
+	peer.sentAt = make(map[int64]time.Time)
 	return peer
 }
 
@@ -830,6 +839,15 @@ func (peer *bpPeer) incrPending(height int64) {
 	}
 	peer.numPending++
 	peer.pendingHeights[height]++
+	if _, ok := peer.sentAt[height]; !ok {
+		peer.sentAt[height] = time.Now()
+	}
+	// Forget requests too old to be answered, so a silent peer cannot grow it.
+	for h := range peer.sentAt {
+		if h < peer.pool.height-defaultMaxRequesters {
+			delete(peer.sentAt, h)
+		}
+	}
 }
 
 // releasePending removes one outstanding request at height. It returns false,
@@ -857,7 +875,12 @@ func (peer *bpPeer) abandonPending(height int64) {
 // blockReceived records a block at height from this peer. Only a stored block
 // counts toward the peer's receive rate and resets its timeout. A block that
 // is not stored only answers the request at height, if one is outstanding.
-func (peer *bpPeer) blockReceived(height int64, recvSize int, stored bool) {
+// It returns how long the peer took to answer, or 0 if the request was not timed.
+func (peer *bpPeer) blockReceived(height int64, recvSize int, stored bool) (latency time.Duration) {
+	if sent, ok := peer.sentAt[height]; ok {
+		delete(peer.sentAt, height) // a resent block adds no sample
+		latency = time.Since(sent)
+	}
 	wasPending := peer.releasePending(height)
 	if stored {
 		peer.abandoned = false
@@ -867,11 +890,12 @@ func (peer *bpPeer) blockReceived(height int64, recvSize int, stored bool) {
 			peer.recvMonitor.Update(recvSize)
 			peer.resetTimeout()
 		}
-		return
+		return latency
 	}
 	if wasPending && peer.numPending == 0 && !peer.abandoned {
 		peer.stopTimeout()
 	}
+	return latency
 }
 
 func (peer *bpPeer) stopTimeout() {
@@ -906,9 +930,9 @@ type bpRequester struct {
 	pool               *BlockPool
 	height             int64
 	gotBlockCh         chan struct{}
-	redoCh             chan p2p.ID          // redo may got multiple messages, add peerId to identify repeat
-	peerID             p2p.ID               // peerID is the peer currently being requested from ("" if no active request)
-	requestedFromPeers map[p2p.ID]time.Time // requestedFromPeers are all peers used by this requester, with when each was asked (zero once it answered)
+	redoCh             chan p2p.ID         // redo may got multiple messages, add peerId to identify repeat
+	peerID             p2p.ID              // peerID is the peer currently being requested from ("" if no active request)
+	requestedFromPeers map[p2p.ID]struct{} // requestedFromPeers are all peers used by this requester
 
 	mtx          cmtsync.Mutex
 	gotBlockFrom p2p.ID
@@ -923,7 +947,7 @@ func newBPRequester(pool *BlockPool, height int64) *bpRequester {
 		gotBlockCh:         make(chan struct{}, 1),
 		redoCh:             make(chan p2p.ID, 1),
 		peerID:             "",
-		requestedFromPeers: make(map[p2p.ID]time.Time),
+		requestedFromPeers: make(map[p2p.ID]struct{}),
 
 		block: nil,
 	}
@@ -936,24 +960,20 @@ func (bpr *bpRequester) OnStart() error {
 	return nil
 }
 
-// Returns true if the peer(s) match and block doesn't already exist, and when
-// the block was requested from the peer (zero if it already answered).
-// CONTRACT: pool.mtx must be locked.
-func (bpr *bpRequester) setBlock(block *types.Block, extCommit *types.ExtendedCommit, peerID p2p.ID) (bool, time.Time, error) {
+// Returns true if the peer(s) match and block doesn't already exist.
+func (bpr *bpRequester) setBlock(block *types.Block, extCommit *types.ExtendedCommit, peerID p2p.ID) (bool, error) {
 	bpr.mtx.Lock()
-	sentAt, isRequested := bpr.requestedFromPeers[peerID]
+	_, isRequested := bpr.requestedFromPeers[peerID]
 	if !isRequested {
 		bpr.mtx.Unlock()
-		return false, time.Time{}, fmt.Errorf("block not requested from peer")
+		return false, fmt.Errorf("block not requested from peer")
 	}
-	// Time only the first answer, so resending a block adds no samples.
-	bpr.requestedFromPeers[peerID] = time.Time{}
 	if bpr.peerID == peerID {
 		bpr.peerID = ""
 	}
 	if bpr.block != nil {
 		bpr.mtx.Unlock()
-		return false, sentAt, nil // already got a block
+		return false, nil // already got a block
 	}
 
 	bpr.block = block
@@ -965,7 +985,7 @@ func (bpr *bpRequester) setBlock(block *types.Block, extCommit *types.ExtendedCo
 	case bpr.gotBlockCh <- struct{}{}:
 	default:
 	}
-	return true, sentAt, nil
+	return true, nil
 }
 
 func (bpr *bpRequester) getBlock() *types.Block {
@@ -1085,10 +1105,7 @@ PICK_PEER_LOOP:
 	}
 	bpr.mtx.Lock()
 	bpr.peerID = peer.id
-	// Keep the first send time, so a late answer is not timed from a later request.
-	if sentAt, ok := bpr.requestedFromPeers[peer.id]; !ok || sentAt.IsZero() {
-		bpr.requestedFromPeers[peer.id] = time.Now()
-	}
+	bpr.requestedFromPeers[peer.id] = struct{}{}
 	bpr.mtx.Unlock()
 
 	schema.WriteBlocksyncBlockRequested(bpr.pool.traceClient, bpr.height, string(peer.id))
