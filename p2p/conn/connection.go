@@ -799,21 +799,11 @@ func (chDesc ChannelDescriptor) FillDefaults() (filled ChannelDescriptor) {
 // TODO: lowercase.
 // NOTE: not goroutine-safe.
 type Channel struct {
-<<<<<<< HEAD
 	conn          *MConnection
 	desc          ChannelDescriptor
 	sendQueue     chan []byte
 	sendQueueSize int32 // atomic.
 	recving       []byte
-	sending       []byte
-	recentlySent  int64 // exponential moving average
-=======
-	conn           *MConnection
-	desc           ChannelDescriptor
-	sendQueue      chan queuedMsg
-	sendQueueSize  int32 // atomic.
-	sendQueueBytes int64 // atomic. total size of the messages counted by sendQueueSize
-	recving        []byte
 	// recvLimit is the capacity of the message being received, fixed when
 	// its first packet arrives.
 	recvLimit int
@@ -821,10 +811,7 @@ type Channel struct {
 	// being skipped; zero when no message is being skipped.
 	discarding   int
 	sending      []byte
-	sendingSize  int   // full size of the message that sending holds the rest of
-	sendingLazy  bool  // sending never arms the FlushLowLatency timer
 	recentlySent int64 // exponential moving average
->>>>>>> fcb34cc (fix(p2p): [high] limit message size per peer on blocksync and statesync channels (#3851))
 
 	maxPacketMsgPayloadSize int
 

@@ -3,11 +3,8 @@ package statesync
 import (
 	"context"
 	"errors"
-<<<<<<< HEAD
 	"sort"
-=======
 	"sync/atomic"
->>>>>>> fcb34cc (fix(p2p): [high] limit message size per peer on blocksync and statesync channels (#3851))
 	"time"
 
 	abci "github.com/cometbft/cometbft/abci/types"
