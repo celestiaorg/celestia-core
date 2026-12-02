@@ -408,10 +408,12 @@ func TestBehindNeedsSeveralPeers(t *testing.T) {
 		require.Equal(t, tc.want, r.behind(entry, r.getPeers(), time.Now()), "%d of %d peers one height ahead", tc.ahead, tc.peers)
 	}
 
-	// peers that reported no height yet are not counted.
+	// peers that reported no height yet are not counted toward the third, but one peer of
+	// known height is still not enough.
 	for _, tc := range []struct {
 		peers, unknown int
-	}{{peers: 3, unknown: 1}, {peers: 7, unknown: 5}} {
+		want           bool
+	}{{peers: 3, unknown: 1, want: true}, {peers: 7, unknown: 5, want: true}, {peers: 7, unknown: 6, want: false}} {
 		r, peers, cb, _ := newTipFixture(t, tc.peers)
 		h, round := cb.Proposal.Height, cb.Proposal.Round
 		for i, rp := range peers {
@@ -421,7 +423,7 @@ func TestBehindNeedsSeveralPeers(t *testing.T) {
 			}
 			r.getPeer(rp.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: height})
 		}
-		require.True(t, r.behind(tipEntry(r, h, round), r.getPeers(), time.Now()), "%d of %d peers without a height", tc.unknown, tc.peers)
+		require.Equal(t, tc.want, r.behind(tipEntry(r, h, round), r.getPeers(), time.Now()), "%d of %d peers without a height", tc.unknown, tc.peers)
 	}
 
 	// one peer announcing a far height does not turn the tip into a catch-up entry.
