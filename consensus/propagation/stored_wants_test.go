@@ -114,6 +114,7 @@ func storeTestBlock(t *testing.T, r *Reactor) *types.PartSet {
 // A catchup request that the server drops (here, because the stored parts
 // budget is empty) must be sent again later, or the requester stays stuck.
 func TestDroppedStoredCatchupRequestIsRetried(t *testing.T) {
+	setCatchupTimeout(t, 200*time.Millisecond)
 	reactors, switches := testBlockPropReactors(2, defaultTestP2PConf())
 	stopSwitchesOnCleanup(t, switches)
 	server, client := reactors[0], reactors[1]
@@ -126,7 +127,6 @@ func TestDroppedStoredCatchupRequestIsRetried(t *testing.T) {
 		budgetChecks.Add(1)
 		return time.Now()
 	}
-	client.catchupTimeout = 200 * time.Millisecond
 	serverPeer := client.getPeer(server.self)
 	require.NotNil(t, serverPeer)
 	serverPeer.SetConsensusPeerState(&MockPeerStateEditor{height: storedTestHeight + 10})

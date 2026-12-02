@@ -82,7 +82,9 @@ func TestReseedAfterRestart(t *testing.T) {
 			reactors, leakedSwitches := createTestReactors(3, defaultTestP2PConf(), false, "")
 			stopSwitchesOnCleanup(t, leakedSwitches)
 			r1, r2, r3 := reactors[0], reactors[1], reactors[2]
-			r3.tipHandoff.Store(handoff)
+			if !handoff {
+				r3.ticker.Stop() // no scan at r3 hands off its idle tip
+			}
 			cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 			t.Cleanup(func() {
 				cleanup(t)
@@ -472,7 +474,7 @@ func TestHandleCachedCompactBlockRejectsConflictBeforeForwarding(t *testing.T) {
 	reactors, leakedSwitches := createTestReactors(1, p2pCfg, false, "")
 	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0]
-	n1.tipHandoff.Store(false) // a slow run would hand the idle tip A to the claim pass
+	n1.ticker.Stop() // a slow run would hand the idle tip A to the claim pass
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() {
