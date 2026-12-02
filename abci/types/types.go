@@ -69,12 +69,31 @@ var (
 		EnumsAsInts:  true,
 		EmitDefaults: true,
 	}
-	jsonpbUnmarshaller = jsonpb.Unmarshaler{}
+	// AllowUnknownFields lets a client keep decoding a response from a newer
+	// node that added a field. Without it any new field breaks older clients.
+	jsonpbUnmarshaller = jsonpb.Unmarshaler{AllowUnknownFields: true}
 )
 
+// responseCheckTxUsageJSONKey is the JSON key of ResponseCheckTx.Usage.
+const responseCheckTxUsageJSONKey = "usage"
+
+// MarshalJSON leaves usage out of the JSON. Clients released before the field
+// existed decode ResponseCheckTx strictly and fail on a field they do not
+// know, so check_tx and broadcast_tx_commit would break for them. The mempool
+// reads usage from the protobuf response, so nothing needs it over JSON.
 func (r *ResponseCheckTx) MarshalJSON() ([]byte, error) {
-	s, err := jsonpbMarshaller.MarshalToString(r)
-	return []byte(s), err
+	withUsage, err := jsonpbMarshaller.MarshalToString(r)
+	if err != nil {
+		return nil, err
+	}
+
+	fields := make(map[string]json.RawMessage)
+	if err := json.Unmarshal([]byte(withUsage), &fields); err != nil {
+		return nil, err
+	}
+	delete(fields, responseCheckTxUsageJSONKey)
+
+	return json.Marshal(fields)
 }
 
 func (r *ResponseCheckTx) UnmarshalJSON(b []byte) error {
