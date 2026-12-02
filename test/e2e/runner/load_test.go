@@ -70,3 +70,53 @@ func TestLoadProcessRecoversFromUnansweredRequest(t *testing.T) {
 		t.Fatal("the worker did not send the next transaction after an unanswered request")
 	}
 }
+
+// The runner starts the load before it starts the nodes. Starting the node
+// containers can take longer than the initial timeout on a slow runner, and
+// that time must not count against the load.
+func TestLoadWaitsForNodesToStart(t *testing.T) {
+	old := loadInitialTimeout
+	loadInitialTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { loadInitialTimeout = old })
+
+	// Reserve a port for a node that is not up yet.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := l.Addr().String()
+	require.NoError(t, l.Close())
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"code":0,"data":"","log":"","codespace":"","hash":""}}`, req.ID)
+	}))
+	t.Cleanup(srv.Close)
+	nodeUp := time.AfterFunc(3*loadInitialTimeout, func() {
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Errorf("listen on reserved port: %v", err)
+			return
+		}
+		srv.Listener = l
+		srv.Start()
+	})
+	t.Cleanup(func() { nodeUp.Stop() })
+
+	host, portStr, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	port, err := strconv.ParseUint(portStr, 10, 32)
+	require.NoError(t, err)
+	testnet := &e2e.Testnet{
+		Nodes:             []*e2e.Node{{Name: "validator01", ExternalIP: net.ParseIP(host), ProxyPort: uint32(port)}},
+		LoadTxSizeBytes:   1024,
+		LoadTxBatchSize:   1,
+		LoadTxConnections: 1,
+		LoadMaxTxs:        1,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	require.NoError(t, Load(ctx, testnet))
+}
