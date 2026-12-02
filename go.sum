@@ -145,8 +145,8 @@ github.com/catenacyber/perfsprint v0.10.1 h1:u7Riei30bk46XsG8nknMhKLXG9BcXz3+3tl
 github.com/catenacyber/perfsprint v0.10.1/go.mod h1:DJTGsi/Zufpuus6XPGJyKOTMELe347o6akPvWG9Zcsc=
 github.com/ccojocar/zxcvbn-go v1.0.4 h1:FWnCIRMXPj43ukfX000kvBZvV6raSxakYr1nzyNrUcc=
 github.com/ccojocar/zxcvbn-go v1.0.4/go.mod h1:3GxGX+rHmueTUMvm5ium7irpyjmm7ikxYFOSJB21Das=
-github.com/celestiaorg/go-square/v4 v4.3.1 h1:4Oazjqn7kuLrUNh/h5nVvdnXBmQnAm/oEe0pFzHYqZQ=
-github.com/celestiaorg/go-square/v4 v4.3.1/go.mod h1:g/ygGP7g5DCNMEMPykXSAVMQEdZ9lL0R417o8Whh3e0=
+github.com/celestiaorg/go-square/v4 v4.3.2 h1:qKWWUxvTkSYQJAztz2ngMUq/0UgxCUPBNp4ZmIYqvDg=
+github.com/celestiaorg/go-square/v4 v4.3.2/go.mod h1:dDGhn7MtKnfJApAqaUsANJtSsEZNmMkyRSOIY3LI5mQ=
 github.com/celestiaorg/nmt v0.24.6 h1:aXNgcglRquAjoMnGFbw5lFeOQUVwy8Mx/sO140020WY=
 github.com/celestiaorg/nmt v0.24.6/go.mod h1:/Hwhcht8ByB8237evM++fiPJ9AI2UbKnOOpLCXCKELE=
 github.com/cenkalti/backoff v2.2.1+incompatible h1:tNowT99t7UNflLxfYYSlKYsBpXdEet03Pg2g16Swow4=
