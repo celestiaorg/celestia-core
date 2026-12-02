@@ -883,6 +883,26 @@ func credits(ps *PeerState) (time.Time, int) {
 	return ps.lastCreditAt, ps.nCredits
 }
 
+// TestBacklogCacheMatchesUncached asserts that a peer's backlog read through a claim pass's
+// cache of missing parts equals the one read without it, before and after the cache fills.
+func TestBacklogCacheMatchesUncached(t *testing.T) {
+	f := newClaimFixture(t, 1, 16, 0, 1, 2, 3, 4, 5)
+	next := f.height + 1
+	addCatchupEntry(f.r, next, 0, f.parts.Header())
+	ps, total := f.ps(0), int(f.parts.Total())
+	ps.AddRequests(f.height, 0, createBitArray(2*total, []int{0, 1, 2, 3, 8}))
+	ps.AddRequests(next, 0, createBitArray(2*total, []int{0, 1, 2}))
+	want, wantLimit := f.r.backlog(ps, nil)
+	require.Equal(t, 7, want, "4 missing at the first entry, 3 at the next")
+	cache := make(map[*proposalData]*bits.BitArray)
+	for range 2 { // filling the cache, then reading it
+		live, limit := f.r.backlog(ps, cache)
+		require.Equal(t, want, live)
+		require.Equal(t, wantLimit, limit)
+	}
+	require.Len(t, cache, 2)
+}
+
 // TestPrunedPartCreditsNothing asserts that a part asked of a peer at an entry pruned since
 // counts in none of its backlog, credits nothing and keeps none of its claims.
 func TestPrunedPartCreditsNothing(t *testing.T) {
@@ -893,7 +913,7 @@ func TestPrunedPartCreditsNothing(t *testing.T) {
 	ps.AddRequests(f.height, 0, createBitArray(2*total, []int{0, 1, 2}))
 	ps.AddRequests(next, 0, createBitArray(2*total, []int{0, 1, 2, 3}))
 	f.r.Prune(next)
-	live, _ := f.r.backlog(ps)
+	live, _ := f.r.backlog(ps, nil)
 	require.Equal(t, 4, live, "only the asks at the tracked entry")
 
 	f.age(0, next, 3*CatchupRequestTimeout)
@@ -1160,7 +1180,7 @@ func TestBacklogBoundsSlowPeer(t *testing.T) {
 		f.r.retryWants()
 		require.Len(t, f.asked(0, f.height), 6, "2 s x 3/s")
 		setRate(slow, 1000)
-		_, limit := f.r.backlog(slow)
+		_, limit := f.r.backlog(slow, nil)
 		require.Equal(t, 32, limit, "2 s x windowMax")
 		setRate(slow, 3)
 		for range 3 {
@@ -1556,7 +1576,7 @@ func TestBacklogFloorAdmitsBestCandidate(t *testing.T) {
 			ps := f.ps(i)
 			setRate(ps, rate)
 			ps.AddRequests(next+1, 0, createBitArray(2*total, asks)) // over max(4, 2 s x rate)
-			live, limit := f.r.backlog(ps)
+			live, limit := f.r.backlog(ps, nil)
 			require.GreaterOrEqual(t, live, limit)
 		}
 		f.r.retryWants()
@@ -1983,7 +2003,7 @@ func TestTakeOverSkipsHeldParts(t *testing.T) {
 		f.deliver(2, i)
 	}
 	setHeldRate(thief, 20, time.Second)
-	live, _ := f.r.backlog(victim)
+	live, _ := f.r.backlog(victim, nil)
 	require.Equal(t, 5, live, "held parts are no backlog")
 
 	f.r.scan()

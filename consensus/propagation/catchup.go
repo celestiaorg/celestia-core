@@ -251,6 +251,8 @@ type entryClaims struct {
 	from         *PeerState
 	maxClaimants int
 	handedAt     time.Time
+	// missingOf caches the missing originals of entries for one claim pass, or is nil.
+	missingOf map[*proposalData]*bits.BitArray
 }
 
 // joined reports whether c makes its peer a claimant: it holds requests, at a fan-out
@@ -300,7 +302,7 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 	}
 	// at the current height an idle tip handed off fans out, as the sender may alone hold
 	// it, and so do the few parts nobody claims, as of a dropped push.
-	few := ec.claimantCount == 0 && !behind && len(ec.missing.GetTrueIndices()) <= RetryBacklogMin
+	few := ec.claimantCount == 0 && !behind && countSetParts(ec.missing) <= RetryBacklogMin
 	if ec.fanOut = atHeight && (handedOff || few); ec.fanOut {
 		ec.from, ec.maxClaimants = sender, maxFanOut
 		if handedOff {
@@ -378,8 +380,9 @@ func (blockProp *Reactor) window(peer *PeerState) int {
 
 // backlog returns the original parts asked of the peer and still missing at incomplete entries
 // above the committed height, and the most it may hold: RetryPeerBacklog of its held rate
-// capped at windowMax, so up to 2*windowMax, and at least RetryBacklogMin.
-func (blockProp *Reactor) backlog(peer *PeerState) (live, limit int) {
+// capped at windowMax, so up to 2*windowMax, and at least RetryBacklogMin. A non-nil cache
+// keeps each entry's missing parts for the rest of a claim pass.
+func (blockProp *Reactor) backlog(peer *PeerState, cache map[*proposalData]*bits.BitArray) (live, limit int) {
 	rate := blockProp.cappedRate(peer)
 	limit = max(RetryBacklogMin, int(math.Ceil(RetryPeerBacklog.Seconds()*float64(rate))))
 	requests := peer.AllRequests()
@@ -400,7 +403,14 @@ func (blockProp *Reactor) backlog(peer *PeerState) (live, limit int) {
 		if prop.block.IsComplete() {
 			continue
 		}
-		live += len(parts.And(prop.block.MissingOriginal()).GetTrueIndices())
+		m, ok := cache[prop]
+		if !ok {
+			m = prop.block.MissingOriginal()
+			if cache != nil {
+				cache[prop] = m
+			}
+		}
+		live += countSetParts(parts.And(m))
 	}
 	return live, limit
 }
@@ -411,11 +421,13 @@ func (blockProp *Reactor) backlog(peer *PeerState) (live, limit int) {
 // A non-nil stolen enables take-overs, once per thief.
 func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState, only *proposalData, stolen map[*PeerState]bool) {
 	lower, here, cur := false, false, int64(-1)
+	missingOf := make(map[*proposalData]*bits.BitArray)
 	for _, prop := range entries {
 		ec := blockProp.loadClaims(prop, peers)
 		if ec == nil {
 			continue
 		}
+		ec.missingOf, missingOf[prop] = missingOf, ec.missing
 		if ec.height != cur {
 			lower, here, cur = lower || here, false, ec.height
 		}
@@ -504,7 +516,7 @@ func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll 
 	}
 	if floor {
 		indices = indices[:min(len(indices), RetryBacklogMin)]
-	} else if live, limit := blockProp.backlog(peer); len(indices) > limit-live {
+	} else if live, limit := blockProp.backlog(peer, ec.missingOf); len(indices) > limit-live {
 		indices = indices[:max(limit-live, 0)]
 		if len(indices) == 0 {
 			return
@@ -523,7 +535,7 @@ func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll 
 // askParts sends peer a catch-up want for parts at the entry and records the claim.
 func (blockProp *Reactor) askParts(ec *entryClaims, peer *PeerState, parts *bits.BitArray) bool {
 	block := ec.prop.block
-	missingPartsCount := countRemainingParts(int(block.Total()), len(block.BitArray().GetTrueIndices()))
+	missingPartsCount := countRemainingParts(int(block.Total()), countSetParts(block.BitArray()))
 	if missingPartsCount == 0 {
 		return false
 	}
@@ -607,7 +619,7 @@ func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen m
 			continue
 		}
 		indices := single.GetTrueIndices()
-		live, limit := blockProp.backlog(thief)
+		live, limit := blockProp.backlog(thief, ec.missingOf)
 		window := blockProp.window(thief)
 		n := min(len(indices), window, limit-live)
 		if n <= 0 {
@@ -676,7 +688,7 @@ func victimFor(claimed []singleClaim, thiefRate int, idleBy time.Time, expired *
 		if expired != nil {
 			parts = parts.Sub(expired)
 		}
-		n := len(parts.GetTrueIndices())
+		n := countSetParts(parts)
 		if n == 0 {
 			continue
 		}
