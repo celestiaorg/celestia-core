@@ -736,6 +736,31 @@ func TestStalledScanSkipsHandOff(t *testing.T) {
 	r.claimMtx.Unlock()
 }
 
+// TestStalledWantKeepsRequests asserts that a want sent after a stall does not expire the
+// peer's older requests, as their parts may be read but not yet handled; once scans resume
+// it does.
+func TestStalledWantKeepsRequests(t *testing.T) {
+	r, peers, cb, total := newTipFixture(t, 3)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	ps := r.getPeer(peers[0].ID())
+	want := func(index int) *proptypes.WantParts {
+		return &proptypes.WantParts{Height: h, Round: round, Parts: createBitArray(total, []int{index}), MissingPartsCount: 1}
+	}
+	ps.AddRequests(h, round, createBitArray(total, []int{5}))
+	ageRequests(ps, h, round, 3*r.requestTimeout)
+
+	r.lastScan.Store(time.Now().Add(-2 * time.Second).UnixNano())
+	r.sendWant(ps, want(6))
+	reqs, _ := ps.GetRequests(h, round)
+	require.True(t, reqs.GetIndex(5), "a want after a stall keeps the older request")
+
+	ageRequests(ps, h, round, 3*r.requestTimeout)
+	r.lastScan.Store(time.Now().UnixNano())
+	r.sendWant(ps, want(7))
+	reqs, _ = ps.GetRequests(h, round)
+	require.False(t, reqs.GetIndex(5), "without a stall the expired request is cleared")
+}
+
 // TestRemovedPeerReopensRequestLimit asserts that a part held at the request limit by a
 // removed peer is requested from a fresh have.
 func TestRemovedPeerReopensRequestLimit(t *testing.T) {
