@@ -20,6 +20,12 @@ import (
 )
 
 const (
+	// maxUnrequestedMsgSize bounds messages from peers we are not waiting on
+	// for a block: status and block requests and responses without a block.
+	maxUnrequestedMsgSize = 1024
+)
+
+const (
 	// BlocksyncChannel is a channel for blocks and status updates (`BlockStore` height)
 	BlocksyncChannel = byte(0x40)
 
@@ -215,6 +221,13 @@ func (bcR *Reactor) GetChannels() []*p2p.ChannelDescriptor {
 			RecvMessageCapacity: MaxMsgSize,
 			MessageType:         &bcproto.Message{},
 			RecvMessagePrecheck: bcR.validateBlockSyncBytes,
+			// Only a peer we are waiting on for a block may send one.
+			PeerRecvMessageCapacity: func(peerID string) int {
+				if bcR.pool.awaitsBlockFrom(p2p.ID(peerID)) {
+					return MaxMsgSize
+				}
+				return maxUnrequestedMsgSize
+			},
 		},
 	}
 }
