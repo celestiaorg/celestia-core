@@ -567,7 +567,7 @@ func (blockProp *Reactor) expireRequests(ps *PeerState, height int64, round int3
 	prop, catchup, handedOff := blockProp.entryAt(height, round)
 	timeout, now := blockProp.requestTimeout, time.Now()
 	if catchup && !handedOff {
-		timeout = blockProp.catchupTimeout
+		timeout = catchupTimeout
 	}
 	if now.Sub(c.clock) < timeout {
 		return

@@ -135,12 +135,12 @@ func (blockProp *Reactor) measureProgress(entries []*proposalData, stalled bool)
 		if gained >= progressFloor(needed, first) || gained >= countSetParts(prop.block.MissingOriginal()) {
 			continue
 		}
-		if blockProp.tipHandoff.Load() && blockProp.isCurrentTip(prop) {
+		if blockProp.isCurrentTip(prop) {
 			blockProp.catchUpTip(prop, false)
 			continue
 		}
 		blockProp.pmtx.Lock()
-		if prop.handedOff && RetryHandOffPeers+prop.widen < blockProp.claimants {
+		if prop.handedOff && RetryHandOffPeers+prop.widen < retryClaimants {
 			prop.widen++
 		}
 		blockProp.pmtx.Unlock()
@@ -245,7 +245,7 @@ type entryClaims struct {
 	unclaimed     *bits.BitArray
 	claimantCount int
 	// at a fan-out entry each of up to maxClaimants claimants, from first, is asked for
-	// every missing part; elsewhere parts are claimed once, by up to blockProp.claimants.
+	// every missing part; elsewhere parts are claimed once, by up to retryClaimants.
 	// Requests from before handedAt do not make a claimant.
 	fanOut       bool
 	from         *PeerState
@@ -273,13 +273,13 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 	current := blockProp.proposals[height][round] == prop && prop.catchup
 	atHeight := height == blockProp.height
 	handedOff, handedAt, behind, from := prop.handedOff, prop.handedAt, prop.behind, prop.from
-	maxFanOut := min(RetryHandOffPeers+prop.widen, blockProp.claimants)
+	maxFanOut := min(RetryHandOffPeers+prop.widen, retryClaimants)
 	blockProp.pmtx.Unlock()
 	if !current {
 		return nil
 	}
 	ec := &entryClaims{prop: prop, height: height, round: round, claims: make(map[*PeerState]claim, len(peers)),
-		maxClaimants: blockProp.claimants}
+		maxClaimants: retryClaimants}
 	var sender *PeerState
 	for _, peer := range peers {
 		c := peer.Claim(height, round)
@@ -367,20 +367,20 @@ func (ec *entryClaims) accepted(peers []*PeerState) []*PeerState {
 	return accepted
 }
 
-// cappedRate returns the peer's held rate up to windowMax, as its window and backlog read it.
+// cappedRate returns the peer's held rate up to retryWindowMax, as its window and backlog read it.
 func (blockProp *Reactor) cappedRate(peer *PeerState) int {
-	return min(peer.HeldRate(), blockProp.windowMax)
+	return min(peer.HeldRate(), retryWindowMax)
 }
 
 // window returns how many catch-up parts one peer may have outstanding at an entry: one
 // second of its held rate, clamped to the reactor's window bounds.
 func (blockProp *Reactor) window(peer *PeerState) int {
-	return max(blockProp.cappedRate(peer), blockProp.windowMin)
+	return max(blockProp.cappedRate(peer), retryWindowMin)
 }
 
 // backlog returns the original parts asked of the peer and still missing at incomplete entries
 // above the committed height, and the most it may hold: RetryPeerBacklog of its held rate
-// capped at windowMax, so up to 2*windowMax, and at least RetryBacklogMin. A non-nil cache
+// capped at retryWindowMax, so up to 2*retryWindowMax, and at least RetryBacklogMin. A non-nil cache
 // keeps each entry's missing parts for the rest of a claim pass.
 func (blockProp *Reactor) backlog(peer *PeerState, cache map[*proposalData]*bits.BitArray) (live, limit int) {
 	rate := blockProp.cappedRate(peer)
@@ -603,7 +603,7 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen map[*PeerState]bool) {
 	now := time.Now()
 	askedBy := now.Add(-blockProp.requestTimeout)
-	idleBy := now.Add(-blockProp.catchupTimeout)
+	idleBy := now.Add(-catchupTimeout)
 	claimed := blockProp.singleClaimed(ec, askedBy, now)
 	for _, thief := range cands {
 		if len(claimed) == 0 {
@@ -634,7 +634,7 @@ func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen m
 }
 
 // singleClaim is a claimant's missing parts no other peer was asked for, its rate now, held
-// rate capped at windowMax, when it was last asked or sent a part there, and whether a part
+// rate capped at retryWindowMax, when it was last asked or sent a part there, and whether a part
 // arrived there since its last ask.
 type singleClaim struct {
 	parts      *bits.BitArray

@@ -29,11 +29,12 @@ type claimFixture struct {
 // newClaimFixture returns a fixture with a fixed window and the given peers, holding
 // every part but missing.
 func newClaimFixture(t *testing.T, peers, window int, missing ...int) *claimFixture {
+	setRetryClaimants(t, max(peers, 1))
+	setRetryWindow(t, window, window)
 	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
 	stopSwitchesOnCleanup(t, switches)
 	r := reactors[0]
 	r.ticker.Stop()
-	r.windowMin, r.windowMax = window, window
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
 	prop, parts, _, _ := createTestProposal(t, sm, pv, 1, 0, 2, 1000000)
@@ -152,7 +153,7 @@ func TestClaimWindowBoundsWant(t *testing.T) {
 // requests at an entry, each a disjoint window.
 func TestClaimantsHoldDisjointSlices(t *testing.T) {
 	f := newClaimFixture(t, 6, 4)
-	f.r.claimants = 4
+	setRetryClaimants(t, 4)
 	require.Greater(t, int(f.parts.Total()), 6*4)
 	f.r.retryWants()
 	n, all := f.claimants(f.height)
@@ -248,7 +249,7 @@ func TestHigherEntryWaitsForLowerClaims(t *testing.T) {
 	require.Equal(t, []int{0, 1, 2, 3}, f.asked(0, f.height))
 	require.Empty(t, f.asked(0, next), "the lower entry still has unclaimed parts")
 
-	f.r.windowMin, f.r.windowMax = 64, 64
+	setRetryWindow(t, 64, 64)
 	setRate(f.ps(0), 100) // a backlog above both entries
 	f.r.retryWants()
 	require.Len(t, f.asked(0, f.height), int(f.parts.Total()))
@@ -531,6 +532,7 @@ func newTipFixtureParts(t *testing.T, peers int) (*Reactor, []*recordingPeer, *p
 
 // newTipFixtureSized is newTipFixtureParts for a block of two txs of txSize bytes.
 func newTipFixtureSized(t *testing.T, peers, txSize int) (*Reactor, []*recordingPeer, *proptypes.CompactBlock, *types.PartSet) {
+	setRetryClaimants(t, max(peers, 1)) // every peer may claim
 	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
 	stopSwitchesOnCleanup(t, switches)
 	r := reactors[0]
@@ -855,7 +857,8 @@ func TestHavesSkipAskedParts(t *testing.T) {
 	t.Run("cached compact block", func(t *testing.T) {
 		r, peers, cb := setup(t)
 		h, round := cb.Proposal.Height, cb.Proposal.Round
-		r.claimants, r.windowMin, r.windowMax = 1, 4, 4
+		setRetryClaimants(t, 1)
+		setRetryWindow(t, 4, 4)
 		entry := tipEntry(r, h, round)
 		r.pmtx.Lock()
 		entry.catchup = true
@@ -1248,7 +1251,7 @@ func TestRequestTimeoutDefault(t *testing.T) {
 	require.Equal(t, 2*time.Second, CatchupRequestTimeout)
 	f := newClaimFixture(t, 2, 4)
 	require.Equal(t, time.Second, f.r.requestTimeout)
-	require.Equal(t, 2*time.Second, f.r.catchupTimeout)
+	require.Equal(t, 2*time.Second, catchupTimeout)
 	f.r.retryWants()
 	asked := f.asked(0, f.height)
 	f.deliver(1, f.asked(1, f.height)[0])
@@ -1443,8 +1446,8 @@ func TestBacklogAfterTipHandoffPauseResume(t *testing.T) {
 // part is asked again of one, then of the other once that expires, whatever the timeout.
 func TestPartExpiredAtEveryPeerIsAskedAgain(t *testing.T) {
 	for _, timeout := range []time.Duration{time.Second, 2 * time.Second} {
+		setCatchupTimeout(t, timeout)
 		f := newPauseFixture(t, 2)
-		f.r.catchupTimeout = timeout
 		h, total := f.height, int(f.parts.Total())
 		require.True(t, f.r.AddProposal(f.cb))
 		f.r.pmtx.Lock()
@@ -1793,7 +1796,7 @@ func TestRequeueExpiredSurvivesDeletedRound(t *testing.T) {
 // of 100 parts, as for a cached compact block, with the fixture's block as round 1.
 func newRoundsFixture(t *testing.T) *claimFixture {
 	f := newClaimFixture(t, 2, 4)
-	f.r.claimants = 1
+	setRetryClaimants(t, 1)
 	addCatchupEntry(f.r, f.height, 0, types.PartSetHeader{Total: 100, Hash: cmtrand.Bytes(32)})
 	f.r.retryWants()
 	n, _ := f.claimants(f.height)
