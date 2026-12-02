@@ -103,7 +103,7 @@ func TestReseedAfterRestart(t *testing.T) {
 				_, parts, has := r.GetProposal(prop.Height, prop.Round)
 				return has && parts.IsComplete() && parts.Header().Equals(psh)
 			}
-			require.Eventually(t, func() bool { return complete(r2) }, 3*2*catchupTimeout+5*time.Second, 50*time.Millisecond)
+			require.Eventually(t, func() bool { return complete(r2) }, 3*2*catchupTimeout()+5*time.Second, 50*time.Millisecond)
 
 			// r3's tip entry has no announcer left: r2 is a catch-up stub that relays no
 			// haves. Only the idle tip handoff asks for it before a commit.

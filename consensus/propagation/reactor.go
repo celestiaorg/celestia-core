@@ -73,13 +73,23 @@ const (
 	CatchupRequestTimeout = 2 * time.Second
 )
 
-// The catch-up timeout, window and claimants the reactor uses; tests override them via
-// export_test.go.
-var (
-	catchupTimeout = CatchupRequestTimeout
-	retryWindow    = RetryWindow
-	retryClaimants = RetryClaimants
-)
+// tunables are the catch-up timeout, window and claimants the reactor uses. They are
+// atomic so tests can override them (export_test.go) while earlier tests' reactors run.
+var tunables struct {
+	catchupTimeout atomic.Int64
+	retryWindow    atomic.Int64
+	retryClaimants atomic.Int64
+}
+
+func init() {
+	tunables.catchupTimeout.Store(int64(CatchupRequestTimeout))
+	tunables.retryWindow.Store(int64(RetryWindow))
+	tunables.retryClaimants.Store(int64(RetryClaimants))
+}
+
+func catchupTimeout() time.Duration { return time.Duration(tunables.catchupTimeout.Load()) }
+func retryWindow() int              { return int(tunables.retryWindow.Load()) }
+func retryClaimants() int           { return int(tunables.retryClaimants.Load()) }
 
 type Reactor struct {
 	p2p.BaseReactor // BaseService + p2p.Switch
