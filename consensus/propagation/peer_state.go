@@ -961,10 +961,10 @@ func (d *PeerState) ExpireClaim(height int64, round int32, clock time.Time, mark
 		rdata.expired = rdata.expired.Or(cleared)
 		rdata.refused = refused
 	}
-	// unserved: the peer sent no requested part anywhere since. The second such expiry in a
-	// row voids its rate; one alone may be a lost want. Claims asked before the last counted
-	// expiry count with it, as one scan expires them together.
-	if strike && !d.lastCreditAt.After(clock) && rdata.requestedAt.After(d.strikeAt) {
+	// unserved: the peer sent no requested part anywhere since the claim's oldest ask. The
+	// second such expiry in a row voids its rate; one alone may be a lost want. Claims asked
+	// before the last counted expiry count with it, as one scan expires them together.
+	if strike && !d.lastCreditAt.After(rdata.busySince) && rdata.requestedAt.After(d.strikeAt) {
 		d.strikeAt = time.Now()
 		if d.unserved++; d.unserved >= 2 {
 			d.nCredits = 0

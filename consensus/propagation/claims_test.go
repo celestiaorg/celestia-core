@@ -2076,6 +2076,29 @@ func TestUnservedStrikeOncePerAsk(t *testing.T) {
 	require.Zero(t, ps.HeldRate(), "a claim asked after it is a second")
 }
 
+// TestPartlyServedExpiryNoStrike asserts that a claim the peer answered in part before going
+// quiet expires without a strike: only a claim with no part since its oldest ask counts.
+func TestPartlyServedExpiryNoStrike(t *testing.T) {
+	f := newClaimFixture(t, 1, 16, 0, 1, 2, 3)
+	ps, total := f.ps(0), 2*int(f.parts.Total())
+	ps.AddRequests(f.height, 0, createBitArray(total, []int{0, 1, 2}))
+	setHeldRate(ps, 40, 10*time.Second)
+	ps.ReceivedPart(f.height, 0, 0, time.Time{}, false)
+	// the ask, then its one answer, both past the catch-up timeout
+	asked := time.Now().Add(-3 * f.r.catchupTimeout)
+	ps.mtx.Lock()
+	rdata := ps.state[f.height][0]
+	rdata.requestedAt, rdata.busySince = asked, asked
+	rdata.lastPartAt, ps.lastCreditAt = asked.Add(time.Millisecond), asked.Add(time.Millisecond)
+	ps.mtx.Unlock()
+
+	f.r.scan()
+	require.False(t, ps.Claim(f.height, 0).expired.IsEmpty(), "the claim expired")
+	ps.mtx.RLock()
+	defer ps.mtx.RUnlock()
+	require.Zero(t, ps.unserved, "a partly served claim is no strike")
+}
+
 // TestTakeOverVictimByRate asserts that a take-over needs the victim slow now and held: a
 // peer as fast as the thief whose current rate dips is spared once it served the claim, a
 // formerly fast one that trickles is not, and of two slow claimants the slower now is the
