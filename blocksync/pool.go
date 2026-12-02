@@ -482,6 +482,30 @@ func (pool *BlockPool) addBlock(peerID p2p.ID, block *types.Block, extCommit *ty
 	return nil, false
 }
 
+// awaitsBlockFrom reports whether the running pool would still store a block
+// from peerID: it has a request outstanding to the peer, or a request that
+// was re-sent to another peer and is not answered yet.
+func (pool *BlockPool) awaitsBlockFrom(peerID p2p.ID) bool {
+	if !pool.IsRunning() {
+		return false
+	}
+	pool.mtx.Lock()
+	defer pool.mtx.Unlock()
+	peer := pool.peers[peerID]
+	if peer == nil {
+		return false
+	}
+	if peer.numPending > 0 {
+		return true
+	}
+	for _, r := range pool.requesters {
+		if r.wouldStoreFrom(peerID) {
+			return true
+		}
+	}
+	return false
+}
+
 // Height returns the pool's height.
 func (pool *BlockPool) Height() int64 {
 	pool.mtx.Lock()
@@ -952,6 +976,14 @@ func (bpr *bpRequester) getExtendedCommit() *types.ExtendedCommit {
 	bpr.mtx.Lock()
 	defer bpr.mtx.Unlock()
 	return bpr.extCommit
+}
+
+// wouldStoreFrom reports whether setBlock would store a block from peerID.
+func (bpr *bpRequester) wouldStoreFrom(peerID p2p.ID) bool {
+	bpr.mtx.Lock()
+	defer bpr.mtx.Unlock()
+	_, ok := bpr.requestedFromPeers[peerID]
+	return ok && bpr.block == nil
 }
 
 // Returns true if we've requested a block from the given peer.

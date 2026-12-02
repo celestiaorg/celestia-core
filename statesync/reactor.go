@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	abci "github.com/cometbft/cometbft/abci/types"
@@ -14,6 +15,12 @@ import (
 	"github.com/cometbft/cometbft/proxy"
 	sm "github.com/cometbft/cometbft/state"
 	"github.com/cometbft/cometbft/types"
+)
+
+const (
+	// maxUnrequestedMsgSize bounds statesync messages when we are not
+	// syncing: snapshot and chunk requests.
+	maxUnrequestedMsgSize = 1024
 )
 
 const (
@@ -43,6 +50,8 @@ type Reactor struct {
 	// snapshots and chunks into the sync.
 	mtx    cmtsync.RWMutex
 	syncer *syncer
+	// syncing mirrors syncer != nil without the lock, for the receive path.
+	syncing atomic.Bool
 }
 
 // NewReactor creates a new state sync reactor.
@@ -63,6 +72,17 @@ func NewReactor(
 	return r
 }
 
+// recvCapacityFn allows messages up to capacity while a sync is running and
+// only small requests otherwise.
+func (r *Reactor) recvCapacityFn(capacity int) func(string) int {
+	return func(string) int {
+		if r.syncing.Load() {
+			return capacity
+		}
+		return maxUnrequestedMsgSize
+	}
+}
+
 // GetChannels implements p2p.Reactor.
 func (r *Reactor) GetChannels() []*p2p.ChannelDescriptor {
 	return []*p2p.ChannelDescriptor{
@@ -72,13 +92,16 @@ func (r *Reactor) GetChannels() []*p2p.ChannelDescriptor {
 			SendQueueCapacity:   10,
 			RecvMessageCapacity: snapshotMsgSize,
 			MessageType:         &ssproto.Message{},
+			// Snapshots and chunks only answer our requests while syncing.
+			PeerRecvMessageCapacity: r.recvCapacityFn(snapshotMsgSize),
 		},
 		{
-			ID:                  ChunkChannel,
-			Priority:            3,
-			SendQueueCapacity:   10,
-			RecvMessageCapacity: chunkMsgSize,
-			MessageType:         &ssproto.Message{},
+			ID:                      ChunkChannel,
+			Priority:                3,
+			SendQueueCapacity:       10,
+			RecvMessageCapacity:     chunkMsgSize,
+			MessageType:             &ssproto.Message{},
+			PeerRecvMessageCapacity: r.recvCapacityFn(chunkMsgSize),
 		},
 	}
 }
@@ -328,6 +351,7 @@ func (r *Reactor) Sync(stateProvider StateProvider, discoveryTime time.Duration)
 		return sm.State{}, nil, errors.New("a state sync is already in progress")
 	}
 	r.metrics.Syncing.Set(1)
+	r.syncing.Store(true)
 	r.syncer = newSyncer(r.cfg, r.Logger, r.conn, r.connQuery, stateProvider, r.tempDir)
 	r.syncer.setOnPeerRejected(func(peerID p2p.ID) {
 		peer := r.Switch.Peers().Get(peerID)
@@ -353,6 +377,7 @@ func (r *Reactor) Sync(stateProvider StateProvider, discoveryTime time.Duration)
 
 	r.mtx.Lock()
 	r.syncer = nil
+	r.syncing.Store(false)
 	r.metrics.Syncing.Set(0)
 	r.mtx.Unlock()
 	return state, commit, err

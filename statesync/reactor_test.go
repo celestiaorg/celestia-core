@@ -345,3 +345,13 @@ func TestReactor_Receive_CountsFailedTrySend(t *testing.T) {
 		})
 	}
 }
+
+func TestReactorRecvCapacityOnlyWhileSyncing(t *testing.T) {
+	r := NewReactor(*config.DefaultStateSyncConfig(), &proxymocks.AppConnSnapshot{}, nil, NopMetrics())
+	capacity := r.recvCapacityFn(chunkMsgSize)
+	require.Equal(t, maxUnrequestedMsgSize, capacity("peer"))
+	r.syncing.Store(true)
+	require.Equal(t, chunkMsgSize, capacity("peer"))
+	r.syncing.Store(false)
+	require.Equal(t, maxUnrequestedMsgSize, capacity("peer"))
+}

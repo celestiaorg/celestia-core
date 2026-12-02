@@ -3,6 +3,7 @@ package conn
 import (
 	"encoding/hex"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -704,4 +705,58 @@ func stopAll(t *testing.T, stoppers ...stopper) func() {
 			}
 		}
 	}
+}
+
+func TestRecvPacketMsgPeerCapacity(t *testing.T) {
+	var allowed atomic.Int64
+	desc := ChannelDescriptor{
+		ID:                  0x01,
+		Priority:            1,
+		RecvBufferCapacity:  1024,
+		RecvMessageCapacity: 64 * 1024,
+		PeerRecvMessageCapacity: func(peerID string) int {
+			require.Equal(t, "peer", peerID)
+			return int(allowed.Load())
+		},
+	}.ForPeer("peer")
+	ch := &Channel{desc: *desc, recving: make([]byte, 0, 1024), Logger: log.NewNopLogger()}
+	packet := func(eof bool) tmp2p.PacketMsg { return tmp2p.PacketMsg{Data: make([]byte, 1024), EOF: eof} }
+
+	allowed.Store(2048)
+	_, err := ch.recvPacketMsg(packet(false))
+	require.NoError(t, err)
+	// The limit is fixed for the message in flight.
+	allowed.Store(64 * 1024)
+	msg, err := ch.recvPacketMsg(packet(true))
+	require.NoError(t, err)
+	require.Len(t, msg, 2048)
+
+	// A message over the peer's limit is skipped without being buffered,
+	// and the connection carries on.
+	allowed.Store(1024)
+	for i := 0; i < 3; i++ {
+		msg, err = ch.recvPacketMsg(packet(false))
+		require.NoError(t, err)
+		require.Nil(t, msg)
+	}
+	require.Empty(t, ch.recving)
+	// The limit stays fixed while skipping.
+	allowed.Store(64 * 1024)
+	msg, err = ch.recvPacketMsg(packet(true))
+	require.NoError(t, err)
+	require.Nil(t, msg)
+	msg, err = ch.recvPacketMsg(packet(true))
+	require.NoError(t, err)
+	require.Len(t, msg, 1024, "the next message is received normally")
+
+	// RecvMessageCapacity still disconnects, while skipping too.
+	allowed.Store(1024)
+	for i := 0; i < 63; i++ {
+		_, err = ch.recvPacketMsg(packet(false))
+		require.NoError(t, err)
+	}
+	_, err = ch.recvPacketMsg(packet(false))
+	require.NoError(t, err)
+	_, err = ch.recvPacketMsg(packet(true))
+	require.Error(t, err)
 }
