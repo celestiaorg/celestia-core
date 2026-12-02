@@ -264,34 +264,15 @@ func TestMultipleRequestsPerPart(t *testing.T) {
 	assert.True(t, haves.GetIndex(0))
 }
 
-// ageRequests moves the peer's last request and last received part back by d, and its
-// credited parts at least as far.
+// ageRequests moves the peer's last request and last received part back by d.
 func ageRequests(ps *PeerState, height int64, round int32, d time.Duration) {
 	ps.mtx.Lock()
 	defer ps.mtx.Unlock()
-	at := time.Now().Add(-d) // one instant, so the aged ask reads as unserved
-	ps.state[height][round].requestedAt = at
-	ps.state[height][round].lastPartAt = at
+	ps.state[height][round].requestedAt = time.Now().Add(-d)
+	ps.state[height][round].lastPartAt = time.Now().Add(-d)
 	if ps.lastCreditAt.After(time.Now().Add(-d)) {
 		ps.lastCreditAt = time.Now().Add(-d) // and the peer silent for d
 	}
-	if ps.strikeAt.After(time.Now().Add(-d)) {
-		ps.strikeAt = ps.strikeAt.Add(-d) // still before the aged ask
-	}
-	for i := range ps.credits {
-		if ps.credits[i].at.After(time.Now().Add(-d)) {
-			ps.credits[i].at = time.Now().Add(-d)
-		}
-	}
-}
-
-// ageServedRequests is ageRequests for a peer that kept serving the claim: its last part
-// lands just after the aged ask.
-func ageServedRequests(ps *PeerState, height int64, round int32, d time.Duration) {
-	ageRequests(ps, height, round, d)
-	ps.mtx.Lock()
-	defer ps.mtx.Unlock()
-	ps.state[height][round].lastPartAt = ps.state[height][round].requestedAt.Add(time.Millisecond)
 }
 
 // TestTipExpiryRequeuesHaves asserts that a tip part at the request limit is requested

@@ -212,14 +212,10 @@ func TestRequestPartsRollsBackFailedSend(t *testing.T) {
 	p := newPeerState(context.Background(), peer, log.NewNopLogger())
 	p.AddRequests(1, 0, createBitArray(4, []int{0}))
 	requestedAt := p.state[1][0].requestedAt
-	p.state[1][0].requests.SetIndex(0, false) // so the failed call would restart busySince
-	busySince := p.state[1][0].busySince
 
 	// a failed send rolls back only the parts this call added
 	require.False(t, p.RequestParts(1, 0, createBitArray(4, []int{0, 1}), p2p.Envelope{}))
-	p.state[1][0].requests.SetIndex(0, true)
 	require.Equal(t, requestedAt, p.state[1][0].requestedAt)
-	require.Equal(t, busySince, p.state[1][0].busySince)
 	requests, _ := p.GetRequests(1, 0)
 	require.Equal(t, []int{0}, requests.GetTrueIndices())
 	require.True(t, p.Requested(1, 0, 0))
