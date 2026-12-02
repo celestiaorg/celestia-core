@@ -95,7 +95,7 @@ func TestReseedAfterRestart(t *testing.T) {
 		require.Eventually(t, func() bool {
 			_, parts, has := r.GetProposal(prop.Height, prop.Round)
 			return has && parts.IsComplete()
-		}, 3*2*catchupTimeout+5*time.Second, 50*time.Millisecond)
+		}, 3*2*catchupTimeout()+5*time.Second, 50*time.Millisecond)
 		_, parts, _ := r.GetProposal(prop.Height, prop.Round)
 		require.Equal(t, psh, parts.Header())
 	}
