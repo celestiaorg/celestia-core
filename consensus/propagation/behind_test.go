@@ -271,7 +271,7 @@ func TestBehindTipNoReaskStorm(t *testing.T) {
 		// the others are silent for 1.2 s at the scan, past the tip timeout, within catch-up's.
 		for i, ps := range states {
 			if _, ok := ps.GetRequests(h, round); ok && (i+step)%2 != 0 {
-				ageRequests(ps, h, round, 1200*time.Millisecond)
+				ageServedRequests(ps, h, round, 1200*time.Millisecond)
 			}
 		}
 		r.scan()
