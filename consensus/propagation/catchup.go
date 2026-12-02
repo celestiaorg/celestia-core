@@ -96,7 +96,7 @@ func (blockProp *Reactor) handOffIdleTip(entries []*proposalData, peers []*PeerS
 			prop.partCount, prop.lastProgress = count, now
 		}
 		height, round := prop.compactBlock.Proposal.Height, prop.compactBlock.Proposal.Round
-		if !blockProp.tipHandoff.Load() || now.Sub(prop.lastProgress) < blockProp.requestTimeout ||
+		if now.Sub(prop.lastProgress) < blockProp.requestTimeout ||
 			!blockProp.isCurrentTip(prop) || prop.block.IsComplete() {
 			continue
 		}
@@ -301,11 +301,11 @@ func (ec *entryClaims) expiredAtAll(cands []*PeerState) *bits.BitArray {
 // expired at the peer only if in expiredAll.
 func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll *bits.BitArray, newClaimant bool) {
 	c := ec.claims[peer]
-	outstanding, window := c.outstanding(), blockProp.window
+	outstanding, window := c.outstanding(), retryWindow
 	if outstanding > window/2 {
 		return
 	}
-	if outstanding == 0 && (!newClaimant || ec.claimantCount >= blockProp.claimants) {
+	if outstanding == 0 && (!newClaimant || ec.claimantCount >= retryClaimants) {
 		return
 	}
 	parts := ec.unclaimed
@@ -382,7 +382,7 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 		return
 	}
 	c := peer.Claim(height, round)
-	if c.refused || c.outstanding() == 0 || c.outstanding() > blockProp.window/2 {
+	if c.refused || c.outstanding() == 0 || c.outstanding() > retryWindow/2 {
 		return
 	}
 	blockProp.claimMtx.Lock()
