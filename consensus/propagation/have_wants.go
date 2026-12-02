@@ -502,8 +502,11 @@ func (blockProp *Reactor) sendWant(ps *PeerState, want *proptypes.WantParts) {
 		Message:   want.ToProto(),
 	}
 
-	// clear expired requests first, so adding new ones does not revive them.
-	blockProp.expireRequests(ps, want.Height, want.Round, nil)
+	// clear expired requests first, so adding new ones does not revive them; not after a
+	// stall, while the parts the peer sent meanwhile are still unread.
+	if !blockProp.stalled() {
+		blockProp.expireRequests(ps, want.Height, want.Round, nil)
+	}
 	if !ps.RequestParts(want.Height, want.Round, want.Parts, e) {
 		blockProp.Logger.Error("failed to send part state", "peer", ps.peer.ID(), "height", want.Height, "round", want.Round)
 		return
