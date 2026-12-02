@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"sort"
 
-	"github.com/cometbft/cometbft/types"
+	cmttypes "github.com/cometbft/cometbft/types"
 )
 
 // reapOrder tracks, during one reap, the txs of every signer that cosigned a
@@ -50,7 +50,7 @@ type cosignedTx struct {
 
 // newReapOrder returns the order for a reap of a pool with the given txs that
 // have cosigners. It returns nil if there are none.
-func newReapOrder(multiSignerTxs map[types.TxKey]*wrappedTx, setsBySigner map[string]*txSet) *reapOrder {
+func newReapOrder(multiSignerTxs map[cmttypes.TxKey]*wrappedTx, setsBySigner map[string]*txSet) *reapOrder {
 	if len(multiSignerTxs) == 0 {
 		return nil
 	}

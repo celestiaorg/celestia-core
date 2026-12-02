@@ -8,7 +8,7 @@ import (
 
 	abci "github.com/cometbft/cometbft/abci/types"
 	"github.com/cometbft/cometbft/mempool"
-	"github.com/cometbft/cometbft/types"
+	cmttypes "github.com/cometbft/cometbft/types"
 )
 
 // cosignedBy returns the cosigners of a tx that one other signer signed.
@@ -232,7 +232,7 @@ func TestReapStopsWaitingOnceCosignedTxIsRemoved(t *testing.T) {
 		{name: "bob-2", signer: "bob", sequence: 2, priority: 30},
 		{name: "alice-bob-1", signer: "alice", sequence: 1, priority: 10, cosigners: cosignedBy("bob", 1)},
 	}
-	cosignedKey := types.Tx("alice-bob-1").Key()
+	cosignedKey := cmttypes.Tx("alice-bob-1").Key()
 
 	t.Run("remove", func(t *testing.T) {
 		txmp, names := newReapTestPool(t, txs)
@@ -259,7 +259,7 @@ func TestReapStopsWaitingOnceCosignedTxIsRemoved(t *testing.T) {
 func TestPoolStoresCosignersFromCheckTx(t *testing.T) {
 	txmp := setup(t, 0)
 
-	cosignedTx := types.Tx(testCosignedSenderPrefix + "=key=1")
+	cosignedTx := cmttypes.Tx(testCosignedSenderPrefix + "=key=1")
 	require.NoError(t, txmp.CheckTx(cosignedTx, nil, mempool.TxInfo{}))
 	wtx := txmp.store.get(cosignedTx.Key())
 	require.NotNil(t, wtx)
