@@ -269,8 +269,9 @@ func TestMultipleRequestsPerPart(t *testing.T) {
 func ageRequests(ps *PeerState, height int64, round int32, d time.Duration) {
 	ps.mtx.Lock()
 	defer ps.mtx.Unlock()
-	ps.state[height][round].requestedAt = time.Now().Add(-d)
-	ps.state[height][round].lastPartAt = time.Now().Add(-d)
+	at := time.Now().Add(-d) // one instant, so the aged ask reads as unserved
+	ps.state[height][round].requestedAt = at
+	ps.state[height][round].lastPartAt = at
 	if ps.lastCreditAt.After(time.Now().Add(-d)) {
 		ps.lastCreditAt = time.Now().Add(-d) // and the peer silent for d
 	}

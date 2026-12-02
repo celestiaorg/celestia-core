@@ -2028,12 +2028,16 @@ func TestUnservedStrikeOncePerAsk(t *testing.T) {
 }
 
 // TestTakeOverVictimByRate asserts that a take-over needs the victim slow now and held: a
-// peer as fast as the thief whose current rate dips is spared, a formerly fast one that
-// trickles is not, and of two slow claimants the slower now is the victim, not the larger.
+// peer as fast as the thief whose current rate dips is spared once it served the claim, a
+// formerly fast one that trickles is not, and of two slow claimants the slower now is the
+// victim, not the larger.
 func TestTakeOverVictimByRate(t *testing.T) {
 	t.Run("equal share, jittery rate", func(t *testing.T) {
 		f, victim, thief := takeOverFixture(t, 0, 0)
 		f.r.windowMax = 64 // above the held rates
+		victim.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{8}))
+		f.age(0, f.height, 1500*time.Millisecond)
+		victim.ReceivedPart(f.height, 0, 8, time.Time{}, false) // a part since the ask
 		setHeldRate(victim, 20, 1500*time.Millisecond)
 		setHeldRate(thief, 20, 1500*time.Millisecond)
 		require.Less(t, 2*victim.Rate(time.Now()), thief.HeldRate())
@@ -2066,6 +2070,58 @@ func TestTakeOverVictimByRate(t *testing.T) {
 		f.r.scan()
 		require.Equal(t, []int{6, 7}, f.asked(2, f.height))
 	})
+}
+
+// TestUnservedClaimTakenOverDespiteHeldRate asserts that a held rate does not shield a claim
+// that got no part since its ask: the victim's past speed says nothing of this claim.
+func TestUnservedClaimTakenOverDespiteHeldRate(t *testing.T) {
+	f, victim, thief := takeOverFixture(t, 0, 0)
+	f.r.windowMax = 64 // above the held rates
+	setHeldRate(victim, 40, 1500*time.Millisecond)
+	setHeldRate(thief, 30, time.Second)
+	require.Less(t, 2*victim.Rate(time.Now()), thief.HeldRate(), "slow now")
+	require.GreaterOrEqual(t, 3*f.r.cappedRate(victim), thief.HeldRate(), "a held rate that would shield a served claim")
+	f.r.scan()
+	require.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7}, f.asked(1, f.height))
+}
+
+// TestVictimFor asserts that a claim slow now is taken over unless it was served since its
+// ask at a held rate near the thief's, and a claim idle past idleBy is taken whatever the rates.
+func TestVictimFor(t *testing.T) {
+	now := time.Now()
+	idleBy := now.Add(-time.Second)
+	parts := createBitArray(16, []int{0, 1, 2})
+	for _, tc := range []struct {
+		name   string
+		claim  singleClaim
+		victim bool
+	}{
+		{"unserved, high held, low rate", singleClaim{rate: 1, held: 40, active: now}, true},
+		{"served, high held, low rate", singleClaim{rate: 1, held: 40, active: now, served: true}, false},
+		{"served, low held, low rate", singleClaim{rate: 1, held: 5, active: now, served: true}, true},
+		{"unserved, high rate", singleClaim{rate: 15, held: 40, active: now}, false},
+		{"idle, served, high rate", singleClaim{rate: 40, held: 40, active: now.Add(-2 * time.Second), served: true}, true},
+	} {
+		tc.claim.parts = parts
+		got := victimFor([]singleClaim{tc.claim}, 30, idleBy, nil)
+		require.Equal(t, tc.victim, got != nil, tc.name)
+	}
+}
+
+// TestCandidatesAboveHeightFirst asserts that a drained peer above the entry's height is
+// asked before a faster one at it, which may still be fetching the entry itself.
+func TestCandidatesAboveHeightFirst(t *testing.T) {
+	for range 20 { // candidates are shuffled
+		f := newClaimFixture(t, 2, 16)
+		f.r.claimants = 1
+		same, above := f.ps(0), f.ps(1)
+		same.SetConsensusPeerState(&MockPeerStateEditor{height: f.height})
+		setHeldRate(same, 40, 1500*time.Millisecond)
+		setHeldRate(above, 10, 1500*time.Millisecond)
+		f.r.retryWants()
+		require.Empty(t, f.asked(0, f.height), "the peer at the entry's height")
+		require.Len(t, f.asked(1, f.height), 16)
+	}
 }
 
 // TestStalledClaimTakenOverAtAnyRate asserts that a claim with no part for the catch-up

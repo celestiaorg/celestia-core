@@ -301,17 +301,28 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 	return ec
 }
 
-// candidates returns the accepted peers, existing claimants first, then the others by
-// held rate, fastest first. The sender of a fan-out entry comes first of all.
+// candidates returns the accepted peers, existing claimants first, then the others above
+// the entry's height before those at it, each by held rate, fastest first. The sender of a
+// fan-out entry comes first of all.
 func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 	accepted := shuffle(ec.accepted(peers))
 	rates := make(map[*PeerState]int, len(accepted))
+	above := make(map[*PeerState]bool, len(accepted))
 	for _, peer := range accepted {
 		rates[peer] = peer.HeldRate()
+		above[peer] = peer.consensusPeerState.GetHeight() > ec.height
 	}
 	sort.SliceStable(accepted, func(i, j int) bool {
-		a, b := ec.joined(ec.claims[accepted[i]]), ec.joined(ec.claims[accepted[j]])
-		return a && !b || !a && !b && rates[accepted[i]] > rates[accepted[j]]
+		p, q := accepted[i], accepted[j]
+		a, b := ec.joined(ec.claims[p]), ec.joined(ec.claims[q])
+		switch {
+		case a || b:
+			return a && !b
+		case above[p] != above[q]:
+			return above[p] // a peer at the entry's height may still be fetching it
+		default:
+			return rates[p] > rates[q]
+		}
 	})
 	if i := slices.Index(accepted, ec.from); i > 0 {
 		accepted = slices.Insert(slices.Delete(accepted, i, i+1), 0, ec.from)
@@ -596,11 +607,13 @@ func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen m
 }
 
 // singleClaim is a claimant's missing parts no other peer was asked for, its rate now, held
-// rate capped at windowMax, and when it was last asked or sent a part there.
+// rate capped at windowMax, when it was last asked or sent a part there, and whether a part
+// arrived there since its last ask.
 type singleClaim struct {
 	parts      *bits.BitArray
 	rate, held int
 	active     time.Time
+	served     bool
 }
 
 // singleClaimed returns the claims of the claimants last asked by askedBy that hold missing
@@ -623,7 +636,7 @@ func (blockProp *Reactor) singleClaimed(ec *entryClaims, askedBy, now time.Time)
 				active = c.lastPartAt
 			}
 			claimed = append(claimed, singleClaim{parts: single, rate: peer.Rate(now),
-				held: blockProp.cappedRate(peer), active: active})
+				held: blockProp.cappedRate(peer), active: active, served: c.lastPartAt.After(c.askedAt)})
 		}
 	}
 	return claimed
@@ -631,7 +644,7 @@ func (blockProp *Reactor) singleClaimed(ec *entryClaims, askedBy, now time.Time)
 
 // victimFor returns the parts, less those expired at the thief, of the claim a thief of held
 // rate thiefRate takes over, or nil: the slowest claim idle since idleBy or well below that
-// rate, then the largest.
+// rate, then the largest. A held rate shields only a claim served since its ask.
 func victimFor(claimed []singleClaim, thiefRate int, idleBy time.Time, expired *bits.BitArray) *bits.BitArray {
 	var (
 		best      *bits.BitArray
@@ -640,7 +653,8 @@ func victimFor(claimed []singleClaim, thiefRate int, idleBy time.Time, expired *
 	)
 	for _, v := range claimed {
 		// a claim with no part for the catch-up timeout is stalled, whatever the rates.
-		if v.active.After(idleBy) && (2*v.rate >= thiefRate || 3*v.held >= thiefRate) {
+		shielded := 2*v.rate >= thiefRate || v.served && 3*v.held >= thiefRate
+		if v.active.After(idleBy) && shielded {
 			continue
 		}
 		parts := v.parts
