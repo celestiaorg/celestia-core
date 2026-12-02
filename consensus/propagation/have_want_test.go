@@ -285,6 +285,15 @@ func ageRequests(ps *PeerState, height int64, round int32, d time.Duration) {
 	}
 }
 
+// ageServedRequests is ageRequests for a peer that kept serving the claim: its last part
+// lands just after the aged ask.
+func ageServedRequests(ps *PeerState, height int64, round int32, d time.Duration) {
+	ageRequests(ps, height, round, d)
+	ps.mtx.Lock()
+	defer ps.mtx.Unlock()
+	ps.state[height][round].lastPartAt = ps.state[height][round].requestedAt.Add(time.Millisecond)
+}
+
 // TestTipExpiryRequeuesHaves asserts that a tip part at the request limit is requested
 // from another peer that announced it once the first request expires, with no new have.
 func TestTipExpiryRequeuesHaves(t *testing.T) {
