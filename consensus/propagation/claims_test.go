@@ -745,7 +745,7 @@ func TestRequestTimeoutDefault(t *testing.T) {
 	require.Equal(t, 2*time.Second, CatchupRequestTimeout)
 	f := newClaimFixture(t, 2, 4)
 	require.Equal(t, time.Second, f.r.requestTimeout)
-	require.Equal(t, 2*time.Second, catchupTimeout)
+	require.Equal(t, 2*time.Second, catchupTimeout())
 	f.r.retryWants()
 	asked := f.asked(0, f.height)
 	f.deliver(1, f.asked(1, f.height)[0])
