@@ -29,7 +29,6 @@ type claimFixture struct {
 // newClaimFixture returns a fixture with a fixed window and the given peers, holding
 // every part but missing.
 func newClaimFixture(t *testing.T, peers, window int, missing ...int) *claimFixture {
-	setRetryClaimants(t, max(peers, 1))
 	setRetryWindow(t, window, window)
 	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
 	stopSwitchesOnCleanup(t, switches)
@@ -196,7 +195,7 @@ func TestRefillAtHalfWindow(t *testing.T) {
 // credited rate, clamped to the window bounds.
 func TestAdaptiveWindowFollowsRate(t *testing.T) {
 	f := newClaimFixture(t, 3, 4)
-	f.r.windowMin, f.r.windowMax = 4, 8
+	setRetryWindow(t, 4, 8)
 	setRate(f.ps(0), 6)
 	setRate(f.ps(1), 100)
 	require.Equal(t, 6, f.r.window(f.ps(0)))
@@ -213,7 +212,7 @@ func TestAdaptiveWindowFollowsRate(t *testing.T) {
 	creditAt(ps, asked, asked.Add(time.Second/7))
 	require.Equal(t, 7, f.r.window(ps), "a part 50 s later, 1/7 s after its ask")
 
-	f.r.claimants = 1
+	setRetryClaimants(t, 1)
 	f.ps(1).SetConsensusPeerState(&MockPeerStateEditor{height: 0})
 	f.ps(2).SetConsensusPeerState(&MockPeerStateEditor{height: 0})
 	f.r.retryWants()
@@ -482,7 +481,7 @@ func TestStalledScanTakesNothingOver(t *testing.T) {
 // the victim holds when they fit the thief's window.
 func TestTakeOverTakesAllSingleClaimed(t *testing.T) {
 	f, _, _ := takeOverFixture(t, 4, 20)
-	f.r.windowMin, f.r.windowMax = 64, 64
+	setRetryWindow(t, 64, 64)
 	f.r.scan()
 	require.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7}, f.asked(1, f.height))
 }
@@ -532,7 +531,6 @@ func newTipFixtureParts(t *testing.T, peers int) (*Reactor, []*recordingPeer, *p
 
 // newTipFixtureSized is newTipFixtureParts for a block of two txs of txSize bytes.
 func newTipFixtureSized(t *testing.T, peers, txSize int) (*Reactor, []*recordingPeer, *proptypes.CompactBlock, *types.PartSet) {
-	setRetryClaimants(t, max(peers, 1)) // every peer may claim
 	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
 	stopSwitchesOnCleanup(t, switches)
 	r := reactors[0]
@@ -595,7 +593,7 @@ func TestIdleTipHandedToClaimPass(t *testing.T) {
 // sender of its compact block if sender.
 func handOffFixture(t *testing.T, sender bool) (*Reactor, []*recordingPeer, *proptypes.CompactBlock, []int, *types.PartSet) {
 	r, peers, cb, parts := newTipFixtureParts(t, 3)
-	r.windowMin, r.windowMax = 32, 32 // above the missing parts
+	setRetryWindow(t, 32, 32) // above the missing parts
 	for i, rate := range []int{20, 40, 30} {
 		setHeldRate(r.getPeer(peers[i].ID()), rate, time.Second)
 	}
@@ -637,7 +635,7 @@ func TestHandOffAsksSenderAndFastest(t *testing.T) {
 func TestHandOffIgnoresTipRequests(t *testing.T) {
 	r, peers, cb, parts := newTipFixtureParts(t, 7)
 	h, round := cb.Proposal.Height, cb.Proposal.Round
-	r.windowMin, r.windowMax = 32, 32 // above the missing parts
+	setRetryWindow(t, 32, 32) // above the missing parts
 	total := int(parts.Total())
 	for i, rp := range peers {
 		ps := r.getPeer(rp.ID())
@@ -673,7 +671,7 @@ func TestHandOffIgnoresTipRequests(t *testing.T) {
 func TestHandOffSmallWindowBoundsClaimants(t *testing.T) {
 	r, peers, cb, parts := newTipFixtureParts(t, 6)
 	h, round := cb.Proposal.Height, cb.Proposal.Round
-	r.windowMin, r.windowMax = 8, 8 // below the missing parts
+	setRetryWindow(t, 8, 8) // below the missing parts
 	total := int(parts.Total())
 	require.Greater(t, total, 8*RetryHandOffPeers)
 	for i, rp := range peers {
@@ -1053,7 +1051,7 @@ func TestDrainedThiefTakesOverAtHeldRate(t *testing.T) {
 		want   []int
 	}{{16, []int{0, 1, 2, 3, 4, 5, 6, 7}}, {4, []int{4, 5, 6, 7}}} {
 		f, _, thief := takeOverFixture(t, 2, 0)
-		f.r.windowMin, f.r.windowMax = tc.window, tc.window
+		setRetryWindow(t, tc.window, tc.window)
 		setHeldRate(thief, 20, 2500*time.Millisecond)
 		require.Zero(t, thief.Rate(time.Now()))
 		require.Equal(t, 20, thief.HeldRate())
@@ -1096,12 +1094,12 @@ func TestStallingThiefLosesRate(t *testing.T) {
 	setHeldRate(thief, 20, 10*time.Second)
 	f.r.scan()
 	require.Equal(t, []int{4, 5, 6, 7}, f.asked(1, f.height))
-	f.age(1, f.height, 2*f.r.catchupTimeout)
+	f.age(1, f.height, 2*catchupTimeout)
 	f.deliver(0, 0)
 	f.r.scan()
 	require.Equal(t, 20, thief.HeldRate(), "one unserved claim keeps the held rate")
 	require.NotEmpty(t, f.asked(1, f.height), "and the thief takes over again")
-	f.age(1, f.height, 2*f.r.catchupTimeout)
+	f.age(1, f.height, 2*catchupTimeout)
 	f.deliver(0, 1)
 	f.r.scan()
 	require.Zero(t, thief.HeldRate(), "a second in a row voids it")
@@ -1167,7 +1165,7 @@ func TestLostAskKeepsThiefRate(t *testing.T) {
 	slow.AddRequests(f.height, 0, createBitArray(2*total, []int{0, 1, 2, 3, 4, 5, 6, 7}))
 	fast.AddRequests(f.height, 0, createBitArray(2*total, []int{total, total + 1, total + 2, total + 3}))
 	setHeldRate(fast, 40, 10*time.Second)
-	f.age(1, f.height, 2*f.r.catchupTimeout)
+	f.age(1, f.height, 2*catchupTimeout)
 	f.deliver(0, 0)
 	f.r.scan()
 	require.Empty(t, f.asked(1, f.height), "the lost ask expired")
@@ -1485,7 +1483,7 @@ func TestPartExpiredAtEveryPeerIsAskedAgain(t *testing.T) {
 // over up to the window of its held rate, not the minimum window.
 func TestTakeOverWindowAtHeldRate(t *testing.T) {
 	f, _, thief := takeOverFixture(t, 1, 0)
-	f.r.windowMin, f.r.windowMax = 4, 16
+	setRetryWindow(t, 4, 16)
 	setHeldRate(thief, 12, 1500*time.Millisecond)
 	f.r.scan()
 	require.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7}, f.asked(1, f.height))
@@ -1500,7 +1498,7 @@ func TestFastPeerAskedShortfallAfterSmallAsk(t *testing.T) {
 		missing[i] = i
 	}
 	f := newClaimFixture(t, 2, 16, missing...)
-	f.r.windowMin, f.r.windowMax = 16, 128
+	setRetryWindow(t, 16, 128)
 	fast, trickler := f.ps(0), f.ps(1)
 	asked := time.Now().Add(-12 * time.Second)
 	for i := 1; i <= 32; i++ {
@@ -1535,7 +1533,7 @@ func TestOwnStallNotChargedToPeer(t *testing.T) {
 				missing[i] = i
 			}
 			f := newClaimFixture(t, 2, 16, missing...)
-			f.r.windowMin, f.r.windowMax = 16, 128
+			setRetryWindow(t, 16, 128)
 			fast, trickler := f.ps(0), f.ps(1)
 			setHeldRate(fast, 40, 10200*time.Millisecond)
 			setHeldRate(trickler, 8, 100*time.Millisecond)
@@ -1624,7 +1622,7 @@ func TestBacklogFloorAdmitsBestCandidate(t *testing.T) {
 func TestCandidatesFastestFirst(t *testing.T) {
 	for range 20 {
 		f := newClaimFixture(t, 2, 16)
-		f.r.claimants = 1
+		setRetryClaimants(t, 1)
 		setHeldRate(f.ps(0), 5, 1500*time.Millisecond)
 		setHeldRate(f.ps(1), 30, 1500*time.Millisecond)
 		f.r.retryWants()
@@ -1639,7 +1637,7 @@ func TestCandidatesFastestFirst(t *testing.T) {
 func TestBurstDoesNotOutrankSteadyPeer(t *testing.T) {
 	for range 20 { // candidates are shuffled
 		f := newClaimFixture(t, 3, 16)
-		f.r.claimants = 1
+		setRetryClaimants(t, 1)
 		burst, steady, probed := f.ps(0), f.ps(1), f.ps(2)
 		asked := time.Now().Add(-time.Second)
 		read := asked.Add(50 * time.Millisecond)
@@ -2091,15 +2089,15 @@ func TestUnservedStrikeOncePerAsk(t *testing.T) {
 	ps.AddRequests(f.height, 0, createBitArray(total, []int{0, 1}))
 	ps.AddRequests(next, 0, createBitArray(total, []int{0, 1}))
 	setHeldRate(ps, 40, 10*time.Second)
-	f.age(0, f.height, 3*f.r.catchupTimeout)
-	f.age(0, next, 3*f.r.catchupTimeout)
+	f.age(0, f.height, 3*catchupTimeout)
+	f.age(0, next, 3*catchupTimeout)
 	f.r.scan()
 	require.False(t, ps.Claim(f.height, 0).expired.IsEmpty(), "both claims expired")
 	require.False(t, ps.Claim(next, 0).expired.IsEmpty())
 	require.Equal(t, 40, ps.HeldRate(), "one scan's expiries are one strike")
 
 	ps.AddRequests(next, 0, createBitArray(total, []int{2}))
-	f.age(0, next, 3*f.r.catchupTimeout)
+	f.age(0, next, 3*catchupTimeout)
 	f.r.scan()
 	require.Zero(t, ps.HeldRate(), "a claim asked after it is a second")
 }
@@ -2113,7 +2111,7 @@ func TestPartlyServedExpiryNoStrike(t *testing.T) {
 	setHeldRate(ps, 40, 10*time.Second)
 	ps.ReceivedPart(f.height, 0, 0, time.Time{}, false)
 	// the ask, then its one answer, both past the catch-up timeout
-	asked := time.Now().Add(-3 * f.r.catchupTimeout)
+	asked := time.Now().Add(-3 * catchupTimeout)
 	ps.mtx.Lock()
 	rdata := ps.state[f.height][0]
 	rdata.requestedAt, rdata.busySince = asked, asked
@@ -2134,7 +2132,7 @@ func TestPartlyServedExpiryNoStrike(t *testing.T) {
 func TestTakeOverVictimByRate(t *testing.T) {
 	t.Run("equal share, jittery rate", func(t *testing.T) {
 		f, victim, thief := takeOverFixture(t, 0, 0)
-		f.r.windowMax = 64 // above the held rates
+		setRetryWindow(t, retryWindowMin, 64) // above the held rates
 		victim.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{8}))
 		f.age(0, f.height, 1500*time.Millisecond)
 		victim.ReceivedPart(f.height, 0, 8, time.Time{}, false) // a part since the ask
@@ -2146,7 +2144,7 @@ func TestTakeOverVictimByRate(t *testing.T) {
 	})
 	t.Run("formerly fast, trickling", func(t *testing.T) {
 		f, victim, thief := takeOverFixture(t, 0, 0)
-		f.r.windowMax = 64
+		setRetryWindow(t, retryWindowMin, 64)
 		now := time.Now()
 		setHeldRate(victim, 40, 3*time.Second)
 		creditAt(victim, now.Add(-3*time.Second), now.Add(-2*time.Second))
@@ -2176,7 +2174,7 @@ func TestTakeOverVictimByRate(t *testing.T) {
 // that got no part since its ask: the victim's past speed says nothing of this claim.
 func TestUnservedClaimTakenOverDespiteHeldRate(t *testing.T) {
 	f, victim, thief := takeOverFixture(t, 0, 0)
-	f.r.windowMax = 64 // above the held rates
+	setRetryWindow(t, retryWindowMin, 64) // above the held rates
 	setHeldRate(victim, 40, 1500*time.Millisecond)
 	setHeldRate(thief, 30, time.Second)
 	require.Less(t, 2*victim.Rate(time.Now()), thief.HeldRate(), "slow now")
@@ -2213,7 +2211,7 @@ func TestVictimFor(t *testing.T) {
 func TestCandidatesAboveHeightFirst(t *testing.T) {
 	for range 20 { // candidates are shuffled
 		f := newClaimFixture(t, 2, 16)
-		f.r.claimants = 1
+		setRetryClaimants(t, 1)
 		same, above := f.ps(0), f.ps(1)
 		same.SetConsensusPeerState(&MockPeerStateEditor{height: f.height})
 		setHeldRate(same, 40, 1500*time.Millisecond)
@@ -2241,7 +2239,7 @@ func TestStalledClaimTakenOverAtAnyRate(t *testing.T) {
 	victim, thief := f.ps(0), f.ps(1)
 	total := 2 * int(f.parts.Total())
 	victim.AddRequests(f.height, 1, createBitArray(total, []int{0, 1, 2, 3, 4, 5, 6, 7}))
-	ageRequests(victim, f.height, 1, f.r.catchupTimeout)
+	ageRequests(victim, f.height, 1, catchupTimeout)
 	victim.AddRequests(f.height, 0, createBitArray(total, []int{0, 1, 2, 3}))
 	for i := range 4 {
 		victim.ReceivedPart(f.height, 0, uint32(i), time.Time{}, false)
@@ -2406,7 +2404,7 @@ func TestHandOffWidensWithoutProgress(t *testing.T) {
 // hand-off take no fan-out slot: the two fastest other peers are still asked.
 func TestHandOffSenderRequestsNotCounted(t *testing.T) {
 	r, peers, cb, parts := newTipFixtureParts(t, 4)
-	r.windowMin, r.windowMax = 32, 32 // above the missing parts
+	setRetryWindow(t, 32, 32) // above the missing parts
 	for i, rate := range []int{20, 20, 40, 30} {
 		setHeldRate(r.getPeer(peers[i].ID()), rate, time.Second)
 	}
@@ -2427,7 +2425,7 @@ func TestHandOffSenderRequestsNotCounted(t *testing.T) {
 // to at most the claimant bound.
 func TestHandOffWidenBoundedByClaimants(t *testing.T) {
 	r, peers, cb, _, _ := handOffFixture(t, true)
-	r.claimants = 3
+	setRetryClaimants(t, 3)
 	for range 5 {
 		setTipProgress(r, cb.Proposal.Height, cb.Proposal.Round, r.requestTimeout)
 		r.scan()
@@ -2436,7 +2434,7 @@ func TestHandOffWidenBoundedByClaimants(t *testing.T) {
 	r.pmtx.Lock()
 	widen := entry.widen
 	r.pmtx.Unlock()
-	require.Equal(t, r.claimants-RetryHandOffPeers, widen)
+	require.Equal(t, retryClaimants-RetryHandOffPeers, widen)
 	for _, rp := range peers {
 		require.NotEmpty(t, askedIndices(rp))
 	}
@@ -2447,7 +2445,7 @@ func TestHandOffWidenBoundedByClaimants(t *testing.T) {
 func TestHandedOffTipFoundBehindStopsFanOut(t *testing.T) {
 	r, peers, cb, _, _ := handOffFixture(t, true)
 	h, round := cb.Proposal.Height, cb.Proposal.Round
-	r.claimants = 3
+	setRetryClaimants(t, 3)
 	r.scan()
 	require.True(t, handedOff(r, cb))
 	setTipProgress(r, h, round, r.requestTimeout)
