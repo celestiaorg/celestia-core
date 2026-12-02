@@ -86,10 +86,12 @@ const (
 	CatchupRequestTimeout = 2 * time.Second
 )
 
-// The catch-up timeout and claimants the reactor uses; tests override them via
-// export_test.go.
+// The catch-up timeout, window bounds and claimants the reactor uses; tests override them
+// via export_test.go.
 var (
 	catchupTimeout = CatchupRequestTimeout
+	retryWindowMin = RetryWindowMin
+	retryWindowMax = RetryWindowMax
 	retryClaimants = RetryClaimants
 )
 
@@ -118,8 +120,6 @@ type Reactor struct {
 	// requestTimeout is how long tip requests to a peer stay outstanding while it sends no
 	// requested part.
 	requestTimeout time.Duration
-	// windowMin and windowMax bound the catch-up requests per peer and entry.
-	windowMin, windowMax int
 	// claimMtx serializes choosing unclaimed parts with sending their wants.
 	claimMtx sync.Mutex
 	// lastScan is when the last scan ended, and stallEnd when the last one skipping expiry
@@ -178,8 +178,6 @@ func NewReactor(
 
 		storedPartsBudget: newTokenBucket(StoredPartsPerSecond, float64(types.MaxBlockPartsCount)),
 		requestTimeout:    RequestTimeout,
-		windowMin:         RetryWindowMin,
-		windowMax:         RetryWindowMax,
 	}
 	for _, option := range options {
 		option(reactor)

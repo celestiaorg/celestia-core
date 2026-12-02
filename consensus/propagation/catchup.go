@@ -367,20 +367,20 @@ func (ec *entryClaims) accepted(peers []*PeerState) []*PeerState {
 	return accepted
 }
 
-// cappedRate returns the peer's held rate up to windowMax, as its window and backlog read it.
+// cappedRate returns the peer's held rate up to retryWindowMax, as its window and backlog read it.
 func (blockProp *Reactor) cappedRate(peer *PeerState) int {
-	return min(peer.HeldRate(), blockProp.windowMax)
+	return min(peer.HeldRate(), retryWindowMax)
 }
 
 // window returns how many catch-up parts one peer may have outstanding at an entry: one
 // second of its held rate, clamped to the reactor's window bounds.
 func (blockProp *Reactor) window(peer *PeerState) int {
-	return max(blockProp.cappedRate(peer), blockProp.windowMin)
+	return max(blockProp.cappedRate(peer), retryWindowMin)
 }
 
 // backlog returns the original parts asked of the peer and still missing at incomplete entries
 // above the committed height, and the most it may hold: RetryPeerBacklog of its held rate
-// capped at windowMax, so up to 2*windowMax, and at least RetryBacklogMin. A non-nil cache
+// capped at retryWindowMax, so up to 2*retryWindowMax, and at least RetryBacklogMin. A non-nil cache
 // keeps each entry's missing parts for the rest of a claim pass.
 func (blockProp *Reactor) backlog(peer *PeerState, cache map[*proposalData]*bits.BitArray) (live, limit int) {
 	rate := blockProp.cappedRate(peer)
@@ -634,7 +634,7 @@ func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen m
 }
 
 // singleClaim is a claimant's missing parts no other peer was asked for, its rate now, held
-// rate capped at windowMax, when it was last asked or sent a part there, and whether a part
+// rate capped at retryWindowMax, when it was last asked or sent a part there, and whether a part
 // arrived there since its last ask.
 type singleClaim struct {
 	parts      *bits.BitArray

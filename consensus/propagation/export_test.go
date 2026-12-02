@@ -21,3 +21,12 @@ func setRetryClaimants(t testing.TB, n int) {
 	retryClaimants = n
 	t.Cleanup(func() { retryClaimants = old })
 }
+
+// setRetryWindow sets the bounds of the catch-up parts asked of one peer per entry until
+// the test ends.
+func setRetryWindow(t testing.TB, lo, hi int) {
+	t.Helper()
+	oldMin, oldMax := retryWindowMin, retryWindowMax
+	retryWindowMin, retryWindowMax = lo, hi
+	t.Cleanup(func() { retryWindowMin, retryWindowMax = oldMin, oldMax })
+}

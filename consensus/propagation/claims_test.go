@@ -29,11 +29,11 @@ type claimFixture struct {
 // may claim, holding every part but missing.
 func newClaimFixture(t *testing.T, peers, window int, missing ...int) *claimFixture {
 	setRetryClaimants(t, max(peers, 1))
+	setRetryWindow(t, window, window)
 	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
 	stopSwitchesOnCleanup(t, switches)
 	r := reactors[0]
 	r.ticker.Stop()
-	r.windowMin, r.windowMax = window, window
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
 	prop, parts, _, _ := createTestProposal(t, sm, pv, 1, 0, 2, 1000000)
@@ -213,7 +213,7 @@ func TestHigherEntryWaitsForLowerClaims(t *testing.T) {
 	require.Equal(t, []int{0, 1, 2, 3}, f.asked(0, f.height))
 	require.Empty(t, f.asked(0, next), "the lower entry still has unclaimed parts")
 
-	f.r.windowMin, f.r.windowMax = 64, 64
+	setRetryWindow(t, 64, 64)
 	setRate(f.ps(0), 100) // a backlog above both entries
 	f.r.retryWants()
 	require.Len(t, f.asked(0, f.height), int(f.parts.Total()))
@@ -553,7 +553,7 @@ func TestHavesSkipAskedParts(t *testing.T) {
 		r, peers, cb := setup(t)
 		h, round := cb.Proposal.Height, cb.Proposal.Round
 		setRetryClaimants(t, 1)
-		r.windowMin, r.windowMax = 4, 4
+		setRetryWindow(t, 4, 4)
 		entry := tipEntry(r, h, round)
 		r.pmtx.Lock()
 		entry.catchup = true
