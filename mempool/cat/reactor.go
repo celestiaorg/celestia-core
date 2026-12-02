@@ -143,7 +143,7 @@ func NewReactor(mempool *TxPool, opts *ReactorOptions) (*Reactor, error) {
 		opts:           opts,
 		mempool:        mempool,
 		ids:            newMempoolIDs(),
-		requests:       newRequestScheduler(opts.MaxGossipDelay, defaultGlobalRequestTimeout),
+		requests:       newRequestScheduler(opts.MaxGossipDelay, defaultLateResponseWindow),
 		receivedBuffer: newReceivedTxBuffer(mempool.config.MaxTxsBytes, int64(mempool.config.MaxTxBytes)),
 		traceClient:    traceClient,
 	}

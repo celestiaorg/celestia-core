@@ -6,6 +6,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	cfg "github.com/cometbft/cometbft/config"
+	cmtstate "github.com/cometbft/cometbft/proto/tendermint/state"
 )
 
 func TestLegacyPacingUsesConfigTimeouts(t *testing.T) {
@@ -87,4 +90,40 @@ func TestLegacyPacingSlowsNetworkAboveOneThirdOfStake(t *testing.T) {
 			"below 1/3 the other validators commit without the delayed precommits")
 		// The legacy node itself lags: main's delayed precommit sleeps on the receive routine.
 	})
+}
+
+func TestLockedBlockDelayIsTwoBlockIntervals(t *testing.T) {
+	ms := time.Millisecond
+	v12 := cmtstate.TimeoutInfo{TimeoutCommit: 100 * ms, DynamicTimeoutCommit: 800 * ms}
+	v10 := cmtstate.TimeoutInfo{TimeoutCommit: 500 * ms, DelayedPrecommitTimeout: 2100 * ms}
+	legacy := func(timeoutCommit time.Duration) func(*cfg.ConsensusConfig) {
+		return func(c *cfg.ConsensusConfig) {
+			c.LegacyPacing = true
+			c.LegacyPacingTimeoutCommit = timeoutCommit
+			c.LegacyPacingDelayedPrecommitTimeout = 550 * ms
+		}
+	}
+	for _, c := range []struct {
+		name     string
+		timeouts cmtstate.TimeoutInfo
+		config   func(*cfg.ConsensusConfig)
+		want     time.Duration
+	}{
+		{"dynamic pacing", v12, nil, 1600 * ms},
+		{"delayed precommit pacing", v10, nil, 5200 * ms},
+		{"app timeout commit 0 falls back to config", cmtstate.TimeoutInfo{}, nil, 2 * time.Second},
+		{"legacy pacing", v12, legacy(200 * ms), 1500 * ms},
+		{"legacy timeout commit 0 means no wait", v12, legacy(0), 1100 * ms},
+		{"legacy pacing leaves apps without dynamic pacing", v10, legacy(200 * ms), 5200 * ms},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cs := &State{config: cfg.TestConsensusConfig()}
+			cs.config.TimeoutCommit = time.Second
+			if c.config != nil {
+				c.config(cs.config)
+			}
+			cs.state.Timeouts = c.timeouts
+			require.Equal(t, c.want, cs.defaultLockedBlockDelay())
+		})
+	}
 }
