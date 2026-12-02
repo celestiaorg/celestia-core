@@ -65,10 +65,11 @@ func (blockProp *Reactor) scan() {
 	blockProp.claimPass(entries, peers, nil, stolen)
 }
 
-// stalled reports whether no scan ended within requestTimeout, as after a paused process.
+// stalled reports whether no scan ended within requestTimeout, or two scan intervals if
+// longer, as after a paused process.
 func (blockProp *Reactor) stalled() bool {
 	last := blockProp.lastScan.Load()
-	return last != 0 && time.Since(time.Unix(0, last)) > blockProp.requestTimeout
+	return last != 0 && time.Since(time.Unix(0, last)) > max(blockProp.requestTimeout, 2*RetryScanInterval)
 }
 
 // busyFrom returns the earliest a peer's busy time may start, the end of our last stall,
@@ -161,8 +162,8 @@ func (blockProp *Reactor) catchUpBehindTip(entries []*proposalData, peers []*Pee
 	}
 }
 
-// behind reports whether the node is behind at the tip entry prop: enough peers of known
-// height, at least two of several and a third, are two heights above it, or one height
+// behind reports whether the node is behind at the tip entry prop: enough peers, two if it
+// has several and a third of those of known height, are two heights above it, or one height
 // above and prop is incomplete for requestTimeout. Peer heights are unverified, so one peer
 // is not enough.
 func (blockProp *Reactor) behind(prop *proposalData, peers []*PeerState, now time.Time) bool {
@@ -184,7 +185,8 @@ func (blockProp *Reactor) behind(prop *proposalData, peers []*PeerState, now tim
 	if known == 0 {
 		return false
 	}
-	need := max(min(2, known), (known+2)/3)
+	// two of all peers, so peers of unknown height do not let one peer decide.
+	need := max(min(2, len(peers)), (known+2)/3)
 	return two >= need || one >= need && now.Sub(prop.created) >= blockProp.requestTimeout
 }
 
@@ -513,7 +515,9 @@ func (blockProp *Reactor) askParts(ec *entryClaims, peer *PeerState, parts *bits
 		blockProp.Logger.Error("failed to send want part", "peer", peer.peer.ID(), "height", ec.height, "round", ec.round)
 		return false
 	}
-	schema.WriteCatchupRequest(blockProp.traceClient, ec.height, ec.round, parts.String(), string(peer.peer.ID()))
+	if blockProp.traceClient.IsCollecting(schema.CatchupRequestsTable) {
+		schema.WriteCatchupRequest(blockProp.traceClient, ec.height, ec.round, parts.String(), string(peer.peer.ID()))
+	}
 	c := ec.claims[peer]
 	if c.requests == nil {
 		c.requests = parts.Copy()
