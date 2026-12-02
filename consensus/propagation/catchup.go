@@ -59,10 +59,11 @@ func (blockProp *Reactor) scan() {
 	blockProp.claimPass(entries, peers, nil)
 }
 
-// stalled reports whether no scan ended within requestTimeout, as after a paused process.
+// stalled reports whether no scan ended within requestTimeout, or two scan intervals if
+// longer, as after a paused process.
 func (blockProp *Reactor) stalled() bool {
 	last := blockProp.lastScan.Load()
-	return last != 0 && time.Since(time.Unix(0, last)) > blockProp.requestTimeout
+	return last != 0 && time.Since(time.Unix(0, last)) > max(blockProp.requestTimeout, 2*RetryScanInterval)
 }
 
 // isCurrentTip reports whether prop is the entry at the current height and round and
