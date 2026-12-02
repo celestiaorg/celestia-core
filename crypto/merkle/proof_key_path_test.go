@@ -43,3 +43,25 @@ func TestKeyPath(t *testing.T) {
 		}
 	}
 }
+
+// TestKeyPathURLKeyWithHexMarkerPrefix is a regression test ensuring that a
+// URL-encoded key whose bytes begin with "x:" round-trips correctly and is not
+// misinterpreted as a hex-encoded key by KeyPathToKeys. The existing
+// TestKeyPath above only exercises alphanumeric URL keys, which never collide
+// with the "x:" hex-encoding marker.
+func TestKeyPathURLKeyWithHexMarkerPrefix(t *testing.T) {
+	keys := [][]byte{
+		[]byte("x:"),
+		[]byte("x:ff"),
+		[]byte("x:0102"),
+		[]byte("x:/abc"),
+		{'x', ':', 0x00, 0xff},
+	}
+	for _, key := range keys {
+		path := KeyPath{}.AppendKey(key, KeyEncodingURL).String()
+		got, err := KeyPathToKeys(path)
+		require.NoError(t, err, "String()=%q", path)
+		require.Len(t, got, 1)
+		require.Equal(t, key, got[0], "URL key %q did not round-trip (String()=%q)", string(key), path)
+	}
+}

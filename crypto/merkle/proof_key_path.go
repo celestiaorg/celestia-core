@@ -72,7 +72,16 @@ func (pth KeyPath) String() string {
 	for _, key := range pth {
 		switch key.enc {
 		case KeyEncodingURL:
-			res += "/" + url.PathEscape(string(key.name))
+			enc := url.PathEscape(string(key.name))
+			// url.PathEscape does not escape ':', so a URL-encoded key whose
+			// bytes begin with "x:" would be indistinguishable from the
+			// hex-encoding marker ("x:") and KeyPathToKeys would decode it as
+			// hex. Escape the leading colon so URL-encoded keys always
+			// round-trip and never collide with the hex encoding.
+			if strings.HasPrefix(enc, "x:") {
+				enc = "x%3A" + enc[2:]
+			}
+			res += "/" + enc
 		case KeyEncodingHex:
 			res += "/x:" + fmt.Sprintf("%X", key.name)
 		default:
