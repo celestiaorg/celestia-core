@@ -1017,6 +1017,9 @@ func (cs *State) updateToState(state sm.State) {
 	// Block.MaxBytes can change through governance; keep the propagator's
 	// compact block size check on the limit for the new height.
 	cs.propagator.SetBlockMaxBytes(state.ConsensusParams.Block.MaxBytes)
+	// The app version can change through an upgrade; keep the propagator's
+	// compact block signature format on the version for the new height.
+	cs.propagator.SetAppVersion(state.Version.Consensus.App)
 
 	// Finally, broadcast RoundState
 	cs.newStep()
@@ -3644,13 +3647,14 @@ func (cs *State) copyLockedBlock() {
 	cs.lockedBlocks.arm(cs.lockedBlockDelay(), li, cs.rs.LockedBlockParts)
 }
 
-// defaultLockedBlockDelay is how long a lock stays open before its block is copied; healthy heights commit sooner.
+// defaultLockedBlockDelay is how long a lock stays open before its block is copied: two
+// block intervals, which healthy heights stay well under from lock to the next height.
+// A height lasts the delayed precommit plus the timeout commit, or the dynamic timeout
+// commit floor when that is longer.
 func (cs *State) defaultLockedBlockDelay() time.Duration {
-	commit := cs.state.Timeouts.TimeoutCommit
-	if commit == 0 {
-		commit = cs.config.TimeoutCommit
-	}
-	return 2*commit + cs.state.Timeouts.DelayedPrecommitTimeout
+	p := cs.pacing(cs.state.Timeouts)
+	commit := cs.afterTimeoutCommit(time.Time{}, cs.state.Timeouts).Sub(time.Time{})
+	return 2 * max(p.DelayedPrecommitTimeout+commit, p.DynamicTimeoutCommit)
 }
 
 // fillLockBytes gives a lock held by ID its bytes; Valid* follows so a proposer re-proposes it.
