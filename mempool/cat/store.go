@@ -19,15 +19,20 @@ type store struct {
 	// signer-bundled tx sets ordered by aggregated priority
 	setsBySigner  map[string]*txSet
 	orderedTxSets []*txSet
+
+	// multiSignerTxs holds the txs that have cosigners. A reap needs them to
+	// order the txs of signers that have txs in more than one set.
+	multiSignerTxs map[types.TxKey]*wrappedTx
 }
 
 func newStore() *store {
 	return &store{
-		bytes:         0,
-		txs:           make(map[types.TxKey]*wrappedTx),
-		reservedTxs:   make(map[types.TxKey]struct{}),
-		setsBySigner:  make(map[string]*txSet),
-		orderedTxSets: make([]*txSet, 0),
+		bytes:          0,
+		txs:            make(map[types.TxKey]*wrappedTx),
+		reservedTxs:    make(map[types.TxKey]struct{}),
+		setsBySigner:   make(map[string]*txSet),
+		orderedTxSets:  make([]*txSet, 0),
+		multiSignerTxs: make(map[types.TxKey]*wrappedTx),
 	}
 }
 
@@ -40,6 +45,9 @@ func (s *store) set(wtx *wrappedTx) bool {
 	if _, exists := s.txs[wtx.key()]; !exists {
 		s.txs[wtx.key()] = wtx
 		s.bytes += wtx.size()
+		if len(wtx.cosigners) > 0 {
+			s.multiSignerTxs[wtx.key()] = wtx
+		}
 
 		// If signer is empty use a single-tx set.
 		signerKey := string(wtx.sender)
@@ -94,6 +102,7 @@ func (s *store) remove(txKey types.TxKey) bool {
 	}
 	s.bytes -= tx.size()
 	delete(s.txs, txKey)
+	delete(s.multiSignerTxs, txKey)
 
 	// Update the signer's set
 	signerKey := string(tx.sender)
@@ -249,6 +258,7 @@ func (s *store) purgeExpiredTxs(expirationHeight int64, expirationAge time.Time)
 				counter++
 				// Remove the tx from the store.
 				delete(s.txs, tx.key())
+				delete(s.multiSignerTxs, tx.key())
 			}
 		}
 	}
@@ -262,6 +272,7 @@ func (s *store) reset() {
 	s.txs = make(map[types.TxKey]*wrappedTx)
 	s.setsBySigner = make(map[string]*txSet)
 	s.orderedTxSets = make([]*txSet, 0)
+	s.multiSignerTxs = make(map[types.TxKey]*wrappedTx)
 }
 
 // orderSet inserts the txSet into the orderedTxSets slice at the correct index
@@ -303,6 +314,16 @@ func (s *store) processOrderedTxSets(fn func(txSets []*txSet)) {
 	defer s.mtx.RUnlock()
 
 	fn(s.orderedTxSets)
+}
+
+// processOrderedTxSetsForReap is processOrderedTxSets for a reap. It also
+// passes the order that the txs of signers with cosigned txs have to be reaped
+// in. The order is nil when no tx in the store has cosigners.
+func (s *store) processOrderedTxSetsForReap(fn func(txSets []*txSet, order *reapOrder)) {
+	s.mtx.RLock()
+	defer s.mtx.RUnlock()
+
+	fn(s.orderedTxSets, newReapOrder(s.multiSignerTxs, s.setsBySigner))
 }
 
 // getOrderedTxs returns a copy of all transactions in priority order.

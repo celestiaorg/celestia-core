@@ -408,6 +408,7 @@ func (txmp *TxPool) tryAddNewTx(tx *types.CachedTx, key types.TxKey, txInfo memp
 	)
 	wtx.usage = rsp.Usage
 	wtx.isBlobTx = isBlobTx(tx.Tx)
+	wtx.cosigners = rsp.Cosigners
 
 	// Perform the post check
 	err = txmp.postCheck(wtx.tx, rsp)
@@ -489,6 +490,11 @@ func (txmp *TxPool) PeerHasTx(peer uint16, txKey types.TxKey) {
 // BlobTx and follows a BlobTx of that signer. A block runs every BlobTx after
 // all other transactions, so that transaction could not be in the same block.
 //
+// A transaction with cosigners is reaped only after the earlier transactions of
+// every one of its signers, and a signer's transactions only after the earlier
+// transactions it cosigned. A transaction that has to wait ends its signer's
+// transactions for this reap, as one that does not fit does. See reapOrder.
+//
 // If the mempool is empty or has no transactions fitting within the given
 // constraints, the result will also be empty.
 func (txmp *TxPool) ReapMaxBytesMaxGas(maxBytes, maxGas int64) []*types.CachedTx {
@@ -496,11 +502,15 @@ func (txmp *TxPool) ReapMaxBytesMaxGas(maxBytes, maxGas int64) []*types.CachedTx
 	usage := newReapUsage(txmp.BlockLimits())
 
 	var keep []*types.CachedTx
-	txmp.store.processOrderedTxSets(func(txSets []*txSet) {
+	txmp.store.processOrderedTxSetsForReap(func(txSets []*txSet, order *reapOrder) {
 		for _, txSet := range txSets {
 			// Take the longest sequence-ordered prefix of each set that still fits.
 			reapedBlobTx := false
 			for _, wtx := range txSet.txs {
+				// The order is nil unless a tx in the pool has cosigners.
+				if order != nil && order.mustWait(wtx) {
+					break
+				}
 				// A block runs every BlobTx after all other txs. A tx that
 				// is not a BlobTx and follows a BlobTx of the same signer
 				// would therefore run before it, with a sequence that is
@@ -523,6 +533,9 @@ func (txmp *TxPool) ReapMaxBytesMaxGas(maxBytes, maxGas int64) []*types.CachedTx
 				keep = append(keep, wtx.tx)
 				if wtx.isBlobTx {
 					reapedBlobTx = true
+				}
+				if order != nil {
+					order.markReaped(wtx)
 				}
 			}
 		}

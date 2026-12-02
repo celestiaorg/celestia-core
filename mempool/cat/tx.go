@@ -22,6 +22,7 @@ type wrappedTx struct {
 	sequence      uint64          // app: sequence number for this transaction
 	usage         abci.TxUsage    // app: what this transaction uses of the per-block limits
 	isBlobTx      bool            // true if the transaction is a BlobTx, which a block orders after every other tx
+	cosigners     []abci.TxSigner // app: the signers other than sender, each with the sequence it signed with
 	fromBroadcast bool            // true if submitted via local RPC broadcast
 }
 
