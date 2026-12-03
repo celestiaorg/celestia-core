@@ -231,6 +231,7 @@ func (blockProp *Reactor) GetChannels() []*conn.ChannelDescriptor {
 			SendQueueCapacityBytes: DataChannelSendQueueBytes,
 			RecvMessageCapacity:    maxMsgSize,
 			MessageType:            &propproto.Message{},
+			RecvMessagePrecheck:    checkDataBytes,
 		},
 	}
 }

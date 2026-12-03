@@ -1,0 +1,28 @@
+syntax = "proto3";
+package tendermint.propagation;
+
+import "gogoproto/gogo.proto";
+
+option go_package = "github.com/cometbft/cometbft/proto/tendermint/propagation";
+
+// MessageCheck is a stripped down view of Message used to check a compact
+// block's repeated fields on the wire before the full Message is
+// unmarshalled. Only the CompactBlock oneof case is modelled; the other cases
+// and fields fall through to the generated skip path and cost nothing.
+message MessageCheck {
+  CompactBlockCheck compact_block = 1;
+}
+
+// CompactBlockCheck mirrors CompactBlock, but each blob and part hash decodes
+// into a zero-size type that checks the entry's size and keeps nothing, so
+// checking a compact block allocates nothing per entry.
+message CompactBlockCheck {
+  repeated bytes blobs = 2 [
+    (gogoproto.customtype) = "BlobCheck",
+    (gogoproto.nullable)   = false
+  ];
+  repeated bytes parts_hashes = 6 [
+    (gogoproto.customtype) = "HashCheck",
+    (gogoproto.nullable)   = false
+  ];
+}
