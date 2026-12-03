@@ -45,7 +45,6 @@ func TestDuplicateCompactBlockSkipsVerification(t *testing.T) {
 	forged.Signature = cmtrand.Bytes(64)
 	r.handleCompactBlock(forged, peers[3].ID(), false)
 	require.False(t, r.getPeer(peers[3].ID()).ConsumePushAllowance(height, 0, 0))
-	require.NotNil(t, r.getPeer(peers[3].ID()).GetUnverifiedProposal(height))
 
 	accepted, _, _, _ := r.getAllState(height, 0, false)
 	require.Same(t, cb, accepted)
@@ -70,4 +69,32 @@ func TestAcceptedCompactBlockIgnoresUnsignedEntries(t *testing.T) {
 		r.proposals[3] = map[int32]*proposalData{0: entry}
 		require.Nil(t, r.acceptedCompactBlock(cb))
 	}
+}
+
+func TestInvalidCompactBlockForTheCurrentRoundIsNotCached(t *testing.T) {
+	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
+	t.Cleanup(func() { cleanup(t) })
+
+	const height = int64(3)
+	r := newGossipTestReactor(t, height)
+	peer := addCompactBlockPeers(r, 1)[0]
+	cb, _, _, _ := testCompactBlock(t, sm, pv, height, 0)
+	next, _, _, _ := testCompactBlock(t, sm, pv, height, 1)
+
+	forged := copyCompactBlock(cb)
+	forged.Signature = cmtrand.Bytes(64)
+	r.handleCompactBlock(forged, peer.ID(), false)
+	require.Nil(t, r.getPeer(peer.ID()).GetUnverifiedProposal(height))
+
+	// A block for a later round may become valid, so it is still cached.
+	r.handleCompactBlock(next, peer.ID(), false)
+	require.Same(t, next, r.getPeer(peer.ID()).GetUnverifiedProposal(height))
+
+	// So is one that arrives before the proposer is known.
+	r.pmtx.Lock()
+	r.currentProposer = nil
+	r.pmtx.Unlock()
+	other := addCompactBlockPeers(r, 1)[0]
+	r.handleCompactBlock(forged, other.ID(), false)
+	require.Same(t, forged, r.getPeer(other.ID()).GetUnverifiedProposal(height))
 }
