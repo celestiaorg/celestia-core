@@ -258,6 +258,13 @@ func (blockProp *Reactor) handleCompactBlock(cb *proptypes.CompactBlock, peer p2
 		return
 	}
 
+	// A copy of the compact block already accepted at the current height and
+	// round is handled as the accepted one, without verifying it again.
+	if accepted := blockProp.acceptedCompactBlock(cb); accepted != nil {
+		blockProp.processValidatedCompactBlock(accepted, peer, proposer)
+		return
+	}
+
 	// Try to validate the compact block
 	err := blockProp.validateCompactBlock(cb)
 	if err != nil {
