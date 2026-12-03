@@ -1,0 +1,16 @@
+syntax = "proto3";
+package tendermint.types;
+
+import "gogoproto/gogo.proto";
+
+option go_package = "github.com/cometbft/cometbft/proto/tendermint/types";
+
+// EvidenceListCheck mirrors EvidenceList, but each item decodes into a
+// zero-size type that checks the item's size and keeps nothing, so checking a
+// list allocates nothing per item.
+message EvidenceListCheck {
+  repeated bytes evidence = 1 [
+    (gogoproto.customtype) = "EvidenceCheck",
+    (gogoproto.nullable)   = false
+  ];
+}
