@@ -52,12 +52,25 @@ const (
 	// RetryScanInterval is how often unfinished entries expire and claim requests.
 	RetryScanInterval = 250 * time.Millisecond
 
-	// RetryWindow is the most catch-up parts asked of one peer per entry, 4 MiB of 64 KiB
-	// parts.
-	RetryWindow = 64
+	// RetryWindowMin and RetryWindowMax clamp the catch-up parts asked of one peer per
+	// entry to one second of its rate, 2 to 16 MiB of 64 KiB parts.
+	RetryWindowMin = 32
+	RetryWindowMax = 256
 
 	// RetryClaimants is the most peers holding requests at one catch-up entry.
-	RetryClaimants = 1
+	RetryClaimants = 8
+
+	// RetryHandOffPeers is how many peers are asked at once for every missing part of a
+	// catch-up entry at the current height, its sender first: only it may hold them. A
+	// handed-off tip asks one more for each request timeout it gains too few parts, up to
+	// RetryClaimants.
+	RetryHandOffPeers = 2
+
+	// RetryPeerBacklog bounds the original parts asked of one peer and still missing, across
+	// entries, to this long at its held rate capped at RetryWindowMax, and at least
+	// RetryBacklogMin.
+	RetryPeerBacklog = 2 * time.Second
+	RetryBacklogMin  = 4
 
 	// StoredPartsPerSecond is how many block parts per second this node loads
 	// from the block store to serve catchup wants, across all peers. At 64 KiB
@@ -73,22 +86,25 @@ const (
 	CatchupRequestTimeout = 2 * time.Second
 )
 
-// tunables are the catch-up timeout, window and claimants the reactor uses. They are
+// tunables are the catch-up timeout, window bounds and claimants the reactor uses. They are
 // atomic so tests can override them (export_test.go) while earlier tests' reactors run.
 var tunables struct {
 	catchupTimeout atomic.Int64
-	retryWindow    atomic.Int64
+	retryWindowMin atomic.Int64
+	retryWindowMax atomic.Int64
 	retryClaimants atomic.Int64
 }
 
 func init() {
 	tunables.catchupTimeout.Store(int64(CatchupRequestTimeout))
-	tunables.retryWindow.Store(int64(RetryWindow))
+	tunables.retryWindowMin.Store(int64(RetryWindowMin))
+	tunables.retryWindowMax.Store(int64(RetryWindowMax))
 	tunables.retryClaimants.Store(int64(RetryClaimants))
 }
 
 func catchupTimeout() time.Duration { return time.Duration(tunables.catchupTimeout.Load()) }
-func retryWindow() int              { return int(tunables.retryWindow.Load()) }
+func retryWindowMin() int           { return int(tunables.retryWindowMin.Load()) }
+func retryWindowMax() int           { return int(tunables.retryWindowMax.Load()) }
 func retryClaimants() int           { return int(tunables.retryClaimants.Load()) }
 
 type Reactor struct {
@@ -122,8 +138,9 @@ type Reactor struct {
 	requestTimeout time.Duration
 	// claimMtx serializes choosing unclaimed parts with sending their wants.
 	claimMtx sync.Mutex
-	// lastScan is when the last scan ended, in Unix nanoseconds, or zero.
-	lastScan atomic.Int64
+	// lastScan is when the last scan ended, and stallEnd when the last one skipping expiry
+	// after a stall ran, in Unix nanoseconds, or zero.
+	lastScan, stallEnd atomic.Int64
 
 	// mempool access to read the transactions by hash from the mempool
 	// and eventually remove it.
