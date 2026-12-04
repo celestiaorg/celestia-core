@@ -258,7 +258,7 @@ func TestRefusedOnlyWhenDeliveringElsewhere(t *testing.T) {
 	// peer 0 serves a higher entry, peer 1 delivers nothing, peer 2 delivers here.
 	busy := f.ps(0)
 	busy.AddRequests(next, 0, createBitArray(int(f.parts.Total())*2, []int{0}))
-	busy.ReceivedPart(next, 0, 0)
+	busy.ReceivedPart(next, 0, 0, true)
 	f.deliver(2, f.asked(2, f.height)[0])
 
 	silent, busyAsked := f.asked(1, f.height), f.asked(0, f.height)
@@ -570,8 +570,8 @@ func TestRefillSkipsRemovedPeer(t *testing.T) {
 	f := newClaimFixture(t, 1, 4)
 	f.r.retryWants()
 	ps := f.ps(0)
-	ps.ReceivedPart(f.height, 0, 0)
-	ps.ReceivedPart(f.height, 0, 1)
+	ps.ReceivedPart(f.height, 0, 0, true)
+	ps.ReceivedPart(f.height, 0, 1, true)
 	f.r.RemovePeer(f.peers[0], nil)
 	f.r.refill(ps, f.height, 0)
 	require.Equal(t, 1, f.peers[0].sentWants())
@@ -1006,7 +1006,7 @@ func TestRefusedPeerAskedOnceOthersExpired(t *testing.T) {
 		// peer 0 serves a higher entry, peer 1 delivers nothing.
 		busy := f.ps(0)
 		busy.AddRequests(next, 0, createBitArray(int(f.parts.Total())*2, []int{0}))
-		busy.ReceivedPart(next, 0, 0)
+		busy.ReceivedPart(next, 0, 0, true)
 		f.r.scan()
 		require.True(t, busy.Claim(f.height, 0).refused)
 		require.NotEmpty(t, f.asked(0, f.height), "the refused peer is asked once the other expired")
@@ -1072,4 +1072,36 @@ func TestPartEventAfterRequestCleared(t *testing.T) {
 	<-done
 	require.Zero(t, events, "no part event before the request is cleared")
 	require.Len(t, ps.receivedParts, 1)
+}
+
+// TestCopiesDoNotKeepClaimAlive asserts that a claimant sending copies of parts this node
+// holds does not keep its claim on the missing parts from expiring.
+func TestCopiesDoNotKeepClaimAlive(t *testing.T) {
+	f := newClaimFixture(t, 2, 4, 0, 1, 2, 3)
+	f.ps(0).AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{0, 1, 2, 3, 4, 5}))
+	f.age(0, f.height, 3*CatchupRequestTimeout/2)
+	// parts 4 and 5 are held: their copies are credited but refresh nothing.
+	f.deliver(0, 4)
+	f.deliver(0, 5)
+	require.True(t, f.ps(0).state[f.height][0].credited.GetIndex(4), "a held copy is still credited")
+	f.r.scan()
+	requireDisjoint(t, f.asked(0, f.height), []int{0, 1, 2, 3})
+	require.Subset(t, f.asked(1, f.height), []int{0, 1, 2, 3}, "the expired parts are asked of the other peer")
+}
+
+// TestClaimClockBorrowsOnlyFreshParts asserts that a part credited at a lower entry
+// refreshes a later claim only if this node lacked it.
+func TestClaimClockBorrowsOnlyFreshParts(t *testing.T) {
+	ps := newTestPeerState()
+	const h = int64(5)
+	ps.AddRequests(h-1, 0, createBitArray(8, []int{0, 1}))
+	ps.AddRequests(h, 0, createBitArray(8, []int{0}))
+	ageRequests(ps, h-1, 0, time.Minute)
+	ageRequests(ps, h, 0, time.Minute)
+	before := ps.Claim(h, 0).clock
+
+	ps.ReceivedPart(h-1, 0, 0, false)
+	require.Equal(t, before, ps.Claim(h, 0).clock, "a copy at a lower entry refreshes nothing")
+	ps.ReceivedPart(h-1, 0, 1, true)
+	require.True(t, ps.Claim(h, 0).clock.After(before), "a part we lacked at a lower entry refreshes the claim")
 }
