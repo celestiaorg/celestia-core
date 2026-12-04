@@ -320,7 +320,8 @@ func TestFailedDecodeFallsBackToRequestingOriginals(t *testing.T) {
 	reactors, switches := createTestReactors(2, defaultTestP2PConf(), false, "")
 	stopSwitchesOnCleanup(t, switches)
 	victim, honest := reactors[0], reactors[1]
-	victim.requestTimeout = 100 * time.Millisecond
+	// above RetryScanInterval, else every scan counts as after a stall and hands off nothing.
+	victim.requestTimeout = 500 * time.Millisecond
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
 
