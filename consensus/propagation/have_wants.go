@@ -590,10 +590,9 @@ func (blockProp *Reactor) expireRequests(ps *PeerState, height int64, round int3
 		return
 	}
 	blockProp.reopenMaxRequests(prop, height, round, cleared)
-	if !catchup {
-		ps.DecreaseConcurrentReqs(int64(len(cleared.GetTrueIndices())))
-	}
+	// a handed-off tip's announcers were asked through the have path, which counts them.
 	if !catchup || handedOff {
+		ps.DecreaseConcurrentReqs(int64(len(cleared.GetTrueIndices())))
 		blockProp.requeueExpired(ps, height, round, cleared.Sub(prop.block.BitArray()))
 	}
 }

@@ -29,7 +29,7 @@ type proposalData struct {
 	behind  bool
 	// handedOff marks a tip entry the claim pass took over because it was idle, not behind.
 	handedOff bool
-	// committed marks the entry AddCommitment named as the height's committed block.
+	// committed marks the entry MarkCommitted named as the height's committed block.
 	committed bool
 }
 
