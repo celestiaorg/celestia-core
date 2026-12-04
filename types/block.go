@@ -650,12 +650,18 @@ const (
 )
 
 const (
-	// Max size of commit without any commitSigs -> 79 for BlockID, 8 for Height, 4 for Round.
-	MaxCommitOverheadBytes int64 = 91
-	// Commit sig size is made up of 64 bytes for the signature, 20 bytes for the address,
-	// 1 byte for the flag and 14 bytes for the timestamp
-	MaxCommitSigBytes int64 = 109
+	// MaxCommitOverheadBytes bounds a valid Commit without signatures:
+	// height (tag + 9), round (tag + 5), block ID (tag + length + 73).
+	// The block ID includes two 32-byte hashes and a part count bounded by
+	// MaxBlockPartsCount (two varint bytes).
+	MaxCommitOverheadBytes int64 = 10 + 6 + 75
 )
+
+// MaxCommitSigBytes bounds CommitSig: flag (tag + 1), address (tag +
+// length + 20), timestamp (tag + length + 17), signature (tag + length +
+// MaxSignatureSize). Negative timestamp seconds need ten varint bytes;
+// nanoseconds need five. ML-DSA-65's signature length needs two.
+var MaxCommitSigBytes = int64(2 + 22 + 19 + 1 + 2 + MaxSignatureSize)
 
 // CommitSig is a part of the Vote included in a Commit.
 type CommitSig struct {
@@ -666,8 +672,8 @@ type CommitSig struct {
 }
 
 func MaxCommitBytes(valCount int) int64 {
-	// From the repeated commit sig field
-	var protoEncodingOverhead int64 = 2
+	// Each repeated signature needs a field tag and a two-byte length.
+	const protoEncodingOverhead int64 = 3
 	return MaxCommitOverheadBytes + ((MaxCommitSigBytes + protoEncodingOverhead) * int64(valCount))
 }
 
