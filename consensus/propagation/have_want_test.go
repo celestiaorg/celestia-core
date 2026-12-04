@@ -407,13 +407,6 @@ func (f *copyFixture) outstanding(peer int) []int {
 	return reqs.GetTrueIndices()
 }
 
-func (f *copyFixture) sent() (n int) {
-	for _, rp := range f.peers {
-		n += rp.sentWants()
-	}
-	return n
-}
-
 // TestRequestedCopyDoesNotHoldClaim asserts that a matching copy of a part we asked the
 // peer for clears that request but keeps none of its others outstanding: we held the part.
 func TestRequestedCopyDoesNotHoldClaim(t *testing.T) {

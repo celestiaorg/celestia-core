@@ -952,8 +952,9 @@ func TestHandedOffTipRequeuesExpiredClaim(t *testing.T) {
 			r.handleRecoveryPart(rp.ID(), &proptypes.RecoveryPart{Height: h, Round: round, Index: part.Index, Data: part.Bytes, Proof: &part.Proof})
 		}
 	}
+	// it announces only the claimed parts, so nothing else spends its request budget.
 	all := &proptypes.HaveParts{Height: h, Round: round}
-	for i := 0; i < int(parts.Total()); i++ {
+	for _, i := range claimed.GetTrueIndices() {
 		all.Parts = append(all.Parts, proptypes.PartMetaData{Index: uint32(i), Hash: cb.PartsHashes[i]})
 	}
 	r.handleHaves(rp.ID(), all)
@@ -962,9 +963,12 @@ func TestHandedOffTipRequeuesExpiredClaim(t *testing.T) {
 		require.False(t, askedIndex(rp, index), "part %d is held by the silent claim", index)
 	}
 
-	ageRequests(silent, h, round, r.requestTimeout)
-	r.scan()
+	// expiry alone, without a claim pass that could ask the announcer: only the requeue can.
+	ageRequests(silent, h, round, 2*r.requestTimeout)
+	r.expireRequests(silent, h, round, nil)
+	require.False(t, silent.HasRequests(h, round), "the silent claim expired")
 	require.Eventually(t, func() bool {
+		deliver() // the announcer's request budget refills as it serves
 		for _, index := range claimed.GetTrueIndices() {
 			if !askedIndex(rp, index) {
 				return false
