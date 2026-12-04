@@ -747,14 +747,23 @@ func TestCommitRequestsOnlyItsEntry(t *testing.T) {
 		return n
 	}
 
-	// small enough for one claimant, so the lower entry has no unclaimed part left.
+	// small enough for one claimant, so the lower entry leaves room for a claimant above it.
 	r.AddCommitment(1, 0, &types.PartSetHeader{Total: 4, Hash: cmtrand.Bytes(32)})
 	require.Eventually(t, func() bool { return asked(1) > 0 }, time.Second, 10*time.Millisecond)
-	before := asked(1)
 	r.AddCommitment(2, 0, &types.PartSetHeader{Total: 4, Hash: cmtrand.Bytes(32)})
 	require.Eventually(t, func() bool { return asked(2) > 0 }, time.Second, 10*time.Millisecond)
+
+	// once the lower claim expires, a pass over every entry would ask it of the free peer.
+	for _, rp := range peers {
+		if ps := r.getPeer(rp.ID()); ps.HasRequests(1, 0) {
+			ageRequests(ps, 1, 0, 2*CatchupRequestTimeout)
+			r.expireRequests(ps, 1, 0, nil)
+		}
+	}
+	require.Zero(t, asked(1), "the older entry's claim expired")
+	r.AddCommitment(3, 0, &types.PartSetHeader{Total: 4, Hash: cmtrand.Bytes(32)})
 	time.Sleep(100 * time.Millisecond)
-	require.Equal(t, before, asked(1), "the older entry is not requested again")
+	require.Zero(t, asked(1), "the older entry is not requested again")
 }
 
 // TestRecoveryPartForOlderRound asserts that a proven part answering a catch-up want is
