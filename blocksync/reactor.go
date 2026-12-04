@@ -35,8 +35,10 @@ const (
 	// within this much of the system time.
 	// stopSyncingDurationMinutes = 10
 
-	// ask for best height every 10s
-	statusUpdateIntervalSeconds = 10
+	// statusUpdateInterval is how often we ask peers for their height.
+	// IsCaughtUp treats maxPeerHeight as current, so a longer interval hands
+	// over to consensus further behind the tip.
+	statusUpdateInterval = time.Second
 	// check if we should switch to consensus reactor
 	switchToConsensusIntervalSeconds = 1
 
@@ -396,7 +398,7 @@ func (bcR *Reactor) poolRoutine(stateSynced bool) {
 	trySyncTicker := time.NewTicker(trySyncIntervalMS * time.Millisecond)
 	defer trySyncTicker.Stop()
 
-	statusUpdateTicker := time.NewTicker(statusUpdateIntervalSeconds * time.Second)
+	statusUpdateTicker := time.NewTicker(statusUpdateInterval)
 	defer statusUpdateTicker.Stop()
 
 	if bcR.switchToConsensusMs == 0 {
