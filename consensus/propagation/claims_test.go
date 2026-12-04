@@ -952,13 +952,14 @@ func TestPrunedPartCreditsNothing(t *testing.T) {
 }
 
 // TestCopyAfterExpiryCreditsOnce asserts that a copy of a held part asked of a peer
-// credits it although its request expired, and only the first copy does.
+// credits it although its request expired without a strike, and only the first copy does.
 func TestCopyAfterExpiryCreditsOnce(t *testing.T) {
 	f := newClaimFixture(t, 2, 4, 0, 1, 2, 3)
 	ps := f.ps(0)
 	ps.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{0, 1, 2, 3}))
 	f.age(0, f.height, 3*CatchupRequestTimeout)
-	require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false, true))
+	// without a strike: a struck peer's copies credit nothing.
+	require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false, false))
 	f.ps(1).AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{0}))
 	f.deliver(1, 0)
 

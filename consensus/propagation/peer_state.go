@@ -355,7 +355,7 @@ func (d *PeerState) RequestParts(height int64, round int32, partsToRequest *bits
 	// own marks
 	addedToRequests := partsToRequest.Sub(partState.requests)
 	addedToEverRequested := partsToRequest.Sub(partState.everRequested)
-	previousRequestedAt, previousBusySince := partState.requestedAt, partState.busySince
+	previousRequestedAt, previousAskedAt, previousBusySince := partState.requestedAt, partState.askedAt, partState.busySince
 
 	// mark the parts as requested before sending, so a fast reply isn't
 	// treated as unrequested
@@ -374,7 +374,7 @@ func (d *PeerState) RequestParts(height int64, round int32, partsToRequest *bits
 	for _, partIndex := range addedToEverRequested.GetTrueIndices() {
 		partState.everRequested.SetIndex(partIndex, false)
 	}
-	partState.requestedAt, partState.busySince = previousRequestedAt, previousBusySince
+	partState.requestedAt, partState.askedAt, partState.busySince = previousRequestedAt, previousAskedAt, previousBusySince
 	return false
 }
 
@@ -804,9 +804,10 @@ type partState struct {
 	// requests; maxRequests marks the parts at that limit and is cleared when they expire.
 	requests *bits.BitArray
 	// requestedAt is when requests were last added to none, or while the peer was serving
-	// (see addRequests), busySince when they were added to none, and lastPartAt when the
-	// peer last sent a requested part we lacked.
+	// (see addRequests), askedAt when they were last added, busySince when they were added
+	// to none, and lastPartAt when the peer last sent a requested part we lacked.
 	requestedAt time.Time
+	askedAt     time.Time
 	busySince   time.Time
 	lastPartAt  time.Time
 	// everRequested is every part we have asked this peer for. Unlike
@@ -856,6 +857,7 @@ func (p *partState) addRequests(requests *bits.BitArray) {
 	if p.requests.IsEmpty() || !p.lastPartAt.Before(p.requestedAt) {
 		p.requestedAt = now
 	}
+	p.askedAt = now
 	p.requests.AddBitArray(requests)
 	p.everRequested.AddBitArray(requests)
 }
@@ -920,7 +922,7 @@ func (d *PeerState) Claim(height int64, round int32) claim {
 		expired:    rdata.expired.Copy(),
 		refused:    rdata.refused,
 		clock:      d.claimClockLocked(height, round),
-		askedAt:    rdata.requestedAt,
+		askedAt:    rdata.askedAt,
 		lastPartAt: rdata.lastPartAt,
 	}
 }
