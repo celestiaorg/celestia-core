@@ -1028,12 +1028,25 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 	go blockProp.buildParity(cb, parts)
 }
 
-// creditLate credits p for a copy of a part the entry holds, at an entry the node moved past
-// while it is cached. A part it does not hold is not credited, as it is not stored: a request
-// cleared for it would be asked of p again rather than expire to another peer.
+// creditLate credits p for a part of an entry the node moved past while it is cached. At a
+// catch-up entry only a held copy is: this part is not stored, and crediting it would clear a
+// request the claim pass then asks of p again instead of expiring it to another peer.
 func (blockProp *Reactor) creditLate(p *PeerState, part *proptypes.RecoveryPart) {
-	if _, parts, cached, _ := blockProp.getCachedState(part.Height, part.Round, true); cached {
-		blockProp.creditCopy(p, nil, parts, part) // without a compact block, only a held copy
+	blockProp.pmtx.Lock()
+	prop := blockProp.proposals[part.Height][part.Round]
+	var (
+		cb    *proptypes.CompactBlock
+		parts *proptypes.CombinedPartSet
+	)
+	if prop != nil {
+		cb, parts = prop.compactBlock, prop.block
+		if prop.catchup {
+			cb = nil // without a compact block, creditCopy credits only a held copy
+		}
+	}
+	blockProp.pmtx.Unlock()
+	if parts != nil {
+		blockProp.creditCopy(p, cb, parts, part)
 	}
 }
 
