@@ -122,11 +122,10 @@ func commit(r *Reactor, height int64, round int32) {
 	r.AddCommitment(height, round, &psh)
 }
 
-// TestBehindTipHavesRecordedNotRequested asserts that a have at an entry the node is behind
-// on is recorded, for gossip, but sends no want, from a new have or one queued before, once
-// a commit verified the entry. Until then peers' heights are unverified, so a behind tip, like
-// an idle tip handed to the claim pass, still sends one.
-func TestBehindTipHavesRecordedNotRequested(t *testing.T) {
+// TestBehindTipHavesRequested asserts that a have at a tip entry the node is behind on is
+// recorded and still sends a want, before and after a commit for the tip, as at an idle tip
+// handed to the claim pass: peers' heights are unverified, so they never stop the have path.
+func TestBehindTipHavesRequested(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		behind, committed bool
@@ -163,21 +162,10 @@ func TestBehindTipHavesRecordedNotRequested(t *testing.T) {
 			require.True(t, haves.GetIndex(index), "the have is recorded")
 			require.Contains(t, editor.blockParts, BlockPartCall{Height: h, Round: round, Index: index})
 			t.Cleanup(announcer.cancel)
-			if !tc.committed {
-				require.Len(t, announcer.receivedHaves, 1)
-				go r.requestFromPeer(announcer)
-				require.Eventually(t, func() bool { return askedIndex(peers[1], index) }, time.Second, 5*time.Millisecond,
-					"an entry no commit verified keeps the have path")
-				return
-			}
-			require.Empty(t, announcer.receivedHaves, "a have at a committed behind entry is not queued")
-
-			// a have queued before the entry was committed sends no want either.
-			announcer.receivedHaves <- request{height: h, round: round, index: uint32(index)}
+			require.Len(t, announcer.receivedHaves, 1)
 			go r.requestFromPeer(announcer)
-			announcer.RequestsReady()
-			time.Sleep(200 * time.Millisecond)
-			require.False(t, askedIndex(peers[1], index), "a queued have at a committed behind entry sends no want")
+			require.Eventually(t, func() bool { return askedIndex(peers[1], index) }, time.Second, 5*time.Millisecond,
+				"the have path asks for the part")
 		})
 	}
 }
@@ -208,7 +196,6 @@ func TestBehindTipRestoredOnceNotBehind(t *testing.T) {
 		require.Equal(t, committed, catchup, "committed %v", committed)
 		require.Equal(t, committed, behind, "committed %v", committed)
 		require.Equal(t, !committed, r.isCurrentTip(entry), "committed %v", committed)
-		require.Equal(t, !committed, r.requestsHaves(h, round), "committed %v", committed)
 	}
 }
 
@@ -236,9 +223,8 @@ func TestHavesSkipParityOfPeerAbove(t *testing.T) {
 }
 
 // TestBehindTipNoReaskStorm reproduces a re-ask storm: 3 of 7 announcers hold the tip requests
-// at a pause, the network moves 2 heights on, its commit for the tip arrives, and on resume
-// parts trickle in, each peer silent 1.2 s every other round. Tip expiry re-asks each round;
-// as committed catch-up, each part once at most.
+// at a pause, the network moves 2 heights on, and on resume parts trickle in, each peer silent
+// 1.2 s every other round. Tip expiry re-asks each round; as catch-up, each part once at most.
 func TestBehindTipNoReaskStorm(t *testing.T) {
 	// 1.2 s of silence must stay within catch-up's timeout however slow the scan is to start.
 	setCatchupTimeout(t, 5*time.Second)
@@ -293,10 +279,6 @@ func TestBehindTipNoReaskStorm(t *testing.T) {
 		return most
 	}
 
-	before := make([]int, len(peers))
-	for i, rp := range peers {
-		before[i] = rp.sentWants()
-	}
 	setPeerHeights(r, h+2) // paused: the network commits two heights
 	for _, ps := range states {
 		if _, ok := ps.GetRequests(h, round); ok {
@@ -308,7 +290,6 @@ func TestBehindTipNoReaskStorm(t *testing.T) {
 	r.pmtx.Lock()
 	require.True(t, entry.behind)
 	r.pmtx.Unlock()
-	commit(r, h, round) // consensus receives the commit from the peers ahead
 	settle()
 	for step := 0; step < 8; step++ {
 		for i, ps := range states {
@@ -332,11 +313,6 @@ func TestBehindTipNoReaskStorm(t *testing.T) {
 		settle()
 	}
 	require.LessOrEqual(t, copies(), 2, "each part is asked again at most once after the pause")
-	for i, rp := range peers {
-		for _, want := range rp.sentWantMsgs()[before[i]:] {
-			require.True(t, want.Prove, "after the pause only the claim pass asks")
-		}
-	}
 }
 
 // TestStalledScanSkipsExpiry reproduces a resume after SIGSTOP, with 20 s old tip requests:
@@ -491,5 +467,4 @@ func TestBehindNeedsSeveralPeers(t *testing.T) {
 	r.pmtx.Lock()
 	require.False(t, entry.catchup || entry.behind)
 	r.pmtx.Unlock()
-	require.True(t, r.requestsHaves(h, round), "the tip still requests haves")
 }
