@@ -812,11 +812,14 @@ func TestPartExpiredAtEveryPeerIsAskedAgain(t *testing.T) {
 }
 
 // TestCommittedRoundAloneUnfinished asserts that once a round is committed, an incomplete
-// catch-up entry for another round at that height is no longer unfinished.
+// catch-up entry for another round at that height is no longer unfinished, while a polka
+// alone (AddCommitment without MarkCommitted) leaves it unfinished.
 func TestCommittedRoundAloneUnfinished(t *testing.T) {
 	f := newClaimFixture(t, 0, 4)
 	psh := f.parts.Header()
 	f.r.AddCommitment(f.height, 1, &psh)
+	require.Len(t, f.r.sortedUnfinished(), 2, "a polka keeps the other rounds fetched")
+	f.r.MarkCommitted(f.height, 1, &psh)
 	entries := f.r.sortedUnfinished()
 	require.Len(t, entries, 1)
 	require.Equal(t, int32(1), entries[0].compactBlock.Proposal.Round)
@@ -1104,4 +1107,71 @@ func TestClaimClockBorrowsOnlyFreshParts(t *testing.T) {
 	require.Equal(t, before, ps.Claim(h, 0).clock, "a copy at a lower entry refreshes nothing")
 	ps.ReceivedPart(h-1, 0, 1, true)
 	require.True(t, ps.Claim(h, 0).clock.After(before), "a part we lacked at a lower entry refreshes the claim")
+}
+
+// TestPartAtAbandonedRoundNotFresh asserts that a part we lacked at an entry the scan no
+// longer fetches, a round other than the committed one, is credited but refreshes no claim.
+func TestPartAtAbandonedRoundNotFresh(t *testing.T) {
+	for _, committedElsewhere := range []bool{false, true} {
+		f := newClaimFixture(t, 1, 4, 0, 1)
+		if committedElsewhere {
+			psh := f.parts.Header()
+			addCatchupEntry(f.r, f.height, 1, psh)
+			f.r.MarkCommitted(f.height, 1, &psh)
+		}
+		ps := f.ps(0)
+		ps.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{0, 1}))
+		ageRequests(ps, f.height, 0, time.Minute)
+		f.deliver(0, 0)
+		rdata := ps.state[f.height][0]
+		require.True(t, rdata.credited.GetIndex(0))
+		require.Equal(t, !committedElsewhere, time.Since(rdata.lastPartAt) < time.Minute,
+			"fresh only while the scan fetches the entry (committed elsewhere: %v)", committedElsewhere)
+	}
+}
+
+// TestAskingSilentPeerDoesNotExtendClaim asserts that new requests extend a peer's older
+// requests at an entry only if it sent a part we needed since they were asked.
+func TestAskingSilentPeerDoesNotExtendClaim(t *testing.T) {
+	ps := newTestPeerState()
+	const h = int64(5)
+	ps.AddRequests(h, 0, createBitArray(8, []int{0, 1}))
+	ageRequests(ps, h, 0, time.Minute)
+	ps.mtx.Lock()
+	ps.state[h][0].lastPartAt = time.Time{} // silent since the ask
+	ps.mtx.Unlock()
+	before := ps.Claim(h, 0).clock
+
+	ps.AddRequests(h, 0, createBitArray(8, []int{2}))
+	require.Equal(t, before, ps.Claim(h, 0).clock, "asking a silent peer for more extends nothing")
+	ps.ReceivedPart(h, 0, 0, true)
+	ps.AddRequests(h, 0, createBitArray(8, []int{3}))
+	require.True(t, ps.Claim(h, 0).clock.After(before))
+	require.Equal(t, []int{1, 2, 3}, ps.Claim(h, 0).requests.GetTrueIndices())
+}
+
+// TestHandedOffTipExpiryReleasesConcurrentReqs asserts that expiring a handed-off tip's
+// have-path requests releases the concurrent request count they took.
+func TestHandedOffTipExpiryReleasesConcurrentReqs(t *testing.T) {
+	r, peers, cb, parts := newTipFixtureParts(t, 2)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	setTipProgress(r, h, round, r.requestTimeout)
+	r.scan()
+	_, catchup, handedOff := r.entryAt(h, round)
+	require.True(t, catchup && handedOff, "the idle tip is handed off")
+
+	var announcer *PeerState
+	for _, p := range peers {
+		if ps := r.getPeer(p.ID()); !ps.HasRequests(h, round) {
+			announcer = ps
+		}
+	}
+	require.NotNil(t, announcer, "a peer without the hand-off claim")
+	last := int(parts.Total()) - 1
+	r.sendWant(announcer, &proptypes.WantParts{Height: h, Round: round, Parts: createBitArray(2*int(parts.Total()), []int{last}), MissingPartsCount: 1})
+	require.EqualValues(t, 1, announcer.concurrentReqs.Load())
+	ageRequests(announcer, h, round, 2*r.requestTimeout)
+	r.expireRequests(announcer, h, round, nil)
+	require.False(t, announcer.HasRequests(h, round))
+	require.Zero(t, announcer.concurrentReqs.Load())
 }
