@@ -99,8 +99,10 @@ type PeerState struct {
 	lastCreditAt time.Time
 	credits      [rateSamples]credit
 	nCredits     int
-	// unserved counts the catch-up claims that expired unserved since the last credit, and
-	// strikeAt is when the last of them was counted.
+	// freshAt is when the peer last sent a requested part we lacked. unserved counts the
+	// catch-up claims that expired unserved since then, and strikeAt is when the last of
+	// them was counted.
+	freshAt  time.Time
 	unserved int
 	strikeAt time.Time
 }
@@ -949,7 +951,8 @@ func (d *PeerState) Rate(now time.Time) int {
 	return max(second, (two+1)/2)
 }
 
-// Unserved reports whether a catch-up claim of the peer expired unserved since its last credit.
+// Unserved reports whether a catch-up claim of the peer expired unserved since it last sent
+// a requested part we lacked.
 func (d *PeerState) Unserved() bool {
 	d.mtx.RLock()
 	defer d.mtx.RUnlock()
@@ -996,10 +999,11 @@ func (d *PeerState) ExpireClaim(height int64, round int32, clock time.Time, mark
 		rdata.expired = rdata.expired.Or(cleared)
 		rdata.refused = refused
 	}
-	// unserved: the peer sent no requested part anywhere since the claim's oldest ask. The
-	// second such expiry in a row voids its rate; one alone may be a lost want. Claims asked
-	// before the last counted expiry count with it, as one scan expires them together.
-	if strike && !d.lastCreditAt.After(rdata.busySince) && rdata.requestedAt.After(d.strikeAt) {
+	// unserved: the peer sent no requested part we lacked anywhere since the claim's oldest
+	// ask. The second such expiry in a row voids its rate; one alone may be a lost want.
+	// Claims asked before the last counted expiry count with it, as one scan expires them
+	// together.
+	if strike && !d.freshAt.After(rdata.busySince) && rdata.requestedAt.After(d.strikeAt) {
 		d.strikeAt = time.Now()
 		if d.unserved++; d.unserved >= 2 {
 			d.nCredits = 0
@@ -1077,7 +1081,7 @@ func (d *PeerState) creditLocked(now, askedAt, from time.Time, paused, fresh boo
 	}
 	d.lastCreditAt = now
 	if fresh {
-		d.unserved = 0
+		d.freshAt, d.unserved = now, 0
 	}
 	busy := now.Sub(since)
 	if paused {
