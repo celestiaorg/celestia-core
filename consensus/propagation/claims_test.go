@@ -2152,6 +2152,13 @@ func TestTakeOverVictimByRate(t *testing.T) {
 		f, victim, thief := takeOverFixture(t, 0, 0)
 		setRetryWindow(t, retryWindowMin(), 64)
 		now := time.Now()
+		// its last trickled part answered the claim, so only its held rate, not an unserved
+		// claim, exposes it.
+		victim.mtx.Lock()
+		victim.state[f.height][0].lastPartAt = now.Add(-time.Second)
+		victim.mtx.Unlock()
+		c := victim.Claim(f.height, 0)
+		require.True(t, c.lastPartAt.After(c.askedAt), "the victim served its claim")
 		setHeldRate(victim, 40, 3*time.Second)
 		creditAt(victim, now.Add(-3*time.Second), now.Add(-2*time.Second))
 		creditAt(victim, now.Add(-2*time.Second), now.Add(-time.Second))
