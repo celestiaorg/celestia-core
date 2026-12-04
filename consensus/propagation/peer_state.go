@@ -200,6 +200,25 @@ func admitEvictLowest[K int32 | int64, V any](m map[K]V, key K, limit int) {
 	if _, ok := m[key]; ok || len(m) < limit {
 		return
 	}
+	delete(m, lowestKey(m))
+}
+
+// admitAboveLowest is admitEvictLowest that refuses a key below the lowest when m is
+// full, so a peer cannot evict counts and have them start again at zero.
+func admitAboveLowest[K int32 | int64, V any](m map[K]V, key K, limit int) bool {
+	if _, ok := m[key]; ok || len(m) < limit {
+		return true
+	}
+	lowest := lowestKey(m)
+	if key < lowest {
+		return false
+	}
+	delete(m, lowest)
+	return true
+}
+
+// lowestKey returns the lowest key of a non-empty m.
+func lowestKey[K int32 | int64, V any](m map[K]V) K {
 	first := true
 	var lowest K
 	for k := range m {
@@ -207,7 +226,7 @@ func admitEvictLowest[K int32 | int64, V any](m map[K]V, key K, limit int) {
 			lowest, first = k, false
 		}
 	}
-	delete(m, lowest)
+	return lowest
 }
 
 func (d *PeerState) IncreaseConcurrentReqs(add int64) {
@@ -683,7 +702,7 @@ func (d *PeerState) admitServe(s *partServer, index int) bool {
 	defer d.mtx.Unlock()
 
 	served := d.servedPartsFor(s)
-	if index < 0 || index >= len(served.counts) {
+	if served == nil || index < 0 || index >= len(served.counts) {
 		return false
 	}
 	count := served.counts[index]
@@ -712,19 +731,25 @@ func (d *PeerState) unserve(s *partServer, index int) {
 
 // servedPartsFor returns this peer's counts for the block s serves, started at zero if
 // none exist or they are for another block, evicting the lowest height or round when full.
-// The caller must hold mtx.
+// It returns nil for a height below the lowest one tracked when full: honest peers ask
+// for at most MaxPeerStateHeights heights above their commit, so only committed ones are
+// evicted. The caller must hold mtx.
 func (d *PeerState) servedPartsFor(s *partServer) *servedParts {
 	if existing := d.lookupServedLocked(s); existing != nil {
 		return existing
 	}
 	if s.stored {
-		admitEvictLowest(d.storedServed, s.height, MaxPeerStateHeights)
+		if !admitAboveLowest(d.storedServed, s.height, MaxPeerStateHeights) {
+			return nil
+		}
 		fresh := &servedParts{blockHash: s.blockHash, counts: make([]uint8, s.size)}
 		d.storedServed[s.height] = fresh
 		return fresh
 	}
 
-	admitEvictLowest(d.servedParts, s.height, MaxPeerStateHeights)
+	if !admitAboveLowest(d.servedParts, s.height, MaxPeerStateHeights) {
+		return nil
+	}
 	rounds := d.servedParts[s.height]
 	if rounds == nil {
 		rounds = make(map[int32]*servedParts)
