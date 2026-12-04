@@ -225,6 +225,27 @@ func TestServedPartsLowHeightsCannotReset(t *testing.T) {
 	}
 }
 
+// Rounds of a height follow the same rule: once a height's counts hold
+// MaxPeerStateRoundsPerHeight rounds, an evicted or lower round is refused, not reset.
+func TestServedPartsLowRoundsCannotReset(t *testing.T) {
+	ps := newTestPeerState()
+	srv := &partServer{p: ps, height: 5, capped: true, resend: true, blockHash: []byte("block"), size: 4}
+	for r := int32(2); r < 2+MaxPeerStateRoundsPerHeight; r++ {
+		srv.round = r
+		require.True(t, ps.admitServe(srv, 0))
+	}
+	require.Len(t, ps.servedParts[5], MaxPeerStateRoundsPerHeight)
+	for i := 0; i < 10; i++ {
+		srv.round = int32(i % 2)
+		require.False(t, ps.admitServe(srv, 0), "round %d is below the lowest tracked one", srv.round)
+	}
+	srv.round = 2 + MaxPeerStateRoundsPerHeight
+	require.True(t, ps.admitServe(srv, 0), "a newer round evicts the lowest")
+	srv.round = 2
+	require.False(t, ps.admitServe(srv, 0), "an evicted round is not counted from zero again")
+	require.Len(t, ps.servedParts[5], MaxPeerStateRoundsPerHeight)
+}
+
 // A cached part is sent at most MaxServesPerPart times across want/drain
 // cycles; asks while the copy is queued do not count.
 func TestServeCapCountsDrainedCopies(t *testing.T) {
