@@ -1,6 +1,7 @@
 package propagation
 
 import (
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -2532,6 +2533,36 @@ func TestHandOffWidenBoundedByClaimants(t *testing.T) {
 	require.Equal(t, retryClaimants()-RetryHandOffPeers, widen)
 	for _, rp := range peers {
 		require.NotEmpty(t, askedIndices(rp))
+	}
+}
+
+// TestFanOutIgnoresUnverifiedHeights asserts that a handed-off tip no commit verified does
+// not prefer a peer reporting a higher height over a faster one: too few to make the tip
+// behind, that height is unverified. Once the tip is committed, it is preferred again.
+func TestFanOutIgnoresUnverifiedHeights(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("committed=%v", committed), func(t *testing.T) {
+			r, peers, cb, all, parts := handOffFixture(t, true)
+			h, round := cb.Proposal.Height, cb.Proposal.Round
+			ahead := r.getPeer(peers[2].ID())
+			ahead.SetConsensusPeerState(&MockPeerStateEditor{height: h + 1})
+			setHeldRate(ahead, 0, time.Second)
+			if committed {
+				psh := parts.Header()
+				r.MarkCommitted(h, round, &psh)
+			}
+			r.scan()
+			require.True(t, handedOff(r, cb))
+			require.Equal(t, all, askedIndices(peers[0]), "the sender")
+			if committed {
+				// asked first, though its backlog without a held rate is the minimum.
+				require.NotEmpty(t, askedIndices(peers[2]), "the peer above a committed tip")
+				require.Empty(t, askedIndices(peers[1]))
+				return
+			}
+			require.Equal(t, all, askedIndices(peers[1]), "the fastest other peer")
+			require.Empty(t, askedIndices(peers[2]), "not the peer claiming a higher height")
+		})
 	}
 }
 
