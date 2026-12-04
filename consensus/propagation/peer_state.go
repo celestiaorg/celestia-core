@@ -785,7 +785,7 @@ type partState struct {
 	// requests; maxRequests marks the parts at that limit and is cleared when they expire.
 	requests *bits.BitArray
 	// requestedAt is when requests were last added, so a new request also extends the
-	// older ones, and lastPartAt when the peer last sent a requested part.
+	// older ones, and lastPartAt when the peer last sent a requested part we lacked.
 	requestedAt time.Time
 	lastPartAt  time.Time
 	// everRequested is every part we have asked this peer for. Unlike
@@ -843,8 +843,8 @@ func (p *partState) setWant(part int, wants bool) {
 }
 
 // claimClockLocked returns when the peer's requests at height and round were last
-// refreshed: their last request, or a requested part at any entry up to them. The caller
-// must hold mtx.
+// refreshed: their last request, or a requested part we lacked at any entry up to them.
+// The caller must hold mtx.
 func (d *PeerState) claimClockLocked(height int64, round int32) time.Time {
 	var clock time.Time
 	if rdata := d.state[height][round]; rdata != nil {
@@ -952,9 +952,9 @@ func (d *PeerState) HasRequests(height int64, round int32) bool {
 }
 
 // ReceivedPart records a part the peer sent for any request, even an expired one. The
-// first copy of each part keeps its other requests outstanding and clears refused there.
-// Requests cleared on expiry stay cleared.
-func (d *PeerState) ReceivedPart(height int64, round int32, index uint32) {
+// first copy of each part clears refused there and, if we lacked the part (fresh), keeps
+// the peer's requests outstanding. Requests cleared on expiry stay cleared.
+func (d *PeerState) ReceivedPart(height int64, round int32, index uint32, fresh bool) {
 	d.mtx.Lock()
 	defer d.mtx.Unlock()
 	rdata := d.state[height][round]
@@ -967,5 +967,9 @@ func (d *PeerState) ReceivedPart(height int64, round int32, index uint32) {
 	}
 	rdata.credited.SetIndex(int(index), true)
 	now := time.Now()
-	rdata.lastPartAt, rdata.refused, d.lastCreditAt = now, false, now
+	rdata.refused, d.lastCreditAt = false, now
+	// a copy of a part we hold keeps no claim alive: dripping copies would hold its parts.
+	if fresh {
+		rdata.lastPartAt = now
+	}
 }
