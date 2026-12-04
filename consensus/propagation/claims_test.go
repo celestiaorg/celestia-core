@@ -2222,6 +2222,34 @@ func TestCandidatesAboveHeightFirst(t *testing.T) {
 	}
 }
 
+// TestUnverifiedBehindTipDoesNotPreferPeersAbove asserts that at a behind tip no commit
+// verified, peers reporting a higher height are not ordered first, as those heights made it
+// behind: a peer at the tip with a held rate comes before them, until a commit verifies it.
+func TestUnverifiedBehindTipDoesNotPreferPeersAbove(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		for range 10 { // candidates are shuffled
+			r, peers, cb, _ := newTipFixture(t, 3)
+			h, round := cb.Proposal.Height, cb.Proposal.Round
+			for _, rp := range peers[:2] {
+				r.getPeer(rp.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 2})
+			}
+			honest := r.getPeer(peers[2].ID())
+			honest.SetConsensusPeerState(&MockPeerStateEditor{height: h})
+			setHeldRate(honest, 40, 1500*time.Millisecond)
+			r.catchUpBehindTip(r.sortedUnfinished(), r.getPeers())
+			if committed {
+				commit(r, h, round)
+			}
+			entry := tipEntry(r, h, round)
+			r.claimMtx.Lock()
+			cands := r.loadClaims(entry, r.getPeers()).candidates(r.getPeers())
+			r.claimMtx.Unlock()
+			require.Len(t, cands, 3)
+			require.Equal(t, !committed, cands[0] == honest, "committed %v", committed)
+		}
+	}
+}
+
 // TestStalledClaimTakenOverAtAnyRate asserts that a claim with no part for the catch-up
 // timeout is taken over whatever the rates: the victim sends fast at round 0, which keeps
 // its untouched round 1 claim from expiring. The thief is not asked parts expired at it.
