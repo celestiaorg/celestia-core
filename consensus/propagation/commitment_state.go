@@ -27,8 +27,8 @@ type proposalData struct {
 	windowCount uint32
 	judged      bool
 	firstWant   atomic.Int64
-	// created is when the entry was added; behind marks a tip entry the claim pass alone
-	// fetches because the network moved past it.
+	// created is when the entry was added; behind marks a tip entry the claim pass fetches
+	// because peers report the network moved past it, alone once a commit verifies that.
 	created time.Time
 	behind  bool
 	// handedOff marks a tip entry the claim pass took over because it was idle, not behind,
@@ -240,12 +240,13 @@ func (p *ProposalCache) safeRelevant(height int64, round int32) bool {
 }
 
 // requestsHaves reports whether haves at height and round are requested: the entry is
-// relevant and not one the claim pass alone fetches.
+// relevant and not one the claim pass alone fetches. That is a behind entry only once
+// committed: peer heights are unverified, so they never stop the have path of a live tip.
 func (p *ProposalCache) requestsHaves(height int64, round int32) bool {
 	p.pmtx.Lock()
 	defer p.pmtx.Unlock()
 	prop := p.proposals[height][round]
-	return p.relevant(height, round) && (prop == nil || !prop.behind)
+	return p.relevant(height, round) && (prop == nil || !prop.behind || !prop.committed)
 }
 
 // isCatchup reports whether the entry at height and round is a catch-up entry.

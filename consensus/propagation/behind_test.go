@@ -116,51 +116,99 @@ func askedIndex(rp *recordingPeer, index int) bool {
 	return false
 }
 
+// commit marks the entry at height and round committed, as consensus does on +2/3 votes.
+func commit(r *Reactor, height int64, round int32) {
+	psh := tipEntry(r, height, round).block.Original().Header()
+	r.AddCommitment(height, round, &psh)
+}
+
 // TestBehindTipHavesRecordedNotRequested asserts that a have at an entry the node is behind
-// on is recorded, for gossip, but sends no want, from a new have or one queued before, while
-// at an idle tip handed to the claim pass a have still sends one.
+// on is recorded, for gossip, but sends no want, from a new have or one queued before, once
+// a commit verified the entry. Until then peers' heights are unverified, so a behind tip, like
+// an idle tip handed to the claim pass, still sends one.
 func TestBehindTipHavesRecordedNotRequested(t *testing.T) {
-	for _, behind := range []bool{true, false} {
+	for _, tc := range []struct {
+		name              string
+		behind, committed bool
+	}{
+		{name: "behind, committed", behind: true, committed: true},
+		{name: "behind, not committed", behind: true},
+		{name: "handed off"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, peers, cb, _ := newTipFixture(t, 3)
+			h, round := cb.Proposal.Height, cb.Proposal.Round
+			announcer := r.getPeer(peers[1].ID())
+			editor := &MockPeerStateEditor{height: h - 1} // never a claimant, so its request budget stays free
+			announcer.SetConsensusPeerState(editor)
+			if tc.behind {
+				r.getPeer(peers[0].ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 2})
+				r.getPeer(peers[2].ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 2})
+			} else {
+				setTipProgress(r, h, round, time.Hour)
+			}
+			r.scan()
+			if tc.committed {
+				commit(r, h, round)
+			}
+			entry := tipEntry(r, h, round)
+			r.pmtx.Lock()
+			require.True(t, entry.catchup)
+			require.Equal(t, tc.behind, entry.behind)
+			r.pmtx.Unlock()
+
+			have, index := parityHave(cb)
+			r.handleHaves(peers[1].ID(), have)
+			haves, _ := announcer.GetHaves(h, round)
+			require.True(t, haves.GetIndex(index), "the have is recorded")
+			require.Contains(t, editor.blockParts, BlockPartCall{Height: h, Round: round, Index: index})
+			t.Cleanup(announcer.cancel)
+			if !tc.committed {
+				require.Len(t, announcer.receivedHaves, 1)
+				go r.requestFromPeer(announcer)
+				require.Eventually(t, func() bool { return askedIndex(peers[1], index) }, time.Second, 5*time.Millisecond,
+					"an entry no commit verified keeps the have path")
+				return
+			}
+			require.Empty(t, announcer.receivedHaves, "a have at a committed behind entry is not queued")
+
+			// a have queued before the entry was committed sends no want either.
+			announcer.receivedHaves <- request{height: h, round: round, index: uint32(index)}
+			go r.requestFromPeer(announcer)
+			announcer.RequestsReady()
+			time.Sleep(200 * time.Millisecond)
+			require.False(t, askedIndex(peers[1], index), "a queued have at a committed behind entry sends no want")
+		})
+	}
+}
+
+// TestBehindTipRestoredOnceNotBehind asserts that a behind tip no commit verified turns back
+// into the tip once peers no longer report it behind, as when lying peers leave, and that a
+// committed one stays a catch-up entry.
+func TestBehindTipRestoredOnceNotBehind(t *testing.T) {
+	for _, committed := range []bool{false, true} {
 		r, peers, cb, _ := newTipFixture(t, 3)
 		h, round := cb.Proposal.Height, cb.Proposal.Round
-		announcer := r.getPeer(peers[1].ID())
-		editor := &MockPeerStateEditor{height: h}
-		announcer.SetConsensusPeerState(editor)
-		if behind {
-			r.getPeer(peers[0].ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 2})
-			r.getPeer(peers[2].ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 2})
-		} else {
-			setTipProgress(r, h, round, time.Hour)
-			editor.height = h - 1 // never a claimant, so its request budget stays free
+		for _, rp := range peers[:2] {
+			r.getPeer(rp.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: h + 2})
 		}
 		r.scan()
 		entry := tipEntry(r, h, round)
 		r.pmtx.Lock()
-		require.True(t, entry.catchup)
-		require.Equal(t, behind, entry.behind)
+		require.True(t, entry.catchup && entry.behind)
 		r.pmtx.Unlock()
-
-		have, index := parityHave(cb)
-		r.handleHaves(peers[1].ID(), have)
-		haves, _ := announcer.GetHaves(h, round)
-		require.True(t, haves.GetIndex(index), "the have is recorded")
-		require.Contains(t, editor.blockParts, BlockPartCall{Height: h, Round: round, Index: index})
-		t.Cleanup(announcer.cancel)
-		if !behind {
-			require.Len(t, announcer.receivedHaves, 1)
-			go r.requestFromPeer(announcer)
-			require.Eventually(t, func() bool { return askedIndex(peers[1], index) }, time.Second, 5*time.Millisecond,
-				"a handed-off tip keeps the have path")
-			continue
+		if committed {
+			commit(r, h, round)
 		}
-		require.Empty(t, announcer.receivedHaves, "a have at a behind entry is not queued")
-
-		// a have queued before the entry was marked behind sends no want either.
-		announcer.receivedHaves <- request{height: h, round: round, index: uint32(index)}
-		go r.requestFromPeer(announcer)
-		announcer.RequestsReady()
-		time.Sleep(200 * time.Millisecond)
-		require.False(t, askedIndex(peers[1], index), "a queued have at a behind entry sends no want")
+		setPeerHeights(r, h)
+		r.scan()
+		r.pmtx.Lock()
+		catchup, behind := entry.catchup, entry.behind
+		r.pmtx.Unlock()
+		require.Equal(t, committed, catchup, "committed %v", committed)
+		require.Equal(t, committed, behind, "committed %v", committed)
+		require.Equal(t, !committed, r.isCurrentTip(entry), "committed %v", committed)
+		require.Equal(t, !committed, r.requestsHaves(h, round), "committed %v", committed)
 	}
 }
 
@@ -410,12 +458,12 @@ func TestBehindNeedsSeveralPeers(t *testing.T) {
 		require.Equal(t, tc.want, r.behind(entry, r.getPeers(), time.Now()), "%d of %d peers one height ahead", tc.ahead, tc.peers)
 	}
 
-	// peers that reported no height yet are not counted toward the third, but one peer of
-	// known height is still not enough.
+	// peers that reported no height yet count as not ahead: two peers ahead of seven, while
+	// the other five have not reported, are not a third.
 	for _, tc := range []struct {
 		peers, unknown int
 		want           bool
-	}{{peers: 3, unknown: 1, want: true}, {peers: 7, unknown: 5, want: true}, {peers: 7, unknown: 6, want: false}} {
+	}{{peers: 3, unknown: 1, want: true}, {peers: 7, unknown: 4, want: true}, {peers: 7, unknown: 5, want: false}, {peers: 7, unknown: 6, want: false}} {
 		r, peers, cb, _ := newTipFixture(t, tc.peers)
 		h, round := cb.Proposal.Height, cb.Proposal.Round
 		for i, rp := range peers {

@@ -156,37 +156,44 @@ func progressFloor(needed int, first bool) int {
 	return min(max(RetryBacklogMin, needed/16), 2*RetryBacklogMin)
 }
 
-// catchUpBehindTip makes the tip entry, handed off or not, a catch-up entry that only the
-// claim pass fetches once the node is behind: tip requests ask every announcer again each
-// second, and a handed-off tip fans out.
+// catchUpBehindTip makes the tip entry, handed off or not, a catch-up entry the claim pass
+// also fetches once the node is behind, and turns a behind entry not yet committed back into
+// the tip once it is not: peer heights are unverified, so they cannot keep it a catch-up entry.
 func (blockProp *Reactor) catchUpBehindTip(entries []*proposalData, peers []*PeerState) {
 	now := time.Now()
 	for _, prop := range entries {
-		blockProp.pmtx.Lock()
-		tip := blockProp.tipOrHandedOffLocked(prop)
-		blockProp.pmtx.Unlock()
-		if !tip || prop.block.IsComplete() {
+		if prop.block.IsComplete() {
 			continue
 		}
-		if blockProp.behind(prop, peers, now) {
+		blockProp.pmtx.Lock()
+		tip := blockProp.tipOrHandedOffLocked(prop)
+		unverified := prop.behind && !prop.committed
+		blockProp.pmtx.Unlock()
+		if !tip && !unverified {
+			continue
+		}
+		behind := blockProp.behind(prop, peers, now)
+		switch {
+		case tip && behind:
 			blockProp.catchUpTip(prop, true)
+		case unverified && !behind:
+			blockProp.restoreTip(prop)
 		}
 	}
 }
 
 // behind reports whether the node is behind at the tip entry prop: enough peers, two if it
-// has several and a third of those of known height, are two heights above it, or one height
-// above and prop is incomplete for requestTimeout. Peer heights are unverified, so one peer
-// is not enough.
+// has several and a third of all of them, are two heights above it, or one height above and
+// prop is incomplete for requestTimeout. Peer heights are unverified, so one peer is not
+// enough, and a peer that reported no height counts as not ahead.
 func (blockProp *Reactor) behind(prop *proposalData, peers []*PeerState, now time.Time) bool {
+	if len(peers) == 0 {
+		return false
+	}
 	height := prop.compactBlock.Proposal.Height
-	known, one, two := 0, 0, 0
+	one, two := 0, 0
 	for _, peer := range peers {
 		peerHeight := peer.consensusPeerState.GetHeight()
-		if peerHeight <= 0 {
-			continue // no height reported yet
-		}
-		known++
 		if peerHeight >= height+2 {
 			two++
 		}
@@ -194,12 +201,20 @@ func (blockProp *Reactor) behind(prop *proposalData, peers []*PeerState, now tim
 			one++
 		}
 	}
-	if known == 0 {
-		return false
-	}
-	// two of all peers, so peers of unknown height do not let one peer decide.
-	need := max(min(2, len(peers)), (known+2)/3)
+	need := max(min(2, len(peers)), (len(peers)+2)/3)
 	return two >= need || one >= need && now.Sub(prop.created) >= blockProp.requestTimeout
+}
+
+// restoreTip turns prop back into the current tip entry if it is still a behind entry at
+// the current height and round that no commit verified.
+func (blockProp *Reactor) restoreTip(prop *proposalData) {
+	blockProp.pmtx.Lock()
+	defer blockProp.pmtx.Unlock()
+	height, round := prop.compactBlock.Proposal.Height, prop.compactBlock.Proposal.Round
+	if blockProp.proposals[height][round] == prop && prop.behind && !prop.committed &&
+		height == blockProp.height && round == blockProp.round {
+		prop.catchup, prop.behind = false, false
+	}
 }
 
 // catchUpTip makes prop, if still the current tip entry, a catch-up entry, marked behind
@@ -251,6 +266,8 @@ type entryClaims struct {
 	from         *PeerState
 	maxClaimants int
 	handedAt     time.Time
+	// unverified marks a behind entry no commit verified: peers' heights are not trusted there.
+	unverified bool
 	// missingOf caches the missing originals of entries for one claim pass, or is nil.
 	missingOf map[*proposalData]*bits.BitArray
 }
@@ -273,13 +290,14 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 	current := blockProp.proposals[height][round] == prop && prop.catchup
 	atHeight := height == blockProp.height
 	handedOff, handedAt, behind, from := prop.handedOff, prop.handedAt, prop.behind, prop.from
+	unverified := behind && !prop.committed
 	maxFanOut := min(RetryHandOffPeers+prop.widen, retryClaimants())
 	blockProp.pmtx.Unlock()
 	if !current {
 		return nil
 	}
 	ec := &entryClaims{prop: prop, height: height, round: round, claims: make(map[*PeerState]claim, len(peers)),
-		maxClaimants: retryClaimants()}
+		maxClaimants: retryClaimants(), unverified: unverified}
 	var sender *PeerState
 	for _, peer := range peers {
 		c := peer.Claim(height, round)
@@ -318,15 +336,15 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 }
 
 // candidates returns the accepted peers, existing claimants first, then the others above
-// the entry's height before those at it, each by held rate, fastest first. The sender of a
-// fan-out entry comes first of all.
+// the entry's height before those at it, except at an unverified entry, each by held rate,
+// fastest first. The sender of a fan-out entry comes first of all.
 func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 	accepted := shuffle(ec.accepted(peers))
 	rates := make(map[*PeerState]int, len(accepted))
 	above := make(map[*PeerState]bool, len(accepted))
 	for _, peer := range accepted {
 		rates[peer] = peer.HeldRate()
-		above[peer] = peer.consensusPeerState.GetHeight() > ec.height
+		above[peer] = !ec.unverified && peer.consensusPeerState.GetHeight() > ec.height
 	}
 	sort.SliceStable(accepted, func(i, j int) bool {
 		p, q := accepted[i], accepted[j]
