@@ -266,6 +266,8 @@ type entryClaims struct {
 	from         *PeerState
 	maxClaimants int
 	handedAt     time.Time
+	// unverified marks a behind entry no commit verified: peers' heights are not trusted there.
+	unverified bool
 	// missingOf caches the missing originals of entries for one claim pass, or is nil.
 	missingOf map[*proposalData]*bits.BitArray
 }
@@ -288,13 +290,14 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 	current := blockProp.proposals[height][round] == prop && prop.catchup
 	atHeight := height == blockProp.height
 	handedOff, handedAt, behind, from := prop.handedOff, prop.handedAt, prop.behind, prop.from
+	unverified := behind && !prop.committed
 	maxFanOut := min(RetryHandOffPeers+prop.widen, retryClaimants())
 	blockProp.pmtx.Unlock()
 	if !current {
 		return nil
 	}
 	ec := &entryClaims{prop: prop, height: height, round: round, claims: make(map[*PeerState]claim, len(peers)),
-		maxClaimants: retryClaimants()}
+		maxClaimants: retryClaimants(), unverified: unverified}
 	var sender *PeerState
 	for _, peer := range peers {
 		c := peer.Claim(height, round)
@@ -333,15 +336,15 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 }
 
 // candidates returns the accepted peers, existing claimants first, then the others above
-// the entry's height before those at it, each by held rate, fastest first. The sender of a
-// fan-out entry comes first of all.
+// the entry's height before those at it, except at an unverified entry, each by held rate,
+// fastest first. The sender of a fan-out entry comes first of all.
 func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 	accepted := shuffle(ec.accepted(peers))
 	rates := make(map[*PeerState]int, len(accepted))
 	above := make(map[*PeerState]bool, len(accepted))
 	for _, peer := range accepted {
 		rates[peer] = peer.HeldRate()
-		above[peer] = peer.consensusPeerState.GetHeight() > ec.height
+		above[peer] = !ec.unverified && peer.consensusPeerState.GetHeight() > ec.height
 	}
 	sort.SliceStable(accepted, func(i, j int) bool {
 		p, q := accepted[i], accepted[j]
