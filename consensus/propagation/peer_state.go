@@ -949,6 +949,13 @@ func (d *PeerState) Rate(now time.Time) int {
 	return max(second, (two+1)/2)
 }
 
+// Unserved reports whether a catch-up claim of the peer expired unserved since its last credit.
+func (d *PeerState) Unserved() bool {
+	d.mtx.RLock()
+	defer d.mtx.RUnlock()
+	return d.unserved > 0
+}
+
 // HeldRate returns the parts per second the peer sent while busy serving us, however long
 // ago. Two unserved catch-up claims in a row reset it.
 func (d *PeerState) HeldRate() int {
