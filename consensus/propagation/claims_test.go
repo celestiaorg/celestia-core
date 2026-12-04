@@ -1177,7 +1177,7 @@ func TestAskingSilentPeerDoesNotExtendClaim(t *testing.T) {
 // TestHandedOffTipExpiryReleasesConcurrentReqs asserts that expiring a handed-off tip's
 // have-path requests releases the concurrent request count they took.
 func TestHandedOffTipExpiryReleasesConcurrentReqs(t *testing.T) {
-	r, peers, cb, parts := newTipFixtureParts(t, 2)
+	r, peers, cb, parts := newTipFixtureParts(t, 3) // a hand-off asks at most two claimants
 	h, round := cb.Proposal.Height, cb.Proposal.Round
 	setTipProgress(r, h, round, r.requestTimeout)
 	r.scan()
