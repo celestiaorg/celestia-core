@@ -62,15 +62,13 @@ func TestGapCatchup(t *testing.T) {
 	n2.AddCommitment(prop.Height, prop.Round, &psh)
 	n3.AddCommitment(prop.Height, prop.Round, &psh)
 
-	time.Sleep(800 * time.Millisecond)
-
-	_, caughtUp, has := n2.GetProposal(prop.Height, prop.Round)
-	require.True(t, has)
-	require.True(t, caughtUp.IsComplete())
-
-	_, caughtUp, has = n3.GetProposal(prop.Height, prop.Round)
-	require.True(t, has)
-	require.True(t, caughtUp.IsComplete())
+	// a claim on the other catching-up node expires and is asked of n1.
+	for _, r := range []*Reactor{n2, n3} {
+		require.Eventually(t, func() bool {
+			_, caughtUp, has := r.GetProposal(prop.Height, prop.Round)
+			return has && caughtUp.IsComplete()
+		}, 5*time.Second, 50*time.Millisecond)
+	}
 }
 
 // After a restart every reactor starts empty: r2 asks for the block too early
@@ -92,12 +90,12 @@ func TestReseedAfterRestart(t *testing.T) {
 	require.NoError(t, r1.ProposeBlock(prop, ps, metaData))
 
 	// An immediate catch-up want can arrive before the proposer re-seeds.
-	// It expires at the second retry tick; leave another tick for delivery.
+	// Its claim expires after twice the catch-up timeout and is asked again, up to three times.
 	for _, r := range []*Reactor{r2, r3} {
 		require.Eventually(t, func() bool {
 			_, parts, has := r.GetProposal(prop.Height, prop.Round)
 			return has && parts.IsComplete()
-		}, 3*RetryTime, 50*time.Millisecond)
+		}, 3*2*catchupTimeout()+5*time.Second, 50*time.Millisecond)
 		_, parts, _ := r.GetProposal(prop.Height, prop.Round)
 		require.Equal(t, psh, parts.Header())
 	}
@@ -460,6 +458,7 @@ func TestHandleCachedCompactBlockRejectsConflictBeforeForwarding(t *testing.T) {
 	reactors, leakedSwitches := createTestReactors(1, p2pCfg, false, "")
 	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0]
+	n1.ticker.Stop() // a slow run would hand the idle tip A to the claim pass
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() {
@@ -606,10 +605,10 @@ func TestPruneServesCommittedBlockToParkedWants(t *testing.T) {
 // TestRetryWantsReRequestsAfterWrongBlockPart asserts that a catch-up want answered
 // with another block's parts is asked again once the request expires.
 func TestRetryWantsReRequestsAfterWrongBlockPart(t *testing.T) {
+	setCatchupTimeout(t, 100*time.Millisecond)
 	reactors, leakedSwitches := createTestReactors(2, defaultTestP2PConf(), false, "")
 	stopSwitchesOnCleanup(t, leakedSwitches)
 	requester, server := reactors[0], reactors[1]
-	requester.requestTimeout = 100 * time.Millisecond
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
 
@@ -648,10 +647,10 @@ func TestRetryWantsReRequestsAfterWrongBlockPart(t *testing.T) {
 // TestRetryWantsWaitsForCatchupRequestExpiry asserts that a catch-up want still in flight
 // to a peer is not sent again until the request expires.
 func TestRetryWantsWaitsForCatchupRequestExpiry(t *testing.T) {
+	setCatchupTimeout(t, time.Hour)
 	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
 	stopSwitchesOnCleanup(t, switches)
 	r := reactors[0]
-	r.requestTimeout = time.Hour
 	rp := addRecordingPeer(t, r, 0)
 	peer := r.getPeer(rp.ID())
 	peer.SetConsensusPeerState(&MockPeerStateEditor{height: 10})
@@ -664,11 +663,11 @@ func TestRetryWantsWaitsForCatchupRequestExpiry(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 	require.Equal(t, 1, rp.sentWants())
 
-	r.retryWants()
+	r.scan()
 	require.Equal(t, 1, rp.sentWants(), "in-flight request is not sent again")
 
-	r.requestTimeout = 0
-	r.retryWants()
+	setCatchupTimeout(t, 0)
+	r.scan()
 	require.Equal(t, 2, rp.sentWants(), "expired request is sent again")
 }
 
