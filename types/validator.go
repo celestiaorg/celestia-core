@@ -9,6 +9,7 @@ import (
 	"github.com/cometbft/cometbft/crypto"
 	"github.com/cometbft/cometbft/crypto/ed25519"
 	ce "github.com/cometbft/cometbft/crypto/encoding"
+	"github.com/cometbft/cometbft/crypto/mldsa65"
 	"github.com/cometbft/cometbft/crypto/secp256k1"
 	"github.com/cometbft/cometbft/crypto/sr25519"
 	cmtrand "github.com/cometbft/cometbft/libs/rand"
@@ -63,12 +64,12 @@ func (v *Validator) ValidateBasic() error {
 	return nil
 }
 
-// validatePubKeySize returns an error if pubKey is one of the key types
-// whose Address method panics on a key of the wrong size and pubKey has the
-// wrong size.
+// validatePubKeySize rejects malformed keys before address derivation.
 func validatePubKeySize(pubKey crypto.PubKey) error {
 	var got, want int
 	switch pk := pubKey.(type) {
+	case mldsa65.PubKey:
+		got, want = len(pk.Bytes()), mldsa65.PubKeySize
 	case ed25519.PubKey:
 		got, want = len(pk), ed25519.PubKeySize
 	case secp256k1.PubKey:

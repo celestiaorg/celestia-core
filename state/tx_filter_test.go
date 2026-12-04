@@ -16,7 +16,8 @@ import (
 
 func TestTxFilter(t *testing.T) {
 	genDoc := randomGenesisDoc()
-	genDoc.ConsensusParams.Block.MaxBytes = 3000
+	// Keep 2164 bytes for encoded transactions after reserving the header and commit.
+	genDoc.ConsensusParams.Block.MaxBytes = 2164 + types.MaxOverheadForBlock + types.MaxHeaderBytes + types.MaxCommitBytes(len(genDoc.Validators))
 	genDoc.ConsensusParams.Evidence.MaxBytes = 1500
 
 	// Max size of Txs is much smaller than size of block,
