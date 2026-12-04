@@ -20,10 +20,21 @@ It is an end-to-end transport budget, not a new consensus validity rule.
 `types.MaxVoteExtensionSize = 1,048,576` remains the historical extended-commit
 validation ceiling. Keeping it preserves historical decoding; it is **not** a
 claim that a 1 MiB extension can be gossiped or written to the WAL. The current
-ABCI ExtendVote path does not enforce the smaller transport budget. An application
-returning larger extensions can fail to record/gossip its votes and lose liveness.
-Deployment acceptance must enforce this application budget before enabling vote
-extensions. Neither a larger signer frame nor chunking changes that constraint.
+ABCI ExtendVote path does not enforce the smaller transport budget.
+
+**An oversized extension halts consensus on the validator that produced it.** The
+node signs its precommit first and then writes it to the WAL synchronously; the
+WAL encoder rejects the record and `writeInternalMsgToWAL` panics, which stops
+the consensus routine (`CONSENSUS FAILURE!!!`). It is not a dropped vote. If the
+application's extension size is deterministic, every validator halts at the same
+height. The threshold also depends on the validator's own signature size: an
+ML-DSA validator reaches it roughly 6.5 KB earlier than an Ed25519 validator
+(two signatures of 3,309 rather than 64 bytes), so in a mixed set a rotation
+alone can halt the rotated validators on an extension size that was fine before.
+
+Activation gate: vote extensions must stay disabled, or the application must
+hard-cap them at 517,463 bytes, before ML-DSA is added to the validator
+allowlist. Neither a larger signer frame nor chunking changes that constraint.
 
 Worst-case vote protobuf fields, excluding the extension and signatures:
 
