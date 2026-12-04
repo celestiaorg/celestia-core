@@ -2250,6 +2250,60 @@ func TestUnverifiedBehindTipDoesNotPreferPeersAbove(t *testing.T) {
 	}
 }
 
+// candidates returns the candidates of the fixture's entry, in claim order.
+func (f *claimFixture) candidates() []*PeerState {
+	f.r.claimMtx.Lock()
+	defer f.r.claimMtx.Unlock()
+	peers := f.r.getPeers()
+	return f.r.loadClaims(f.entry, peers).candidates(peers)
+}
+
+// expireUnserved expires the peer's claim at the fixture's entry as unserved, if it holds one.
+func (f *claimFixture) expireUnserved(t *testing.T, ps *PeerState) {
+	if c := ps.Claim(f.height, 0); c.outstanding() > 0 {
+		require.NotNil(t, ps.ExpireClaim(f.height, 0, c.clock, true, false, true))
+	}
+}
+
+// TestCandidatesUnservedPeerLast asserts that a peer whose catch-up claim expired unserved
+// comes after a peer at the entry's height, however high its own reported height, until it
+// is credited a part again.
+func TestCandidatesUnservedPeerLast(t *testing.T) {
+	for range 10 { // candidates are shuffled
+		f := newClaimFixture(t, 2, 16)
+		same, above := f.ps(0), f.ps(1)
+		same.SetConsensusPeerState(&MockPeerStateEditor{height: f.height})
+		total := 2 * int(f.parts.Total())
+		require.Equal(t, above, f.candidates()[0], "a peer above the height first")
+		above.AddRequests(f.height, 0, createBitArray(total, []int{0, 1}))
+		f.expireUnserved(t, above)
+		require.Equal(t, same, f.candidates()[0], "a peer that left a claim unserved goes after one at the height")
+		above.AddRequests(f.height, 0, createBitArray(total, []int{2}))
+		f.deliver(1, 2)
+		require.Equal(t, above, f.candidates()[0], "a credit lifts it")
+	}
+}
+
+// TestSilentPeersAboveCannotStarveSameHeightPeer asserts that silent peers reporting a height
+// above a catch-up entry, more than the claimant slots, cannot keep a peer at the entry's
+// height from being asked: each loses its rank once its claim expires unserved.
+func TestSilentPeersAboveCannotStarveSameHeightPeer(t *testing.T) {
+	f := newClaimFixture(t, 16, 16)
+	setRetryClaimants(t, 8)
+	honest := f.addPeer(t, f.height)
+	silent := f.r.getPeers()
+	asked := func() bool { return honest.Claim(f.height, 0).outstanding() > 0 }
+	for round := 0; round < 3 && !asked(); round++ {
+		f.r.retryWants()
+		for _, ps := range silent {
+			if ps != honest {
+				f.expireUnserved(t, ps)
+			}
+		}
+	}
+	require.True(t, asked(), "the peer at the entry's height is asked once every silent peer left a claim unserved")
+}
+
 // TestStalledClaimTakenOverAtAnyRate asserts that a claim with no part for the catch-up
 // timeout is taken over whatever the rates: the victim sends fast at round 0, which keeps
 // its untouched round 1 claim from expiring. The thief is not asked parts expired at it.
