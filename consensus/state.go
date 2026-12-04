@@ -2232,6 +2232,7 @@ func (cs *State) enterCommit(height int64, commitRound int32) {
 			cs.rs.ProposalBlockParts = types.NewPartSetFromHeader(blockID.PartSetHeader, types.BlockPartSizeBytes)
 			psh := blockID.PartSetHeader
 			cs.propagator.AddCommitment(height, commitRound, &psh)
+			cs.propagator.MarkCommitted(height, commitRound, &psh)
 
 			if err := cs.eventBus.PublishEventValidBlock(cs.rs.RoundStateEvent()); err != nil {
 				logger.Error("failed publishing valid block", "err", err)
@@ -2246,6 +2247,7 @@ func (cs *State) enterCommit(height int64, commitRound int32) {
 			// the call changes nothing.
 			psh := blockID.PartSetHeader
 			cs.propagator.AddCommitment(height, commitRound, &psh)
+			cs.propagator.MarkCommitted(height, commitRound, &psh)
 		}
 	}
 }

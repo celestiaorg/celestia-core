@@ -414,15 +414,15 @@ func (f *copyFixture) sent() (n int) {
 	return n
 }
 
-// TestRequestedCopyHoldsClaim asserts that a matching copy of a part we asked the peer for
-// keeps its other requests outstanding.
-func TestRequestedCopyHoldsClaim(t *testing.T) {
+// TestRequestedCopyDoesNotHoldClaim asserts that a matching copy of a part we asked the
+// peer for clears that request but keeps none of its others outstanding: we held the part.
+func TestRequestedCopyDoesNotHoldClaim(t *testing.T) {
 	f := newCopyFixture(t, 2)
 	f.deliver(0, 0, false)
 	require.Equal(t, []int{1}, f.outstanding(0))
 	f.r.scan()
-	require.Equal(t, []int{1}, f.outstanding(0))
-	require.Zero(t, f.sent())
+	require.Empty(t, f.outstanding(0))
+	require.Equal(t, 1, f.peers[1].sentWants(), "the part it held back is asked elsewhere")
 }
 
 // TestRepeatedCopyDoesNotHoldClaim asserts that a copy credits its request once, so a

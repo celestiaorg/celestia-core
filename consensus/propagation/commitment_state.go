@@ -37,7 +37,7 @@ type proposalData struct {
 	handedOff bool
 	handedAt  time.Time
 	widen     int
-	// committed marks the entry AddCommitment named as the height's committed block.
+	// committed marks the entry MarkCommitted named as the height's committed block.
 	committed bool
 	// from is the peer that sent the entry's compact block, if any.
 	from p2p.ID
@@ -230,6 +230,29 @@ func (p *ProposalCache) relevant(height int64, round int32) bool {
 	}
 
 	return true
+}
+
+// fetching reports whether the scan still fetches the entry at height and round, as
+// unfinishedHeights selects it: its height is not stored, and it is the height's committed
+// entry, or none is committed and it is a catch-up entry or the height's latest round.
+func (p *ProposalCache) fetching(height int64, round int32) bool {
+	if height <= p.store.Height() {
+		return false
+	}
+	p.pmtx.Lock()
+	defer p.pmtx.Unlock()
+	prop := p.proposals[height][round]
+	if prop == nil || prop.committed {
+		return prop != nil
+	}
+	latest := true
+	for r, pd := range p.proposals[height] {
+		if pd.committed {
+			return false
+		}
+		latest = latest && r <= round
+	}
+	return latest || prop.catchup
 }
 
 // safeRelevant determines if a have message is relevant in a thread safe way.
