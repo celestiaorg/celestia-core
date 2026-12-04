@@ -155,10 +155,11 @@ func (blockProp *Reactor) requestFromPeer(ps *PeerState) {
 			}
 
 			var (
-				wants    *proptypes.WantParts
-				parts    *proptypes.CombinedPartSet
-				fullReqs *bits.BitArray
-				catchup  bool
+				wants     *proptypes.WantParts
+				parts     *proptypes.CombinedPartSet
+				fullReqs  *bits.BitArray
+				catchup   bool
+				handedOff bool
 			)
 		haves:
 			for i := min(canSend, int64(len(ps.receivedHaves))); i > 0; {
@@ -188,7 +189,7 @@ func (blockProp *Reactor) requestFromPeer(ps *PeerState) {
 						blockProp.Logger.Error("couldn't find proposal when filtering requests", "height", have.height, "round", have.round)
 						break
 					}
-					catchup = blockProp.isCatchup(have.height, have.round)
+					_, catchup, handedOff = blockProp.entryAt(have.height, have.round)
 				}
 				// a peer that committed the height serves it from its store, which holds no parity.
 				if have.index >= parts.Original().Total() && ps.consensusPeerState.GetHeight() > have.height {
@@ -223,8 +224,9 @@ func (blockProp *Reactor) requestFromPeer(ps *PeerState) {
 					fullReqs.SetIndex(int(have.index), true)
 					continue
 				}
-				// at a catch-up entry the claim pass alone asks again for a part already asked.
-				if catchup && len(reqs) > 0 {
+				// at a catch-up entry the claim pass alone asks again for a part already asked,
+				// even once its request expired; a handed-off tip asks its announcers again.
+				if catchup && (len(reqs) > 0 || !handedOff && blockProp.everRequested(have.height, have.round, have.index)) {
 					continue
 				}
 
@@ -542,6 +544,16 @@ func (blockProp *Reactor) countRequests(height int64, round int32, part int) []p
 		}
 	}
 	return peers
+}
+
+// everRequested reports whether any peer was ever asked for the part.
+func (blockProp *Reactor) everRequested(height int64, round int32, part uint32) bool {
+	for _, peer := range blockProp.getPeers() {
+		if peer.Requested(height, round, part) {
+			return true
+		}
+	}
+	return false
 }
 
 // lastCredits returns when each peer last sent a requested part.
