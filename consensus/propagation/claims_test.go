@@ -819,7 +819,8 @@ func askedIndices(rp *recordingPeer) []int {
 
 // TestHavesSkipAskedParts asserts that a have never re-asks a peer for a part asked of it,
 // still asks a tip part of a second peer below ReqLimit 2, and asks no one for a part
-// claimed at a catch-up entry, such as one a cached compact block made.
+// claimed at a catch-up entry, such as one a cached compact block made, even once the
+// claim expired.
 func TestHavesSkipAskedParts(t *testing.T) {
 	setup := func(t *testing.T) (*Reactor, []*recordingPeer, *proptypes.CompactBlock) {
 		r, peers, cb, parts := newTipFixtureSized(t, 2, 450000)
@@ -874,6 +875,29 @@ func TestHavesSkipAskedParts(t *testing.T) {
 		have(r, other, cb, 0, 1, 2, 3, 5)
 		wait(t, other, 1)
 		require.Equal(t, []int{5}, askedIndices(other), "claimed parts are asked of no one else")
+	})
+	t.Run("expired claim", func(t *testing.T) {
+		r, peers, cb := setup(t)
+		h, round := cb.Proposal.Height, cb.Proposal.Round
+		setRetryClaimants(t, 1)
+		setRetryWindow(t, 4, 4)
+		entry := tipEntry(r, h, round)
+		r.pmtx.Lock()
+		entry.catchup = true
+		r.pmtx.Unlock()
+		r.retry(entry)
+		claimant, other := peers[0], peers[1]
+		if claimant.sentWants() == 0 {
+			claimant, other = other, claimant
+		}
+		require.Equal(t, []int{0, 1, 2, 3}, askedIndices(claimant))
+		ps := r.getPeer(claimant.ID())
+		ageRequests(ps, h, round, 2*CatchupRequestTimeout)
+		r.expireRequests(ps, h, round, nil)
+		require.Empty(t, r.countRequests(h, round, 0), "the claim expired")
+		have(r, other, cb, 0, 1, 2, 3, 5)
+		wait(t, other, 1)
+		require.Equal(t, []int{5}, askedIndices(other), "parts asked before are left to the claim pass")
 	})
 }
 
