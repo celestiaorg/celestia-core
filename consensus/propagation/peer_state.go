@@ -784,8 +784,8 @@ type partState struct {
 	// for the request timeout. Haves request a part only below ReqLimit outstanding
 	// requests; maxRequests marks the parts at that limit and is cleared when they expire.
 	requests *bits.BitArray
-	// requestedAt is when requests were last added, so a new request also extends the
-	// older ones, and lastPartAt when the peer last sent a requested part we lacked.
+	// requestedAt is when requests were last added to none, or while the peer was serving
+	// (see addRequests), and lastPartAt when the peer last sent a requested part we lacked.
 	requestedAt time.Time
 	lastPartAt  time.Time
 	// everRequested is every part we have asked this peer for. Unlike
@@ -825,9 +825,13 @@ func (p *partState) addWants(wants *bits.BitArray) {
 	p.wants.AddBitArray(wants)
 }
 
+// addRequests adds the requests. They extend older ones only if the peer sent a part we
+// lacked since those were asked: asking a silent peer for more must not keep it claimant.
 func (p *partState) addRequests(requests *bits.BitArray) {
+	if p.requests.IsEmpty() || !p.lastPartAt.Before(p.requestedAt) {
+		p.requestedAt = time.Now()
+	}
 	p.requests.AddBitArray(requests)
-	p.requestedAt = time.Now()
 	p.everRequested.AddBitArray(requests)
 }
 
@@ -952,8 +956,9 @@ func (d *PeerState) HasRequests(height int64, round int32) bool {
 }
 
 // ReceivedPart records a part the peer sent for any request, even an expired one. The
-// first copy of each part clears refused there and, if we lacked the part (fresh), keeps
-// the peer's requests outstanding. Requests cleared on expiry stay cleared.
+// first copy of each part clears refused there and, if fresh (a part we lacked at an entry
+// the scan still fetches), keeps the peer's requests outstanding. Requests cleared on
+// expiry stay cleared.
 func (d *PeerState) ReceivedPart(height int64, round int32, index uint32, fresh bool) {
 	d.mtx.Lock()
 	defer d.mtx.Unlock()

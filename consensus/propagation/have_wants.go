@@ -590,10 +590,9 @@ func (blockProp *Reactor) expireRequests(ps *PeerState, height int64, round int3
 		return
 	}
 	blockProp.reopenMaxRequests(prop, height, round, cleared)
-	if !catchup {
-		ps.DecreaseConcurrentReqs(int64(len(cleared.GetTrueIndices())))
-	}
+	// a handed-off tip's announcers were asked through the have path, which counts them.
 	if !catchup || handedOff {
+		ps.DecreaseConcurrentReqs(int64(len(cleared.GetTrueIndices())))
 		blockProp.requeueExpired(ps, height, round, cleared.Sub(prop.block.BitArray()))
 	}
 }
@@ -937,6 +936,8 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 		proof = part.Proof
 	}
 
+	// a part keeps claims alive only where the scan still fetches: see ReceivedPart.
+	needed := !parts.Original().IsComplete()
 	added, err := parts.AddPart(part, *proof)
 	if err != nil {
 		blockProp.Logger.Error("failed to add part to part set", "peer", peer, "height", part.Height, "round", part.Round, "part", part.Index, "error", err)
@@ -948,7 +949,7 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 	if !added {
 		blockProp.creditCopy(p, cb, parts, part)
 	} else if p != nil {
-		p.ReceivedPart(part.Height, part.Round, part.Index, true)
+		p.ReceivedPart(part.Height, part.Round, part.Index, needed && blockProp.fetching(part.Height, part.Round))
 	}
 
 	// after its request is cleared, so a refill does not count the part as outstanding.
