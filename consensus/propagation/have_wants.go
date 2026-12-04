@@ -72,7 +72,7 @@ func (blockProp *Reactor) handleHaves(peer p2p.ID, haves *proptypes.HaveParts) {
 		p.consensusPeerState.SetHasProposalBlockPart(height, round, int(pmd.Index))
 	}
 
-	if parts.Original().IsComplete() || !blockProp.requestsHaves(height, round) {
+	if parts.Original().IsComplete() {
 		return
 	}
 
@@ -177,7 +177,7 @@ func (blockProp *Reactor) requestFromPeer(ps *PeerState) {
 					parts = nil
 				}
 
-				if !blockProp.requestsHaves(have.height, have.round) {
+				if !blockProp.safeRelevant(have.height, have.round) {
 					continue
 				}
 
