@@ -2225,6 +2225,7 @@ func TestVictimFor(t *testing.T) {
 func TestCandidatesAboveHeightFirst(t *testing.T) {
 	for range 20 { // candidates are shuffled
 		f := newClaimFixture(t, 2, 16)
+		f.commit() // heights rank peers only once a commit verified the entry
 		setRetryClaimants(t, 1)
 		same, above := f.ps(0), f.ps(1)
 		same.SetConsensusPeerState(&MockPeerStateEditor{height: f.height})
@@ -2265,6 +2266,12 @@ func TestUnverifiedBehindTipDoesNotPreferPeersAbove(t *testing.T) {
 }
 
 // candidates returns the candidates of the fixture's entry, in claim order.
+// commit marks the fixture's entry committed, as the commit path does.
+func (f *claimFixture) commit() {
+	psh := f.parts.Header()
+	f.r.MarkCommitted(f.height, 0, &psh)
+}
+
 func (f *claimFixture) candidates() []*PeerState {
 	f.r.claimMtx.Lock()
 	defer f.r.claimMtx.Unlock()
@@ -2285,6 +2292,7 @@ func (f *claimFixture) expireUnserved(t *testing.T, ps *PeerState) {
 func TestCandidatesUnservedPeerLast(t *testing.T) {
 	for range 10 { // candidates are shuffled
 		f := newClaimFixture(t, 2, 16)
+		f.commit() // heights rank peers only once a commit verified the entry
 		same, above := f.ps(0), f.ps(1)
 		same.SetConsensusPeerState(&MockPeerStateEditor{height: f.height})
 		total := 2 * int(f.parts.Total())
