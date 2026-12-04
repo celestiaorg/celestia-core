@@ -1074,9 +1074,13 @@ func (d *PeerState) ReceivedPart(height int64, round int32, index uint32, from t
 }
 
 // creditLocked credits a part at now, busy since the latest of askedAt, from and the last
-// credit, or for the mean busy time if we paused. A fresh part clears the unserved strikes.
-// The caller must hold mtx.
+// credit, or for the mean busy time if we paused. A fresh part clears the unserved strikes;
+// a copy from a struck peer is not credited. The caller must hold mtx.
 func (d *PeerState) creditLocked(now, askedAt, from time.Time, paused, fresh bool) {
+	// a struck peer rebuilds its rate only by serving a part we need, not with copies.
+	if !fresh && d.unserved > 0 {
+		return
+	}
 	since := d.lastCreditAt
 	if askedAt.After(since) {
 		since = askedAt
