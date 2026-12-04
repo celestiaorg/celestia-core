@@ -233,3 +233,14 @@ func TestMLDSACommitVerification(t *testing.T) {
 		})
 	}
 }
+
+// libs/json maps a null value to a zero-value key, bypassing UnmarshalJSON.
+func TestGenesisRejectsNullKeys(t *testing.T) {
+	for _, name := range []string{mldsa65.PubKeyName, ed25519.PubKeyName} {
+		raw := `{"chain_id":"pq-test","validators":[{"pub_key":{"type":"` + name + `","value":null},"power":"10","name":""}]}`
+		_, err := GenesisDocFromJSON([]byte(raw))
+		require.ErrorContains(t, err, "public key has size 0", name)
+	}
+	_, err := GenesisDocFromJSON([]byte(`{"chain_id":"pq-test","validators":[{"pub_key":null,"power":"10","name":""}]}`))
+	require.ErrorContains(t, err, "no public key")
+}
