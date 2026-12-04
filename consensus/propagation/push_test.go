@@ -281,3 +281,32 @@ func TestCachedCompactBlockGrantsPushAllowance(t *testing.T) {
 	require.True(t, receiver.getPeer(sender.self).ConsumePushAllowance(2, 0, 0))
 	require.False(t, receiver.getPeer(forger.self).ConsumePushAllowance(2, 0, 0))
 }
+
+// TestLatePartWithoutProofNotCredited asserts that a part without a proof for a committed
+// round the node moved past, which is not stored, leaves its request outstanding, so it
+// expires to another peer instead of being asked of the sender again, while a copy of a held
+// part is credited.
+func TestLatePartWithoutProofNotCredited(t *testing.T) {
+	r, peers, cb, parts := newTipFixtureParts(t, 1)
+	h, round := cb.Proposal.Height, cb.Proposal.Round
+	id := peers[0].ID()
+	ps := r.getPeer(id)
+	total := int(parts.Total()) * 2
+	held := parts.GetPart(1)
+	ps.AddRequests(h, round, createBitArray(total, []int{1}))
+	r.handleRecoveryPart(id, &proptypes.RecoveryPart{Height: h, Round: round, Index: held.Index, Data: held.Bytes, Proof: &held.Proof})
+
+	ps.AddRequests(h, round, createBitArray(total, []int{0, 1}))
+	r.SetConsensusState(h, round+1, mockPubKey)
+	commit(r, h, round) // the round left is committed: the claim pass fetches it
+	for _, index := range []int{0, 1} {
+		part := parts.GetPart(index)
+		r.handleRecoveryPart(id, &proptypes.RecoveryPart{Height: h, Round: round, Index: part.Index, Data: part.Bytes})
+	}
+	requests, ok := ps.GetRequests(h, round)
+	require.True(t, ok)
+	require.True(t, requests.GetIndex(0), "a part that was not stored keeps its request")
+	require.False(t, requests.GetIndex(1), "a copy of a held part is credited")
+	_, cached, _, _ := r.getCachedState(h, round, true)
+	require.False(t, cached.HasPart(0))
+}
