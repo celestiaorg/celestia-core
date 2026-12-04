@@ -236,8 +236,9 @@ func TestHavesSkipParityOfPeerAbove(t *testing.T) {
 }
 
 // TestBehindTipNoReaskStorm reproduces a re-ask storm: 3 of 7 announcers hold the tip requests
-// at a pause, the network moves 2 heights on, and on resume parts trickle in, each peer silent
-// 1.2 s every other round. Tip expiry re-asks each round; as catch-up, each part once at most.
+// at a pause, the network moves 2 heights on, its commit for the tip arrives, and on resume
+// parts trickle in, each peer silent 1.2 s every other round. Tip expiry re-asks each round;
+// as committed catch-up, each part once at most.
 func TestBehindTipNoReaskStorm(t *testing.T) {
 	// 1.2 s of silence must stay within catch-up's timeout however slow the scan is to start.
 	setCatchupTimeout(t, 5*time.Second)
@@ -303,6 +304,11 @@ func TestBehindTipNoReaskStorm(t *testing.T) {
 		}
 	}
 	r.scan()
+	entry := tipEntry(r, h, round)
+	r.pmtx.Lock()
+	require.True(t, entry.behind)
+	r.pmtx.Unlock()
+	commit(r, h, round) // consensus receives the commit from the peers ahead
 	settle()
 	for step := 0; step < 8; step++ {
 		for i, ps := range states {
