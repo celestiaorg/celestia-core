@@ -2650,3 +2650,23 @@ func TestClaimClockBorrowsOnlyFreshParts(t *testing.T) {
 	ps.ReceivedPart(h-1, 0, 1, time.Time{}, false, true)
 	require.True(t, ps.Claim(h, 0).clock.After(before), "a part we lacked at a lower entry refreshes the claim")
 }
+
+// TestCopiesNeitherClearNorDodgeStrike asserts that a copy of a part this node holds
+// neither keeps a silent claim from counting as unserved nor clears the strike.
+func TestCopiesNeitherClearNorDodgeStrike(t *testing.T) {
+	f := newClaimFixture(t, 1, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+	ps, total := f.ps(0), 2*int(f.parts.Total())
+	setHeldRate(ps, 40, 10*time.Second)
+	expire := func(held int) {
+		ps.AddRequests(f.height, 0, createBitArray(total, []int{0, 1, held}))
+		f.deliver(0, held) // held: a copy, credited but not fresh
+		require.True(t, ps.state[f.height][0].credited.GetIndex(held))
+		require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false, true))
+	}
+	expire(8)
+	require.True(t, ps.Unserved(), "a copy since the ask leaves the claim unserved")
+	require.NotZero(t, ps.HeldRate(), "one unserved expiry keeps the rate")
+	expire(9)
+	require.True(t, ps.Unserved(), "a copy does not clear the strike")
+	require.Zero(t, ps.HeldRate(), "copies in between keep the strikes in a row")
+}
