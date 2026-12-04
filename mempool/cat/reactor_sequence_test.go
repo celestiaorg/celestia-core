@@ -149,6 +149,18 @@ func TestReactorSequentialTxsAcrossMultipleReactors(t *testing.T) {
 			// All transactions should be in the mempool
 			require.Equal(t, numTxs, reactor.mempool.Size(), "reactor %d should have all %d txs", i, numTxs)
 
+			// A reactor can request a tx that is already on its way into the
+			// mempool, e.g. from the received buffer. The request stays open
+			// until the peer answers, so wait for open requests to settle.
+			require.Eventually(t, func() bool {
+				for _, tx := range txs {
+					if reactor.requests.ForTx(tx.Key()) != 0 {
+						return false
+					}
+				}
+				return true
+			}, 30*time.Second, 10*time.Millisecond, "reactor %d still has outstanding requests", i)
+
 			// Pending queue should be empty (all txs received)
 			entries := reactor.mempool.seenTracker.PendingTxsForSigner(signer)
 			require.Empty(t, entries, "reactor %d should have no pending entries", i)
