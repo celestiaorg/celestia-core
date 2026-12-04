@@ -731,9 +731,10 @@ func (d *PeerState) unserve(s *partServer, index int) {
 
 // servedPartsFor returns this peer's counts for the block s serves, started at zero if
 // none exist or they are for another block, evicting the lowest height or round when full.
-// It returns nil for a height below the lowest one tracked when full: honest peers ask
-// for at most MaxPeerStateHeights heights above their commit, so only committed ones are
-// evicted. The caller must hold mtx.
+// It returns nil for a height or round below the lowest one tracked when full: honest
+// peers ask for at most MaxPeerStateHeights heights above their commit, so only committed
+// heights are evicted, and only rounds MaxPeerStateRoundsPerHeight behind the newest. The
+// caller must hold mtx.
 func (d *PeerState) servedPartsFor(s *partServer) *servedParts {
 	if existing := d.lookupServedLocked(s); existing != nil {
 		return existing
@@ -757,7 +758,9 @@ func (d *PeerState) servedPartsFor(s *partServer) *servedParts {
 	}
 	// First send of this block, or the block at this round was replaced:
 	// nothing has been sent yet, so every counter starts at zero.
-	admitEvictLowest(rounds, s.round, MaxPeerStateRoundsPerHeight)
+	if !admitAboveLowest(rounds, s.round, MaxPeerStateRoundsPerHeight) {
+		return nil
+	}
 	fresh := &servedParts{blockHash: s.blockHash, counts: make([]uint8, s.size)}
 	rounds[s.round] = fresh
 	return fresh
