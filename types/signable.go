@@ -1,15 +1,14 @@
 package types
 
 import (
-	"github.com/cometbft/cometbft/crypto/ed25519"
-	cmtmath "github.com/cometbft/cometbft/libs/math"
+	"github.com/cometbft/cometbft/crypto/mldsa65"
 )
 
 var (
 	// MaxSignatureSize is a maximum allowed signature size for the Proposal
 	// and Vote.
-	// XXX: secp256k1 does not have Size nor MaxSize defined.
-	MaxSignatureSize = cmtmath.MaxInt(ed25519.SignatureSize, 64)
+	// ML-DSA-65 is larger than the supported Ed25519 and secp256k1 signatures.
+	MaxSignatureSize = mldsa65.SignatureSize
 )
 
 // Signable is an interface for all signable things.
