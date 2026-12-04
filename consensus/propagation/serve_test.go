@@ -165,8 +165,8 @@ func TestServedPartsKeepHighestHeights(t *testing.T) {
 	}
 	require.False(t, ps.admitServe(stored, 0), "a stored copy is not sent again while queued")
 	stored.height = 2
-	require.True(t, ps.admitServe(stored, 0))
-	require.False(t, ps.admitServe(stored, 0), "a low stored height is tracked too")
+	require.False(t, ps.admitServe(stored, 0), "a height below the lowest tracked one is refused when full")
+	require.NotContains(t, ps.storedServed, int64(2))
 	require.Empty(t, ps.servedParts, "stored parts never touch the cached map")
 
 	cached := &partServer{p: ps, height: 30, blockHash: []byte("block"), size: 4}
@@ -186,6 +186,43 @@ func TestServedPartsKeepHighestHeights(t *testing.T) {
 	ps.prune(100)
 	require.Len(t, ps.storedServed, MaxPeerStateHeights, "commit does not prune served parts")
 	require.Len(t, ps.servedParts, MaxPeerStateHeights)
+}
+
+// A peer cannot reset its served counts by asking for heights below the ones tracked:
+// alternating two low heights would otherwise evict each other's counts, so every
+// part would look like a first send again.
+func TestServedPartsLowHeightsCannotReset(t *testing.T) {
+	for _, stored := range []bool{true, false} {
+		ps := newTestPeerState()
+		srv := &partServer{p: ps, stored: stored, capped: true, resend: true, blockHash: []byte("block"), size: 4}
+		served := func() int {
+			if stored {
+				return len(ps.storedServed)
+			}
+			return len(ps.servedParts)
+		}
+		for h := int64(3); h < 3+MaxPeerStateHeights; h++ {
+			srv.height = h
+			require.True(t, ps.admitServe(srv, 0))
+		}
+		require.Equal(t, MaxPeerStateHeights, served())
+		for i := 0; i < 10; i++ {
+			srv.height = int64(1 + i%2)
+			require.False(t, ps.admitServe(srv, 0), "height %d is below the lowest tracked one", srv.height)
+		}
+		// a higher height still evicts the lowest, which then cannot come back at zero.
+		srv.height = 3 + MaxPeerStateHeights
+		require.True(t, ps.admitServe(srv, 0))
+		srv.height = 3
+		require.False(t, ps.admitServe(srv, 0), "an evicted height is not counted from zero again")
+		// a tracked height keeps its counts and cap.
+		srv.height = 4
+		for i := 1; i < MaxServesPerPart; i++ {
+			require.True(t, ps.admitServe(srv, 0))
+		}
+		require.False(t, ps.admitServe(srv, 0), "a tracked height keeps its cap")
+		require.Equal(t, MaxPeerStateHeights, served())
+	}
 }
 
 // A cached part is sent at most MaxServesPerPart times across want/drain
