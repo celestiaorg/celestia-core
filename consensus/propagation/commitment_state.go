@@ -262,12 +262,6 @@ func (p *ProposalCache) safeRelevant(height int64, round int32) bool {
 	return p.relevant(height, round)
 }
 
-// isCatchup reports whether the entry at height and round is a catch-up entry.
-func (p *ProposalCache) isCatchup(height int64, round int32) bool {
-	_, catchup, _ := p.entryAt(height, round)
-	return catchup
-}
-
 // entryAt returns the entry at height and round, or nil, and whether it is a catch-up
 // entry and a handed-off tip.
 func (p *ProposalCache) entryAt(height int64, round int32) (prop *proposalData, catchup, handedOff bool) {
