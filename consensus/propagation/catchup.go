@@ -266,7 +266,8 @@ type entryClaims struct {
 	from         *PeerState
 	maxClaimants int
 	handedAt     time.Time
-	// unverified marks a behind entry no commit verified: peers' heights are not trusted there.
+	// unverified marks a behind or current-height entry no commit verified: peers' heights
+	// are not trusted there.
 	unverified bool
 	// missingOf caches the missing originals of entries for one claim pass, or is nil.
 	missingOf map[*proposalData]*bits.BitArray
@@ -290,7 +291,8 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 	current := blockProp.proposals[height][round] == prop && prop.catchup
 	atHeight := height == blockProp.height
 	handedOff, handedAt, behind, from := prop.handedOff, prop.handedAt, prop.behind, prop.from
-	unverified := behind && !prop.committed
+	// at the current height, peers reporting a higher one are too few to make it behind.
+	unverified := !prop.committed && (behind || atHeight)
 	maxFanOut := min(RetryHandOffPeers+prop.widen, retryClaimants())
 	blockProp.pmtx.Unlock()
 	if !current {
