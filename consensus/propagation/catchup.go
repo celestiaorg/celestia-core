@@ -335,15 +335,18 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 	return ec
 }
 
-// candidates returns the accepted peers, existing claimants first, then the others above
-// the entry's height before those at it, except at an unverified entry, each by held rate,
-// fastest first. The sender of a fan-out entry comes first of all.
+// candidates returns the accepted peers, existing claimants first, then the others: those
+// whose last catch-up claim was served before those whose claim expired unserved, above the
+// entry's height before at it, except at an unverified entry, then by held rate, fastest
+// first. The sender of a fan-out entry comes first of all.
 func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 	accepted := shuffle(ec.accepted(peers))
 	rates := make(map[*PeerState]int, len(accepted))
 	above := make(map[*PeerState]bool, len(accepted))
+	unserved := make(map[*PeerState]bool, len(accepted))
 	for _, peer := range accepted {
 		rates[peer] = peer.HeldRate()
+		unserved[peer] = peer.Unserved()
 		above[peer] = !ec.unverified && peer.consensusPeerState.GetHeight() > ec.height
 	}
 	sort.SliceStable(accepted, func(i, j int) bool {
@@ -352,6 +355,8 @@ func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 		switch {
 		case a || b:
 			return a && !b
+		case unserved[p] != unserved[q]:
+			return unserved[q] // a claim left unserved outranks an unverified height
 		case above[p] != above[q]:
 			return above[p] // a peer at the entry's height may still be fetching it
 		default:
