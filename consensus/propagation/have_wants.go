@@ -948,7 +948,7 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 	if !added {
 		blockProp.creditCopy(p, cb, parts, part)
 	} else if p != nil {
-		p.ReceivedPart(part.Height, part.Round, part.Index)
+		p.ReceivedPart(part.Height, part.Round, part.Index, true)
 	}
 
 	// after its request is cleared, so a refill does not count the part as outstanding.
@@ -1059,7 +1059,7 @@ func (blockProp *Reactor) creditCopy(p *PeerState, cb *proptypes.CompactBlock, p
 	}
 	held, ok := parts.GetPart(part.Index)
 	if ok && bytes.Equal(held.Bytes, part.Data) || !ok && provenBy(cb, part) {
-		p.ReceivedPart(part.Height, part.Round, part.Index)
+		p.ReceivedPart(part.Height, part.Round, part.Index, false)
 	}
 }
 
