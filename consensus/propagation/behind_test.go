@@ -116,10 +116,11 @@ func askedIndex(rp *recordingPeer, index int) bool {
 	return false
 }
 
-// commit marks the entry at height and round committed, as consensus does on +2/3 votes.
+// commit marks the entry at height and round committed, as consensus does on a commit.
 func commit(r *Reactor, height int64, round int32) {
 	psh := tipEntry(r, height, round).block.Original().Header()
 	r.AddCommitment(height, round, &psh)
+	r.MarkCommitted(height, round, &psh)
 }
 
 // TestBehindTipHavesRequested asserts that a have at a tip entry the node is behind on is

@@ -792,7 +792,6 @@ func (blockProp *Reactor) AddCommitment(height int64, round int32, psh *types.Pa
 			// a proposal we hold only partly may be committed after we moved on to a later round.
 			// Its parts may still be arriving, so the scan, not an immediate retry, re-requests it.
 			existing := blockProp.proposals[height][round]
-			existing.committed = true
 			if !existing.catchup && !existing.block.IsComplete() {
 				existing.catchup = true
 			}
@@ -812,13 +811,23 @@ func (blockProp *Reactor) AddCommitment(height int64, round int32, psh *types.Pa
 	// built only now: an entry that already holds this part set needs none.
 	combinedSet := proptypes.NewCombinedPartSetFromOriginal(types.NewPartSetFromHeader(*psh, types.BlockPartSizeBytes), true)
 	entry := newProposalData(&proptypes.CompactBlock{Proposal: types.Proposal{Height: height, Round: round}}, combinedSet)
-	entry.catchup, entry.committed = true, true
+	entry.catchup = true
 	blockProp.proposals[height][round] = entry
 
 	// increment the local copies of the height and round
 	blockProp.height = height
 	blockProp.round = 0
 	go blockProp.retry(entry)
+}
+
+// MarkCommitted marks the entry at height and round as the height's committed block, if it
+// holds the part set psh. A polka or a lock calls only AddCommitment: other rounds stay live.
+func (blockProp *Reactor) MarkCommitted(height int64, round int32, psh *types.PartSetHeader) {
+	blockProp.pmtx.Lock()
+	defer blockProp.pmtx.Unlock()
+	if prop := blockProp.proposals[height][round]; prop != nil && prop.block.Original().HasHeader(*psh) {
+		prop.committed = true
+	}
 }
 
 // serveCommitted fills incomplete entries of the committed block from the store and
