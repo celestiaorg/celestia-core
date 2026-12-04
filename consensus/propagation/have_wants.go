@@ -954,7 +954,7 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 	if !added {
 		blockProp.creditCopy(p, cb, parts, part)
 	} else if p != nil {
-		blockProp.creditPart(p, part)
+		blockProp.creditPart(p, part, true)
 	}
 
 	// after its request is cleared, so a refill does not count the part as outstanding.
@@ -1065,14 +1065,14 @@ func (blockProp *Reactor) creditCopy(p *PeerState, cb *proptypes.CompactBlock, p
 	}
 	held, ok := parts.GetPart(part.Index)
 	if ok && bytes.Equal(held.Bytes, part.Data) || !ok && provenBy(cb, part) {
-		blockProp.creditPart(p, part)
+		blockProp.creditPart(p, part, false)
 	}
 }
 
-// creditPart records the part p sent, see ReceivedPart.
-func (blockProp *Reactor) creditPart(p *PeerState, part *proptypes.RecoveryPart) {
+// creditPart records the part p sent, fresh if we lacked it, see ReceivedPart.
+func (blockProp *Reactor) creditPart(p *PeerState, part *proptypes.RecoveryPart, fresh bool) {
 	from, paused := blockProp.busyFrom()
-	p.ReceivedPart(part.Height, part.Round, part.Index, from, paused)
+	p.ReceivedPart(part.Height, part.Round, part.Index, from, paused, fresh)
 }
 
 // provenBy reports whether cb's proof for the part's index verifies its data.

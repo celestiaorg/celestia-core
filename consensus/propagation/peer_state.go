@@ -99,8 +99,10 @@ type PeerState struct {
 	lastCreditAt time.Time
 	credits      [rateSamples]credit
 	nCredits     int
-	// unserved counts the catch-up claims that expired unserved since the last credit, and
-	// strikeAt is when the last of them was counted.
+	// freshAt is when the peer last sent a requested part we lacked. unserved counts the
+	// catch-up claims that expired unserved since then, and strikeAt is when the last of
+	// them was counted.
+	freshAt  time.Time
 	unserved int
 	strikeAt time.Time
 }
@@ -803,7 +805,7 @@ type partState struct {
 	requests *bits.BitArray
 	// requestedAt is when requests were last added, so a new request also extends the
 	// older ones, busySince when they were added to none, and lastPartAt when the peer last
-	// sent a requested part.
+	// sent a requested part we lacked.
 	requestedAt time.Time
 	busySince   time.Time
 	lastPartAt  time.Time
@@ -866,8 +868,8 @@ func (p *partState) setWant(part int, wants bool) {
 }
 
 // claimClockLocked returns when the peer's requests at height and round were last
-// refreshed: their last request, or a requested part at any entry up to them. The caller
-// must hold mtx.
+// refreshed: their last request, or a requested part we lacked at any entry up to them.
+// The caller must hold mtx.
 func (d *PeerState) claimClockLocked(height int64, round int32) time.Time {
 	var clock time.Time
 	if rdata := d.state[height][round]; rdata != nil {
@@ -949,7 +951,8 @@ func (d *PeerState) Rate(now time.Time) int {
 	return max(second, (two+1)/2)
 }
 
-// Unserved reports whether a catch-up claim of the peer expired unserved since its last credit.
+// Unserved reports whether a catch-up claim of the peer expired unserved since it last sent
+// a requested part we lacked.
 func (d *PeerState) Unserved() bool {
 	d.mtx.RLock()
 	defer d.mtx.RUnlock()
@@ -996,10 +999,11 @@ func (d *PeerState) ExpireClaim(height int64, round int32, clock time.Time, mark
 		rdata.expired = rdata.expired.Or(cleared)
 		rdata.refused = refused
 	}
-	// unserved: the peer sent no requested part anywhere since the claim's oldest ask. The
-	// second such expiry in a row voids its rate; one alone may be a lost want. Claims asked
-	// before the last counted expiry count with it, as one scan expires them together.
-	if strike && !d.lastCreditAt.After(rdata.busySince) && rdata.requestedAt.After(d.strikeAt) {
+	// unserved: the peer sent no requested part we lacked anywhere since the claim's oldest
+	// ask. The second such expiry in a row voids its rate; one alone may be a lost want.
+	// Claims asked before the last counted expiry count with it, as one scan expires them
+	// together.
+	if strike && !d.freshAt.After(rdata.busySince) && rdata.requestedAt.After(d.strikeAt) {
 		d.strikeAt = time.Now()
 		if d.unserved++; d.unserved >= 2 {
 			d.nCredits = 0
@@ -1041,8 +1045,9 @@ func (d *PeerState) HasRequests(height int64, round int32) bool {
 }
 
 // ReceivedPart records a part the peer sent for any request, even an expired one. Its first
-// copy clears refused and is credited to the peer's rate, see creditLocked.
-func (d *PeerState) ReceivedPart(height int64, round int32, index uint32, from time.Time, paused bool) {
+// copy clears refused and is credited to the peer's rate, see creditLocked. Only a part we
+// lacked (fresh) keeps the peer's requests outstanding and clears its unserved strikes.
+func (d *PeerState) ReceivedPart(height int64, round int32, index uint32, from time.Time, paused, fresh bool) {
 	d.mtx.Lock()
 	defer d.mtx.Unlock()
 	rdata := d.state[height][round]
@@ -1055,13 +1060,18 @@ func (d *PeerState) ReceivedPart(height int64, round int32, index uint32, from t
 	}
 	rdata.credited.SetIndex(int(index), true)
 	now := time.Now()
-	rdata.lastPartAt, rdata.refused = now, false
-	d.creditLocked(now, rdata.busySince, from, paused)
+	rdata.refused = false
+	// a copy of a part we hold keeps no claim alive: dripping copies would hold its parts.
+	if fresh {
+		rdata.lastPartAt = now
+	}
+	d.creditLocked(now, rdata.busySince, from, paused, fresh)
 }
 
 // creditLocked credits a part at now, busy since the latest of askedAt, from and the last
-// credit, or for the mean busy time if we paused. The caller must hold mtx.
-func (d *PeerState) creditLocked(now, askedAt, from time.Time, paused bool) {
+// credit, or for the mean busy time if we paused. A fresh part clears the unserved strikes.
+// The caller must hold mtx.
+func (d *PeerState) creditLocked(now, askedAt, from time.Time, paused, fresh bool) {
 	since := d.lastCreditAt
 	if askedAt.After(since) {
 		since = askedAt
@@ -1069,7 +1079,10 @@ func (d *PeerState) creditLocked(now, askedAt, from time.Time, paused bool) {
 	if from.After(since) {
 		since = from
 	}
-	d.lastCreditAt, d.unserved = now, 0
+	d.lastCreditAt = now
+	if fresh {
+		d.freshAt, d.unserved = now, 0
+	}
 	busy := now.Sub(since)
 	if paused {
 		n, total := d.busyLocked()
