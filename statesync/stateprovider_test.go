@@ -34,7 +34,14 @@ func genLightChain(
 	return genLightChainWithValidators(t, chainID, numBlocks, start, vals, privVals)
 }
 
-func genLightChainWithValidators(t *testing.T, chainID string, numBlocks int64, start time.Time, vals *types.ValidatorSet, privVals []types.PrivValidator) (map[int64]*types.SignedHeader, map[int64]*types.ValidatorSet) {
+func genLightChainWithValidators(
+	t *testing.T,
+	chainID string,
+	numBlocks int64,
+	start time.Time,
+	vals *types.ValidatorSet,
+	privVals []types.PrivValidator,
+) (map[int64]*types.SignedHeader, map[int64]*types.ValidatorSet) {
 	t.Helper()
 
 	headers := make(map[int64]*types.SignedHeader, numBlocks)
