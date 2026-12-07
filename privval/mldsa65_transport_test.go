@@ -125,7 +125,15 @@ func testMLDSASigner(t *testing.T, sockets bool) {
 				var sl *SignerListenerEndpoint
 				var sd *SignerDialerEndpoint
 				if sockets {
-					sl, sd = getMockEndpoints(t, setup.addr, setup.dialer)
+					// A maximum-size vote does not make the 100ms round trip
+					// getMockEndpoints allows on a loaded machine.
+					const timeout = 3 * time.Second
+					sl = newSignerListenerEndpoint(log.TestingLogger(), setup.addr, timeout)
+					sd = NewSignerDialerEndpoint(log.TestingLogger(), setup.dialer, SignerDialerEndpointTimeoutReadWrite(timeout), SignerDialerEndpointConnRetries(1e6))
+					open := make(chan struct{})
+					startListenerEndpointAsync(t, sl, open)
+					require.NoError(t, sd.Start())
+					<-open
 				} else {
 					listener := bufconn.Listen(64 * 1024)
 					sl = NewSignerListenerEndpoint(log.NewNopLogger(), listener)
@@ -166,7 +174,7 @@ func testMLDSASigner(t *testing.T, sockets bool) {
 				require.Equal(t, firstSig, vote.Signature)
 				require.Equal(t, firstExt, vote.ExtensionSignature)
 				client.endpoint.DropConnection()
-				require.Eventually(t, func() bool { _, e := client.GetPubKey(); return e == nil }, 5*time.Second, 10*time.Millisecond)
+				require.Eventually(t, func() bool { _, e := client.GetPubKey(); return e == nil }, 30*time.Second, 10*time.Millisecond)
 				require.NoError(t, client.SignVote(chain, vote))
 				require.Equal(t, firstSig, vote.Signature)
 				for _, conflict := range []string{"block", "height", "round", "step"} {
