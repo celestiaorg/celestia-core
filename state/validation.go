@@ -153,7 +153,7 @@ func validateBlock(state State, block *types.Block, opts ...func(*blockValidatio
 		if err != nil {
 			return fmt.Errorf("error validating block while calculating median time: %w", err)
 		}
-		if !block.Time.Equal(medianTime) {
+		if !block.Time.Equal(medianTime) && !matchesMedianTimeWithNilVotes(state, block) {
 			return fmt.Errorf("invalid block time. Expected %v, got %v",
 				medianTime,
 				block.Time,
@@ -180,4 +180,16 @@ func validateBlock(state State, block *types.Block, opts ...func(*blockValidatio
 	}
 
 	return nil
+}
+
+// matchesMedianTimeWithNilVotes reports whether the block time is the one that
+// celestia-core v0.43.0 proposers set from StrictMedianTimeAppVersion, which
+// also counts Nil precommits. Accepting it lets nodes replay and sync those
+// blocks, and follow a v0.43.0 proposer during a rolling upgrade.
+func matchesMedianTimeWithNilVotes(state State, block *types.Block) bool {
+	if state.Version.Consensus.App < StrictMedianTimeAppVersion {
+		return false
+	}
+	withNilTime, err := medianTimeWithNilVotes(block.LastCommit, state.LastValidators)
+	return err == nil && block.Time.Equal(withNilTime)
 }
