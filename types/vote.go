@@ -15,9 +15,12 @@ import (
 const (
 	nilVoteStr string = "nil-Vote"
 
-	// The type-level ceiling for an extended commit's vote extension. This is
-	// not a transport guarantee: consensus and WAL have smaller message limits.
-	// See docs/celestia-architecture/remote-signer-message-budgets.md.
+	// The type-level ceiling for an extended commit's vote extension, kept so
+	// that history still decodes. It is not a transport guarantee: the consensus
+	// channel and the WAL cap a vote at about 512 KiB, which leaves 517,463
+	// bytes for the extension when the vote carries two ML-DSA-65 signatures. A
+	// validator that produces a larger extension fails to write its own vote to
+	// the WAL and halts.
 	MaxVoteExtensionSize int = 1024 * 1024
 )
 
