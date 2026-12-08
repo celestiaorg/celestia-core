@@ -1193,3 +1193,82 @@ func TestAddCommitmentForHeldPartSetDoesNotAllocate(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "a repeated AddCommitment built a new part set")
 }
+
+// pebbleBlockStore returns a block store on PebbleDB, the backend nodes run
+// on. PebbleDB panics on a read after Close; MemDB does not.
+func pebbleBlockStore(t *testing.T) *store.BlockStore {
+	t.Helper()
+	db, err := dbm.NewDB("blockstore", dbm.PebbleDBBackend, t.TempDir())
+	require.NoError(t, err)
+	return store.NewBlockStore(db)
+}
+
+// setStore replaces the block store of a running reactor. The retry loop
+// reads the store under pmtx.
+func setStore(r *Reactor, bs *store.BlockStore) {
+	r.pmtx.Lock()
+	defer r.pmtx.Unlock()
+	r.store = bs
+}
+
+// TestPruneAfterStopDoesNotReadStore asserts that a commit that lands after
+// the reactor stopped does not read the block store: the node closes the
+// store after it stops the reactors, and a read on a closed store panics.
+func TestPruneAfterStopDoesNotReadStore(t *testing.T) {
+	reactors, leakedSwitches := createTestReactors(2, defaultTestP2PConf(), false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
+	server := reactors[0]
+	setStore(server, pebbleBlockStore(t))
+	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
+	t.Cleanup(func() { cleanup(t) })
+
+	prop, ps, block, _ := createTestProposal(t, sm, pv, 1, 0, 2, 1000000)
+	server.store.SaveBlock(block, ps, testCommit(block, ps))
+
+	require.NoError(t, server.Stop())
+	require.NoError(t, server.store.Close())
+
+	server.Prune(prop.Height)
+	// a read of the closed store would panic on its own goroutine.
+	time.Sleep(200 * time.Millisecond)
+}
+
+// TestStopWaitsForServeCommitted asserts that stopping the reactor waits for
+// a running serveCommitted, so the node cannot close the block store under it.
+func TestStopWaitsForServeCommitted(t *testing.T) {
+	reactors, leakedSwitches := createTestReactors(2, defaultTestP2PConf(), false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
+	server := reactors[0]
+	setStore(server, pebbleBlockStore(t))
+	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
+	t.Cleanup(func() { cleanup(t) })
+
+	prop, ps, block, _ := createTestProposal(t, sm, pv, 1, 0, 2, 1000000)
+	psh := ps.Header()
+	server.AddCommitment(prop.Height, prop.Round, &psh)
+	server.store.SaveBlock(block, ps, testCommit(block, ps))
+
+	// hold serveCommitted between its two reads of the store.
+	server.pmtx.Lock()
+	server.goServeCommitted(prop.Height)
+
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		assert.NoError(t, server.Stop())
+		assert.NoError(t, server.store.Close())
+	}()
+	select {
+	case <-stopped:
+		server.pmtx.Unlock()
+		t.Fatal("Stop returned while serveCommitted was running")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	server.pmtx.Unlock()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return after serveCommitted finished")
+	}
+}

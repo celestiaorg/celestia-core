@@ -643,6 +643,91 @@ func requireMedianTimeRule(
 	require.ErrorContains(t, blockExec.ValidateBlock(state, block), "invalid block time")
 }
 
+// TestValidateBlockStrictMedianTimeIgnoresNilVotes checks that from
+// StrictMedianTimeAppVersion a proposer leaves Nil precommits out of the block
+// time. ValidateBlock also accepts the time that counts Nil votes, which
+// celestia-core v0.43.0 proposers use, so their blocks still validate.
+func TestValidateBlockStrictMedianTimeIgnoresNilVotes(t *testing.T) {
+	app := &testApp{AppVersion: sm.StrictMedianTimeAppVersion}
+	proxyApp := proxy.NewAppConns(proxy.NewLocalClientCreator(app), proxy.NopMetrics())
+	require.NoError(t, proxyApp.Start())
+	defer proxyApp.Stop() //nolint:errcheck // ignore for tests
+
+	state, stateDB, privVals := makeState(4, 1)
+	stateStore := sm.NewStore(stateDB, sm.StoreOptions{
+		DiscardABCIResponses: false,
+	})
+	mp := &mpmocks.Mempool{}
+	mp.On("Lock").Return()
+	mp.On("Unlock").Return()
+	mp.On("FlushAppConn", mock.Anything).Return(nil)
+	mp.On("Update",
+		mock.Anything,
+		mock.Anything,
+		mock.Anything,
+		mock.Anything,
+		mock.Anything,
+		mock.Anything).Return(nil)
+	blockExec := sm.NewBlockExecutor(
+		stateStore,
+		log.TestingLogger(),
+		proxyApp.Consensus(),
+		mp,
+		sm.EmptyEvidencePool{},
+		store.NewBlockStore(dbm.NewMemDB()),
+	)
+
+	state, blockID, err := makeAndApplyGoodBlock(
+		state, 1, &types.Commit{}, state.Validators.GetProposer().Address, blockExec, nil)
+	require.NoError(t, err)
+	require.Equal(t, sm.StrictMedianTimeAppVersion, state.Version.Consensus.App)
+
+	// Validators 0-2 precommit the block at +1s, +2s and +3s. Validator 3
+	// precommits Nil at +4s. Without the Nil vote the strict median is +2s;
+	// with it, it is +3s.
+	base := state.LastBlockTime
+	sigs := make([]types.ExtendedCommitSig, state.Validators.Size())
+	for i := range sigs {
+		_, val := state.Validators.GetByIndex(int32(i))
+		voteBlockID := blockID
+		if i == 3 {
+			voteBlockID = types.BlockID{}
+		}
+		vote, err := types.MakeVote(
+			privVals[val.Address.String()],
+			chainID,
+			int32(i),
+			1,
+			0,
+			cmtproto.PrecommitType,
+			voteBlockID,
+			base.Add(time.Duration(i+1)*time.Second),
+		)
+		require.NoError(t, err)
+		sigs[i] = vote.ExtendedCommitSig()
+	}
+	commit := (&types.ExtendedCommit{Height: 1, BlockID: blockID, ExtendedSignatures: sigs}).ToCommit()
+	require.Equal(t, types.BlockIDFlagNil, commit.Signatures[3].BlockIDFlag)
+	commitOnlyTime := base.Add(2 * time.Second)
+	withNilTime := base.Add(3 * time.Second)
+
+	// Build a new block for each case: a block caches its hash.
+	block, _, err := makeBlock(state, 2, commit)
+	require.NoError(t, err)
+	require.True(t, commitOnlyTime.Equal(block.Time), "got %v, want %v", block.Time, commitOnlyTime)
+	require.NoError(t, blockExec.ValidateBlock(state, block))
+
+	block, _, err = makeBlock(state, 2, commit)
+	require.NoError(t, err)
+	block.Time = withNilTime
+	require.NoError(t, blockExec.ValidateBlock(state, block))
+
+	block, _, err = makeBlock(state, 2, commit)
+	require.NoError(t, err)
+	block.Time = base.Add(time.Second)
+	require.ErrorContains(t, blockExec.ValidateBlock(state, block), "invalid block time")
+}
+
 func TestValidateBlockInvalidCommit(t *testing.T) {
 	proxyApp := newTestApp()
 	require.NoError(t, proxyApp.Start())
