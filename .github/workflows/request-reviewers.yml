@@ -3,18 +3,26 @@ name: request-reviewers
 # Request a review from this repo's designated reviewers on each new PR.
 # Drafts wait until they are marked ready for review.
 #
+# An hourly sweep also requests reviewers on any open, non-draft PR that has
+# no requested reviewer and no human review. It catches PRs the event run
+# missed: PRs opened with GITHUB_TOKEN (which start no workflows) and runs
+# that GitHub failed to start.
+#
 # This workflow never checks out or runs PR code: it reads only the event
-# payload. pull_request_target gives fork PRs a token that can request
-# reviewers.
+# payload and the API. pull_request_target gives fork PRs a token that can
+# request reviewers.
 on:
   pull_request_target:
-    types: [opened, ready_for_review]
+    types: [opened, reopened, ready_for_review]
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
 
 permissions: {}
 
 jobs:
   request-reviewers:
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ github.event_name != 'pull_request_target' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -27,31 +35,64 @@ jobs:
           REVIEWERS: rootulp rach-id ninabarbakadze
         with:
           script: |
-            const pr = context.payload.pull_request;
-            // Read current state from the API; the event payload can be stale
-            // if the PR went back to draft or closed while this run was queued.
-            const { data: current } = await github.rest.pulls.get({
-              ...context.repo,
-              pull_number: pr.number,
-            });
-            if (current.draft || current.state !== 'open') {
-              core.info(`Skipping: PR is ${current.draft ? 'a draft' : current.state}.`);
+            const designated = process.env.REVIEWERS.split(/\s+/).filter(Boolean);
+
+            async function requestReviewers(pr) {
+              const author = pr.user.login.toLowerCase();
+              // GitHub rejects a review request to the PR author.
+              const reviewers = designated.filter((r) => r.toLowerCase() !== author);
+              // One request per reviewer, so one reviewer without repo access
+              // does not block the others.
+              for (const reviewer of reviewers) {
+                try {
+                  await github.rest.pulls.requestReviewers({
+                    ...context.repo,
+                    pull_number: pr.number,
+                    reviewers: [reviewer],
+                  });
+                } catch (err) {
+                  core.warning(`Could not request a review from ${reviewer} on #${pr.number}: ${err.message}`);
+                }
+              }
+            }
+
+            if (context.eventName === 'pull_request_target') {
+              // Read current state from the API; the event payload can be stale
+              // if the PR went back to draft or closed while this run was queued.
+              const { data: current } = await github.rest.pulls.get({
+                ...context.repo,
+                pull_number: context.payload.pull_request.number,
+              });
+              if (current.draft || current.state !== 'open') {
+                core.info(`Skipping: PR is ${current.draft ? 'a draft' : current.state}.`);
+                return;
+              }
+              await requestReviewers(current);
               return;
             }
-            const author = pr.user.login.toLowerCase();
-            // GitHub rejects a review request to the PR author.
-            const reviewers = process.env.REVIEWERS.split(/\s+/)
-              .filter((r) => r && r.toLowerCase() !== author);
-            // One request per reviewer, so one reviewer without repo access
-            // does not block the others.
-            for (const reviewer of reviewers) {
-              try {
-                await github.rest.pulls.requestReviewers({
-                  ...context.repo,
-                  pull_number: pr.number,
-                  reviewers: [reviewer],
-                });
-              } catch (err) {
-                core.warning(`Could not request a review from ${reviewer}: ${err.message}`);
-              }
+
+            // Sweep: schedule or workflow_dispatch.
+            const prs = await github.paginate(github.rest.pulls.list, {
+              ...context.repo,
+              state: 'open',
+              per_page: 100,
+            });
+            for (const pr of prs) {
+              if (pr.draft) continue;
+              if (pr.requested_reviewers.length > 0 || pr.requested_teams.length > 0) continue;
+              // A submitted review removes the reviewer from the requested list,
+              // so a PR that a human already reviewed is not unassigned. Bot
+              // reviews (auto-approve, AI reviewers) do not count.
+              const author = pr.user.login.toLowerCase();
+              const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                ...context.repo,
+                pull_number: pr.number,
+                per_page: 100,
+              });
+              const reviewed = reviews.some(
+                (r) => r.user && r.user.type === 'User' && r.user.login.toLowerCase() !== author,
+              );
+              if (reviewed) continue;
+              core.info(`Requesting reviewers on #${pr.number}.`);
+              await requestReviewers(pr);
             }
