@@ -171,6 +171,7 @@ func TestCatchupDefaults(t *testing.T) {
 // once half its window arrived, up to its window.
 func TestRefillAtHalfWindow(t *testing.T) {
 	f := newClaimFixture(t, 1, 4)
+	t.Cleanup(f.ps(0).cancel)
 	go f.r.requestFromPeer(f.ps(0))
 	f.r.retryWants()
 	require.Equal(t, []int{0, 1, 2, 3}, f.asked(0, f.height))
@@ -937,11 +938,20 @@ func TestOtherRoundDoesNotHoldClaims(t *testing.T) {
 		before := f.roundWants(0)
 		psh := f.parts.Header()
 		f.r.AddCommitment(f.height, 1, &psh)
+		f.r.MarkCommitted(f.height, 1, &psh)
 		f.r.retryWants()
 		require.Positive(t, f.roundWants(1), "round 1 gains a claimant on the first pass")
 		f.fillRound(t, tipEntry(f.r, f.height, 1), 1)
+		aged := 0
+		for i := range f.peers { // round 0's claim expires, so only the commit keeps it from being asked again
+			if _, ok := f.ps(i).GetRequests(f.height, 0); ok {
+				ageRequests(f.ps(i), f.height, 0, 2*CatchupRequestTimeout)
+				aged++
+			}
+		}
+		require.Equal(t, 1, aged, "round 0 has one claimant")
 		f.r.scan()
-		require.Equal(t, before, f.roundWants(0), "no want goes to round 0 after the commitment")
+		require.Equal(t, before, f.roundWants(0), "no want goes to round 0 after the commit")
 	})
 }
 
