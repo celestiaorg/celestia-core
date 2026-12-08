@@ -490,12 +490,10 @@ func (txmp *TxPool) PeerHasTx(peer uint16, txKey types.TxKey) {
 // BlobTx and follows a BlobTx of that signer. A block runs every BlobTx after
 // all other transactions, so that transaction could not be in the same block.
 //
-// A transaction is reaped only after the earlier transactions of every one of
-// its signers. If the reap reaches it before them, it is passed over together
-// with the later transactions of its sender, as one that does not fit is. It
-// is not looked at again in this reap, even if the earlier transactions are
-// reaped later on. Two transactions that each need the other first are never
-// reaped. See multiSetSigner.
+// A transaction is reaped only after the earlier transactions of all its
+// signers. One that the reap reaches too early is passed over with the later
+// transactions of its sender and is not tried again in this reap. Two
+// transactions that each need the other first are never reaped.
 //
 // If the mempool is empty or has no transactions fitting within the given
 // constraints, the result will also be empty.
@@ -506,8 +504,7 @@ func (txmp *TxPool) ReapMaxBytesMaxGas(maxBytes, maxGas int64) []*types.CachedTx
 	var keep []*types.CachedTx
 	txmp.store.processOrderedTxSets(func(txSets []*txSet) {
 		multiSetSigners := findMultiSetSigners(txmp.store.multiSignerTxs, txmp.store.setsBySigner)
-		// Without multi-signer txs every signer has its txs in one set, and
-		// there is nothing to check.
+		// With no multi-signer txs, each signer's txs are in one set.
 		hasMultiSetSigners := len(multiSetSigners) > 0
 		for _, txSet := range txSets {
 			// Take the longest sequence-ordered prefix of each set that still fits.

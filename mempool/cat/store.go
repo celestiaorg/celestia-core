@@ -20,8 +20,7 @@ type store struct {
 	setsBySigner  map[string]*txSet
 	orderedTxSets []*txSet
 
-	// multiSignerTxs holds the txs that have cosigners. A reap needs them to
-	// find the signers whose txs are in more than one set.
+	// multiSignerTxs are the txs with cosigners. See findMultiSetSigners.
 	multiSignerTxs map[types.TxKey]*wrappedTx
 }
 

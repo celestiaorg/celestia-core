@@ -23,7 +23,7 @@ type wrappedTx struct {
 	sequence      uint64          // app: sequence number for this transaction
 	usage         abci.TxUsage    // app: what this transaction uses of the per-block limits
 	isBlobTx      bool            // true if the transaction is a BlobTx, which a block orders after every other tx
-	cosigners     []abci.TxSigner // app: the signers other than sender, each with the sequence it signed with
+	cosigners     []abci.TxSigner // app: the other signers of the tx and their sequences
 	fromBroadcast bool            // true if submitted via local RPC broadcast
 }
 
@@ -46,8 +46,7 @@ func (w *wrappedTx) size() int64 { return int64(len(w.tx.Tx)) }
 // key returns the underlying tx key.
 func (w *wrappedTx) key() types.TxKey { return w.tx.Key() }
 
-// signers yields the sender and the cosigners of the tx, each with the
-// sequence it signed with.
+// signers yields the sender and the cosigners of the tx with their sequences.
 func (w *wrappedTx) signers() iter.Seq[abci.TxSigner] {
 	return func(yield func(abci.TxSigner) bool) {
 		sender := abci.TxSigner{Address: w.sender, Sequence: w.sequence}

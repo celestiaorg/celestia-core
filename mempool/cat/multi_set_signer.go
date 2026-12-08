@@ -6,32 +6,19 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
-// multiSetSigner is a signer whose txs are in more than one set: its own set
-// and the sets of the senders whose txs it cosigned. It holds what a reap has
-// taken so far of those txs.
-//
-// A tx is in the set of its sender only. A tx with several signers therefore
-// ties the sequence of each cosigner to a set that is not the cosigner's own,
-// and the order of the sets says nothing about the order of those sequences.
-// The app drops a tx from the proposal if an earlier tx of one of its signers
-// is not ahead of it. So a reap takes a tx only after every tx in the pool
-// that one of its signers signed with a lower sequence.
+// multiSetSigner is a signer with txs in more than one set: its own set and
+// the sets of the senders it cosigned for. The order of the sets does not keep
+// its sequences in order, so a reap tracks them here.
 type multiSetSigner struct {
-	// unreapedSequences holds the sequence the signer signed each of its txs
-	// with that is not reaped yet, in ascending order. The sequence of a tx
-	// stays in it until the tx is reaped, so it is not empty while the reap
-	// looks at a tx of the signer.
+	// unreapedSequences are the sequences of the signer's txs that are not
+	// reaped yet, in ascending order.
 	unreapedSequences []uint64
-	// reapedBlobTx is true once one of its BlobTxs is reaped. The reap loop
-	// has its own flag for the BlobTxs of a set, which is all that a signer
-	// with a single set needs.
+	// reapedBlobTx is true once a BlobTx of the signer is reaped.
 	reapedBlobTx bool
 }
 
-// findMultiSetSigners returns every signer that cosigned a tx in the pool, by
-// address. multiSignerTxs are the txs in the pool that have cosigners, and
-// setsBySigner is the set of each sender. It returns none if no tx has
-// cosigners.
+// findMultiSetSigners returns, by address, every signer that cosigned a tx in
+// multiSignerTxs.
 func findMultiSetSigners(multiSignerTxs map[types.TxKey]*wrappedTx, setsBySigner map[string]*txSet) map[string]*multiSetSigner {
 	multiSetSigners := make(map[string]*multiSetSigner)
 	for _, wtx := range multiSignerTxs {
@@ -45,7 +32,7 @@ func findMultiSetSigners(multiSignerTxs map[types.TxKey]*wrappedTx, setsBySigner
 		}
 	}
 	for address, signer := range multiSetSigners {
-		// The signer can also be the sender of txs, which are in its own set.
+		// Add the txs the signer sent itself.
 		if ownSet, hasOwnSet := setsBySigner[address]; hasOwnSet {
 			for _, wtx := range ownSet.txs {
 				signer.unreapedSequences = append(signer.unreapedSequences, wtx.sequence)
@@ -56,17 +43,16 @@ func findMultiSetSigners(multiSignerTxs map[types.TxKey]*wrappedTx, setsBySigner
 	return multiSetSigners
 }
 
-// breaksSequenceOrder reports whether the app would drop wtx if it were reaped
-// now: one of its signers has an earlier tx that is not reaped, or wtx is not
-// a BlobTx and a BlobTx of one of its signers is reaped. A block runs every
-// BlobTx after all other txs, so that BlobTx would run after wtx.
+// breaksSequenceOrder reports whether reaping wtx now would put it ahead of an
+// earlier tx of one of its signers. That is also the case if wtx is not a
+// BlobTx and a BlobTx of one of its signers is reaped, because a block runs
+// BlobTxs last.
 func breaksSequenceOrder(wtx *wrappedTx, multiSetSigners map[string]*multiSetSigner) bool {
 	for txSigner := range wtx.signers() {
 		signer, hasSeveralSets := multiSetSigners[string(txSigner.Address)]
 		if !hasSeveralSets {
-			// This signer cosigned nothing, so it is the sender of wtx and
-			// all its txs are in the set of wtx, which is reaped in sequence
-			// order.
+			// Only a sender that cosigned nothing gets here. Its txs are
+			// all in this set.
 			continue
 		}
 		hasEarlierTx := signer.unreapedSequences[0] < txSigner.Sequence
@@ -78,8 +64,8 @@ func breaksSequenceOrder(wtx *wrappedTx, multiSetSigners map[string]*multiSetSig
 	return false
 }
 
-// markReaped records that wtx is reaped. It did not break the sequence order,
-// so for each of its signers its sequence is the lowest that was not reaped.
+// markReaped takes wtx off the unreaped sequences of its signers. wtx passed
+// breaksSequenceOrder, so its sequence is the first one of each.
 func markReaped(wtx *wrappedTx, multiSetSigners map[string]*multiSetSigner) {
 	for txSigner := range wtx.signers() {
 		signer, hasSeveralSets := multiSetSigners[string(txSigner.Address)]

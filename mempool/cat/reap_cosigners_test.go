@@ -14,16 +14,12 @@ import (
 	cmttypes "github.com/cometbft/cometbft/types"
 )
 
-// The rule that these tests check, for every result of ReapMaxBytesMaxGas and
-// every tx T in it:
+// These tests check a rule for every tx T that ReapMaxBytesMaxGas returns:
 //
-//  1. Sequence order: for each signer of T (sender or cosigner), every tx in
-//     the pool that this signer signed with a lower sequence is in the result
-//     ahead of T.
-//  2. BlobTx order: if T is not a BlobTx, no BlobTx signed by one of T's
-//     signers is ahead of it in the result.
-//  3. No change without cosigners: if no tx in the pool has cosigners, the
-//     result is what the reap returned before cosigners existed.
+//  1. Every pool tx that a signer of T signed with a lower sequence is ahead
+//     of T.
+//  2. If T is not a BlobTx, no BlobTx of its signers is ahead of it.
+//  3. A pool without cosigners is reaped as it was before cosigners existed.
 
 // signature is one signer of a tx and the sequence it signed with.
 type signature struct {
@@ -49,9 +45,8 @@ type signedTx struct {
 	sequence uint64
 }
 
-// reapRuleViolation checks parts 1 and 2 of the rule for a reap of a pool that
-// holds poolTxs. It returns a description of the first violation, or an empty
-// string if there is none.
+// reapRuleViolation describes the first break of parts 1 and 2 of the rule in
+// reaped, or returns an empty string.
 func reapRuleViolation(poolTxs []*wrappedTx, reaped []*cmttypes.CachedTx) string {
 	inPool := make(map[cmttypes.TxKey]*wrappedTx, len(poolTxs))
 	txsBySigner := make(map[string][]signedTx)
@@ -95,7 +90,7 @@ func reapRuleViolation(poolTxs []*wrappedTx, reaped []*cmttypes.CachedTx) string
 	return ""
 }
 
-// reapChecked reaps without a size limit, requires parts 1 and 2 of the rule
+// reapChecked reaps without a size limit, requires parts 1 and 2 of the rule,
 // and returns the names of the reaped txs.
 func reapChecked(t *testing.T, txmp *TxPool, names map[cmttypes.TxKey]string) []string {
 	t.Helper()
@@ -108,20 +103,16 @@ func reapChecked(t *testing.T, txmp *TxPool, names map[cmttypes.TxKey]string) []
 	return out
 }
 
-// cosignedBy returns the cosigners of a tx that one other signer signed.
+// cosignedBy returns the cosigners of a tx with one cosigner.
 func cosignedBy(signer string, sequence uint64) []abci.TxSigner {
 	return []abci.TxSigner{{Address: []byte(signer), Sequence: sequence}}
 }
 
-// ---------------------------------------------------------------------------
-// Tests of the problem. They fail without a solution.
-// ---------------------------------------------------------------------------
+// Txs that have to wait.
 
 func TestReapWaitsForCosignedTxOfSender(t *testing.T) {
-	// alice and bob both signed alice-bob-1, which is in alice's set. bob's own
-	// tx has the next sequence of bob, so it is only valid after alice-bob-1.
-	// bob's set comes first. His tx must not be reaped ahead of alice-bob-1,
-	// or it would use up the whole sdk gas limit and keep the others out.
+	// alice-bob-1 is in alice's set. bob-2 is only valid after it, but bob's
+	// set comes first. Reaped first, bob-2 would use up the sdk gas limit.
 	txs := []reapTestTx{
 		{name: "bob-2", signer: "bob", sequence: 2, priority: 30, usage: abci.TxUsage{SdkGas: 100}},
 		{name: "carol-1", signer: "carol", sequence: 1, priority: 20, usage: abci.TxUsage{SdkGas: 1}},
@@ -144,8 +135,7 @@ func TestReapWaitsForCosignedTxOfSenderWithoutLimits(t *testing.T) {
 }
 
 func TestReapWaitsForOwnTxOfCosigner(t *testing.T) {
-	// bob signed alice-bob-2 with the sequence after the one of his own tx.
-	// alice's set comes first, but her tx is only valid after bob-1.
+	// alice's set comes first, but alice-bob-2 is only valid after bob-1.
 	txs := []reapTestTx{
 		{name: "alice-bob-2", signer: "alice", sequence: 1, priority: 30, usage: abci.TxUsage{SdkGas: 100}, cosigners: cosignedBy("bob", 2)},
 		{name: "carol-1", signer: "carol", sequence: 1, priority: 20, usage: abci.TxUsage{SdkGas: 1}},
@@ -158,8 +148,7 @@ func TestReapWaitsForOwnTxOfCosigner(t *testing.T) {
 }
 
 func TestReapWaitsForOwnTxOfCosignerThatDoesNotFit(t *testing.T) {
-	// bob's set comes first, but bob-1 does not fit, so alice-bob-2 has to
-	// wait even though bob's set was already visited.
+	// bob's set comes first, but bob-1 does not fit, so alice-bob-2 waits.
 	txs := []reapTestTx{
 		{name: "dave-1", signer: "dave", sequence: 1, priority: 40, usage: abci.TxUsage{SdkGas: 1}},
 		{name: "bob-1", signer: "bob", sequence: 1, priority: 30, usage: abci.TxUsage{SdkGas: 100}},
@@ -172,8 +161,8 @@ func TestReapWaitsForOwnTxOfCosignerThatDoesNotFit(t *testing.T) {
 }
 
 func TestReapWaitingTxDoesNotLeaveASequenceGap(t *testing.T) {
-	// alice-bob-2 is only valid after bob-1, whose set comes last. alice's
-	// later tx must not be reaped ahead of alice-bob-2.
+	// alice-bob-2 waits for bob-1, whose set comes last. alice's later tx
+	// has to wait with it.
 	txs := []reapTestTx{
 		{name: "alice-bob-2", signer: "alice", sequence: 1, priority: 30, cosigners: cosignedBy("bob", 2)},
 		{name: "alice-2", signer: "alice", sequence: 2, priority: 30},
@@ -222,8 +211,8 @@ func TestReapWaitsWhileOneOfSeveralCosignersHasAnEarlierTx(t *testing.T) {
 }
 
 func TestReapWaitsForBlockAfterCosignedBlobTx(t *testing.T) {
-	// A block runs the BlobTx that alice and bob signed after bob's sdk tx, so
-	// the sdk tx would have a sequence that is too high.
+	// A block runs the BlobTx of alice and bob after bob's sdk tx, so the
+	// sequence of the sdk tx would be too high.
 	txs := []reapTestTx{
 		{name: "alice-bob-blob-1", signer: "alice", sequence: 1, priority: 30, isBlobTx: true, cosigners: cosignedBy("bob", 1)},
 		{name: "bob-sdk-2", signer: "bob", sequence: 2, priority: 20, usage: abci.TxUsage{SdkGas: 100}},
@@ -248,14 +237,10 @@ func TestReapWaitsForBlockAfterBlobTxOfCosigner(t *testing.T) {
 	require.ElementsMatch(t, []string{"bob-blob-1", "carol-1"}, reapChecked(t, txmp, names))
 }
 
-// ---------------------------------------------------------------------------
-// Tests that a solution does not hold back txs it could reap. They pass
-// without a solution and guard against one that waits too much.
-// ---------------------------------------------------------------------------
+// Txs that must not be held back.
 
 func TestReapTakesTxAfterTheCosignedTxItFollows(t *testing.T) {
-	// alice's set comes first, so alice-bob-1 is reaped before bob's txs and
-	// all fit in one block.
+	// alice's set comes first, so alice-bob-1 is ahead of bob's txs.
 	txs := []reapTestTx{
 		{name: "alice-bob-1", signer: "alice", sequence: 1, priority: 30, cosigners: cosignedBy("bob", 1)},
 		{name: "bob-2", signer: "bob", sequence: 2, priority: 10},
@@ -288,8 +273,8 @@ func TestReapTakesChainOfCosignedTxsInOrder(t *testing.T) {
 }
 
 func TestReapTakesTxsOfTheSameTwoSignersInOneSet(t *testing.T) {
-	// alice sends and bob pays the fee, several times in a row. Every tx is in
-	// alice's set, in the sequence order of both signers.
+	// bob pays the fee of each of alice's txs. All are in alice's set, in the
+	// sequence order of both.
 	txs := []reapTestTx{
 		{name: "alice-bob-1", signer: "alice", sequence: 1, priority: 10, cosigners: cosignedBy("bob", 5)},
 		{name: "alice-bob-2", signer: "alice", sequence: 2, priority: 10, cosigners: cosignedBy("bob", 6)},
@@ -315,8 +300,7 @@ func TestReapTakesTxAfterTheEarlierTxsOfSeveralCosigners(t *testing.T) {
 }
 
 func TestReapKeepsBlobTxsThatFollowCosignedTxs(t *testing.T) {
-	// A block runs sdk txs first and then BlobTxs, which is also the sequence
-	// order of bob here.
+	// A block runs sdk txs before BlobTxs, which is bob's sequence order here.
 	txs := []reapTestTx{
 		{name: "alice-bob-sdk-1", signer: "alice", sequence: 1, priority: 30, cosigners: cosignedBy("bob", 1)},
 		{name: "bob-blob-2", signer: "bob", sequence: 2, priority: 20, isBlobTx: true},
@@ -391,12 +375,10 @@ func TestPoolStoresCosignersFromCheckTx(t *testing.T) {
 	require.Empty(t, wtx.cosigners)
 }
 
-// ---------------------------------------------------------------------------
-// Property test: the rule on many random pools.
-// ---------------------------------------------------------------------------
+// The rule on random pools.
 
-// newPoolWithTimestamps is newReapTestPool with timestamps that follow the
-// order of txs, so that the order of the sets does not depend on the clock.
+// newPoolWithTimestamps is newReapTestPool with timestamps in the order of
+// txs, so the order of the sets does not depend on the clock.
 func newPoolWithTimestamps(tb testing.TB, txs []reapTestTx) *TxPool {
 	tb.Helper()
 	txmp := &TxPool{store: newStore()}
@@ -423,9 +405,9 @@ type randomReapCase struct {
 	maxBytes  int64  // -1 means no limit
 }
 
-// newRandomReapCase returns a pool of a few signers whose txs mostly continue
-// the sequences of their signers, as valid txs do, with some gaps and repeats.
-// How many txs have cosigners varies from none to most of them.
+// newRandomReapCase returns a pool of a few signers. Their txs mostly continue
+// each signer's sequence, with some gaps and repeats. Between none and most of
+// the txs have cosigners.
 func newRandomReapCase(rng *rand.Rand) randomReapCase {
 	signers := []string{"alice", "bob", "carol", "dave", "erin", "frank"}
 	signers = signers[:2+rng.Intn(len(signers)-1)]
@@ -487,9 +469,9 @@ func newRandomReapCase(rng *rand.Rand) randomReapCase {
 	return reapCase
 }
 
-// reapBeforeCosigners returns what the reap returned for the pool before
-// cosigners existed: the sets by decreasing priority, and of each set the
-// longest prefix that fits and does not put a tx behind a BlobTx of its sender.
+// reapBeforeCosigners models the reap before cosigners existed. It takes the
+// sets by decreasing priority, and of each set the longest prefix that fits
+// and has no tx behind a BlobTx of its sender.
 func reapBeforeCosigners(poolTxs []*wrappedTx, limits abci.BlockLimits, maxBytes int64) []string {
 	type senderSet struct {
 		txs            []*wrappedTx
@@ -522,8 +504,7 @@ func reapBeforeCosigners(poolTxs []*wrappedTx, limits abci.BlockLimits, maxBytes
 		for _, wtx := range txs {
 			prioritySum += wtx.priority
 		}
-		// Every tx of these tests wants one gas, so the gas-weighted priority
-		// of a set is the mean.
+		// Every tx here wants one gas, so the priority of a set is the mean.
 		set.priority = prioritySum / int64(len(txs))
 	}
 	sort.Slice(sets, func(i, j int) bool {
@@ -616,7 +597,7 @@ func TestReapRuleOnRandomPools(t *testing.T) {
 			require.Equal(t, expected, reapedNames, "seed %d", seed)
 		}
 
-		// A solution must not hold back a tx that has nothing to wait for.
+		// A tx with nothing to wait for is reaped.
 		noLimits := reapCase.maxSdkGas == 0 && reapCase.maxBytes < 0
 		if noLimits {
 			for _, wtx := range poolTxs {
