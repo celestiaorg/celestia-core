@@ -93,6 +93,14 @@ jobs:
                 (r) => r.user && r.user.type === 'User' && r.user.login.toLowerCase() !== author,
               );
               if (reviewed) continue;
+              // Read the PR again: the list can be stale by now if someone
+              // requested a reviewer, closed the PR, or moved it back to draft.
+              const { data: current } = await github.rest.pulls.get({
+                ...context.repo,
+                pull_number: pr.number,
+              });
+              if (current.draft || current.state !== 'open') continue;
+              if (current.requested_reviewers.length > 0 || current.requested_teams.length > 0) continue;
               core.info(`Requesting reviewers on #${pr.number}.`);
-              await requestReviewers(pr);
+              await requestReviewers(current);
             }
