@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -207,6 +209,122 @@ func TestRestartAfterPrevoteRefetchesProposalBlock(t *testing.T) {
 	signAddVotes(cs, cmtproto.PrevoteType, block.Hash(), parts.Header(), false, f.others...)
 	v := nextVote(t, voteCh, 1, 0, cmtproto.PrecommitType)
 	require.Equal(t, prop.BlockID, v.BlockID)
+}
+
+// A validator that journaled a peer's proposal restarts with the part set
+// header but not the bytes, and its propagator starts empty. When the polka or
+// the commit for that block arrives, the node must ask the propagator for the
+// block: nothing else requests it, and the commit step has no timeout.
+func TestRestartedProposalRefetchedOnPolkaAndCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		voteType cmtproto.SignedMsgType
+	}{
+		{"polka", cmtproto.PrevoteType},
+		{"commit", cmtproto.PrecommitType},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLockFixture(t, true, false)
+			cs1 := f.newState()
+			require.NoError(t, cs1.Start())
+			voteCh := subscribeToVoter(cs1, cs1.privValidatorPubKey.Address())
+			prop, block := decideProposal(context.Background(), t, cs1, f.vss[f.p0], 1, 0)
+			parts, err := block.MakePartSet(types.BlockPartSizeBytes)
+			require.NoError(t, err)
+			require.NoError(t, cs1.SetProposalAndBlock(prop, block, parts, "peer"))
+			nextVote(t, voteCh, 1, 0, cmtproto.PrevoteType)
+			require.NoError(t, cs1.Stop())
+			cs1.Wait()
+
+			cs := f.newState()
+			rec := &callRecorder{Propagator: cs.propagator}
+			cs.propagator = rec
+			startRestarted(t, cs)
+			rs := cs.GetRoundState()
+			require.True(t, rs.ProposalBlockParts.HasHeader(parts.Header()), "replay did not restore the proposal's part set header")
+			require.Nil(t, rs.ProposalBlock)
+			refetch := propagatorCall{commitment: true, height: 1, round: 0, psh: parts.Header()}
+			require.NotContains(t, rec.snapshot(), refetch)
+
+			signAddVotes(cs, tc.voteType, block.Hash(), parts.Header(), false, f.others...)
+			require.Eventually(t, func() bool {
+				return slices.ContainsFunc(rec.snapshot(), func(c propagatorCall) bool { return reflect.DeepEqual(c, refetch) })
+			}, 5*time.Second, 10*time.Millisecond, "the block was never requested from the propagator")
+
+			if tc.voteType == cmtproto.PrecommitType {
+				addParts(t, cs, parts, 0)
+				require.Eventually(t, func() bool { return cs.GetRoundState().Height == 2 },
+					5*time.Second, 10*time.Millisecond, "the committed block was not finalized")
+			}
+		})
+	}
+}
+
+// The propagator may hold another block for the round, for example a second
+// proposal that a proposer signed. The committed block is still requested, and
+// it replaces that entry.
+func TestRestartedProposalRefetchedOverAnotherBlock(t *testing.T) {
+	f := newLockFixture(t, true, false)
+	cs1 := f.newState()
+	require.NoError(t, cs1.Start())
+	voteCh := subscribeToVoter(cs1, cs1.privValidatorPubKey.Address())
+	prop, block := decideProposal(context.Background(), t, cs1, f.vss[f.p0], 1, 0)
+	parts, err := block.MakePartSet(types.BlockPartSizeBytes)
+	require.NoError(t, err)
+	require.NoError(t, cs1.SetProposalAndBlock(prop, block, parts, "peer"))
+	nextVote(t, voteCh, 1, 0, cmtproto.PrevoteType)
+	require.NoError(t, cs1.Stop())
+	cs1.Wait()
+
+	cs := f.newState()
+	rec := &callRecorder{Propagator: cs.propagator}
+	cs.propagator = rec
+	startRestarted(t, cs)
+	other := types.PartSetHeader{Total: 1, Hash: cmtrand.Bytes(32)}
+	rec.Propagator.AddCommitment(1, 0, &other) // not recorded
+	_, held, has := rec.GetProposal(1, 0)
+	require.True(t, has)
+	require.True(t, held.HasHeader(other))
+
+	signAddVotes(cs, cmtproto.PrecommitType, block.Hash(), parts.Header(), false, f.others...)
+	refetch := propagatorCall{commitment: true, height: 1, round: 0, psh: parts.Header()}
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(rec.snapshot(), func(c propagatorCall) bool { return reflect.DeepEqual(c, refetch) })
+	}, 5*time.Second, 10*time.Millisecond, "the committed block was not requested over the other entry")
+}
+
+// A commit always registers its part set with the propagator, also when the
+// propagator already holds an incomplete entry for it: an entry of an older
+// round is fetched only after AddCommitment marks it.
+func TestCommitRegistersHeldHeaderWithPropagator(t *testing.T) {
+	f := newLockFixture(t, true, false)
+	cs1 := f.newState()
+	require.NoError(t, cs1.Start())
+	voteCh := subscribeToVoter(cs1, cs1.privValidatorPubKey.Address())
+	prop, block := decideProposal(context.Background(), t, cs1, f.vss[f.p0], 1, 0)
+	parts, err := block.MakePartSet(types.BlockPartSizeBytes)
+	require.NoError(t, err)
+	require.NoError(t, cs1.SetProposalAndBlock(prop, block, parts, "peer"))
+	nextVote(t, voteCh, 1, 0, cmtproto.PrevoteType)
+	require.NoError(t, cs1.Stop())
+	cs1.Wait()
+
+	cs := f.newState()
+	rec := &callRecorder{Propagator: cs.propagator}
+	cs.propagator = rec
+	startRestarted(t, cs)
+	psh := parts.Header()
+	rec.Propagator.AddCommitment(1, 0, &psh) // not recorded
+	_, held, has := rec.GetProposal(1, 0)
+	require.True(t, has)
+	require.True(t, held.HasHeader(psh))
+	require.False(t, held.IsComplete())
+
+	signAddVotes(cs, cmtproto.PrecommitType, block.Hash(), psh, false, f.others...)
+	commit := propagatorCall{commitment: true, height: 1, round: 0, psh: psh}
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(rec.snapshot(), func(c propagatorCall) bool { return reflect.DeepEqual(c, commit) })
+	}, 5*time.Second, 10*time.Millisecond, "the commit was not registered with the propagator")
 }
 
 // A node locked by ID refetches the block, fills the lock bytes once the parts

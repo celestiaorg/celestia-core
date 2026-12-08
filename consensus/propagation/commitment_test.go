@@ -30,7 +30,8 @@ import (
 )
 
 func TestPropose(t *testing.T) {
-	reactors, _ := testBlockPropReactors(3, cfg.DefaultP2PConfig())
+	reactors, leakedSwitches := testBlockPropReactors(3, cfg.DefaultP2PConfig())
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	reactor1 := reactors[0]
 	reactor2 := reactors[1]
 	reactor3 := reactors[2]
@@ -98,7 +99,8 @@ func TestPropose(t *testing.T) {
 }
 
 func TestPropose_OnlySendParityChunks(t *testing.T) {
-	reactors, _ := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+	reactors, leakedSwitches := testBlockPropReactors(2, cfg.DefaultP2PConfig())
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	reactor1 := reactors[0]
 	reactor2 := reactors[1]
 
@@ -455,7 +457,8 @@ func randomBytes(n int) []byte {
 // signed by another validator (e.g. the round-0 proposer claiming a later
 // round) is rejected and never applied from the unverified cache.
 func TestValidateCompactBlockUsesRoundProposer(t *testing.T) {
-	reactors, _ := createTestReactors(2, defaultTestP2PConf(), false, "")
+	reactors, leakedSwitches := createTestReactors(2, defaultTestP2PConf(), false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0]
 	n2 := reactors[1]
 
@@ -495,7 +498,8 @@ func TestValidateCompactBlockUsesRoundProposer(t *testing.T) {
 // TestValidateCompactBlockUsesUpdatedBlockMaxBytes ensures the parts-count
 // check follows Block.MaxBytes updates without restarting the reactor.
 func TestValidateCompactBlockUsesUpdatedBlockMaxBytes(t *testing.T) {
-	reactors, _ := createTestReactors(1, defaultTestP2PConf(), false, "")
+	reactors, leakedSwitches := createTestReactors(1, defaultTestP2PConf(), false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	r := reactors[0]
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
@@ -529,7 +533,8 @@ func TestValidateCompactBlockUsesUpdatedBlockMaxBytes(t *testing.T) {
 // compact block are not forwarded to consensus again.
 func TestProcessValidatedCompactBlockForwardsOnce(t *testing.T) {
 	p2pCfg := defaultTestP2PConf()
-	reactors, _ := createTestReactors(1, p2pCfg, false, "")
+	reactors, leakedSwitches := createTestReactors(1, p2pCfg, false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0]
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
@@ -557,7 +562,8 @@ func TestProcessValidatedCompactBlockForwardsOnce(t *testing.T) {
 // consensus once, and its duplicates are not.
 func TestProcessValidatedCompactBlockForwardsOnceAfterCommitment(t *testing.T) {
 	p2pCfg := defaultTestP2PConf()
-	reactors, _ := createTestReactors(1, p2pCfg, false, "")
+	reactors, leakedSwitches := createTestReactors(1, p2pCfg, false, "")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	n1 := reactors[0]
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
@@ -585,7 +591,8 @@ func TestProcessValidatedCompactBlockForwardsOnceAfterCommitment(t *testing.T) {
 // TestForwardCompactBlockBeforeRecovery checks that a stalled mempool recovery
 // does not delay forwarding, and that recovery still completes afterwards.
 func TestForwardCompactBlockBeforeRecovery(t *testing.T) {
-	reactors, _ := testBlockPropReactors(3, defaultTestP2PConf())
+	reactors, leakedSwitches := testBlockPropReactors(3, defaultTestP2PConf())
+	stopSwitchesOnCleanup(t, leakedSwitches)
 	// n2 sends the compact block to n1, which should forward it to n3.
 	n1, n2, n3 := reactors[0], reactors[1], reactors[2]
 
@@ -643,7 +650,8 @@ func TestForwardCompactBlockFromManyPeers(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reactors, _ := testBlockPropReactors(5, defaultTestP2PConf())
+			reactors, leakedSwitches := testBlockPropReactors(5, defaultTestP2PConf())
+			stopSwitchesOnCleanup(t, leakedSwitches)
 			n1, peers := reactors[0], reactors[1:]
 
 			prop, ps, block, metaData := createTestProposal(t, sm, pv, 1, 0, 2, 1000000)
@@ -703,7 +711,8 @@ func TestHandleCompactBlockForwarding(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reactors, _ := testBlockPropReactors(3, defaultTestP2PConf())
+			reactors, leakedSwitches := testBlockPropReactors(3, defaultTestP2PConf())
+			stopSwitchesOnCleanup(t, leakedSwitches)
 			// n2 sends the compact block to n1, which forwards it to n3 only if valid.
 			n1, n2, n3 := reactors[0], reactors[1], reactors[2]
 

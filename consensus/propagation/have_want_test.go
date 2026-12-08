@@ -270,7 +270,8 @@ func createTestCreatorsWithProposal(t *testing.T, reactorsCount int, height int6
 	*types.PartSet,
 	*proptypes.CompactBlock,
 ) {
-	reactors, _ := createTestReactors(reactorsCount, cfg.DefaultP2PConfig(), false, "/tmp/test")
+	reactors, leakedSwitches := createTestReactors(reactorsCount, cfg.DefaultP2PConfig(), false, "/tmp/test")
+	stopSwitchesOnCleanup(t, leakedSwitches)
 
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() {
