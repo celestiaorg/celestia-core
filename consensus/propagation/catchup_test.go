@@ -1202,6 +1202,14 @@ func pebbleBlockStore(t *testing.T) *store.BlockStore {
 	return store.NewBlockStore(db)
 }
 
+// setStore replaces the block store of a running reactor. The retry loop
+// reads the store under pmtx.
+func setStore(r *Reactor, bs *store.BlockStore) {
+	r.pmtx.Lock()
+	defer r.pmtx.Unlock()
+	r.store = bs
+}
+
 // TestPruneAfterStopDoesNotReadStore asserts that a commit that lands after
 // the reactor stopped does not read the block store: the node closes the
 // store after it stops the reactors, and a read on a closed store panics.
@@ -1209,7 +1217,7 @@ func TestPruneAfterStopDoesNotReadStore(t *testing.T) {
 	reactors, leakedSwitches := createTestReactors(2, defaultTestP2PConf(), false, "")
 	stopSwitchesOnCleanup(t, leakedSwitches)
 	server := reactors[0]
-	server.store = pebbleBlockStore(t)
+	setStore(server, pebbleBlockStore(t))
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
 
@@ -1230,7 +1238,7 @@ func TestStopWaitsForServeCommitted(t *testing.T) {
 	reactors, leakedSwitches := createTestReactors(2, defaultTestP2PConf(), false, "")
 	stopSwitchesOnCleanup(t, leakedSwitches)
 	server := reactors[0]
-	server.store = pebbleBlockStore(t)
+	setStore(server, pebbleBlockStore(t))
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
 
