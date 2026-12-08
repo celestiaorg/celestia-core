@@ -269,8 +269,10 @@ func TestCommitValidateBasic(t *testing.T) {
 func TestMaxCommitBytes(t *testing.T) {
 	// Before the epoch, seconds use ten varint bytes; nanos use five.
 	timestamp := time.Date(1, 1, 1, 0, 0, 0, 999999999, time.UTC)
+
 	signature, err := mldsaTestKey(t, 0).Sign([]byte("commit sizing"))
 	require.NoError(t, err)
+
 	cs := CommitSig{
 		BlockIDFlag:      BlockIDFlagNil,
 		ValidatorAddress: crypto.AddressHash([]byte("validator")),
@@ -278,42 +280,54 @@ func TestMaxCommitBytes(t *testing.T) {
 		Signature:        signature,
 	}
 	require.NoError(t, cs.ValidateBasic())
+
 	pbSig := cs.ToProto()
 	raw, err := pbSig.Marshal()
 	require.NoError(t, err)
 	require.EqualValues(t, MaxCommitSigBytes, len(raw))
 	require.Equal(t, len(raw), pbSig.Size())
+
 	commit := &Commit{
-		Height: math.MaxInt64, Round: math.MaxInt32,
-		BlockID: BlockID{Hash: tmhash.Sum([]byte("block")), PartSetHeader: PartSetHeader{
-			Total: MaxBlockPartsCount, Hash: tmhash.Sum([]byte("parts")),
-		}},
+		Height: math.MaxInt64,
+		Round:  math.MaxInt32,
+		BlockID: BlockID{
+			Hash: tmhash.Sum([]byte("block")),
+			PartSetHeader: PartSetHeader{
+				Total: MaxBlockPartsCount,
+				Hash:  tmhash.Sum([]byte("parts")),
+			},
+		},
 	}
 	raw, err = commit.ToProto().Marshal()
 	require.NoError(t, err)
 	require.EqualValues(t, MaxCommitOverheadBytes, len(raw))
+
 	for _, count := range []int{1, 100, MaxVotesCount} {
 		commit.Signatures = make([]CommitSig, count)
 		for i := range commit.Signatures {
 			commit.Signatures[i] = cs
 		}
 		require.NoError(t, commit.ValidateBasic())
+
 		pb := commit.ToProto()
 		raw, err = pb.Marshal()
 		require.NoError(t, err)
 		require.EqualValues(t, MaxCommitBytes(count), len(raw))
 		require.Equal(t, len(raw), pb.Size())
+
 		var decoded cmtproto.Commit
 		require.NoError(t, decoded.Unmarshal(raw))
 		restored, err := CommitFromProto(&decoded)
 		require.NoError(t, err)
 		require.Equal(t, commit, restored)
 		t.Logf("validators=%d serialized=%d reserve=%d", count, len(raw), MaxCommitBytes(count))
+
 		if count <= 100 {
 			// Include the outer commit length prefix in a full serialized block.
 			budget := MaxDataBytesNoEvidence(ReducedMaxBlockSizeBytes, count)
 			txs := Txs{make(Tx, budget-5)}
 			require.Equal(t, budget, ComputeProtoSizeForTxs(txs))
+
 			blockCommit := *commit
 			blockCommit.Height--
 			block := MakeBlock(math.MaxInt64, MakeData(txs), &blockCommit, nil)

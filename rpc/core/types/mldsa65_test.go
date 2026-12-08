@@ -13,10 +13,18 @@ import (
 func TestMLDSAValidatorResponseJSON(t *testing.T) {
 	key, err := mldsa65.GenPrivKeyFromSeed(make([]byte, 32))
 	require.NoError(t, err)
-	result := ResultValidators{BlockHeight: 1, Validators: []*types.Validator{types.NewValidator(key.PubKey(), 10)}, Count: 1, Total: 1}
+
+	result := ResultValidators{
+		BlockHeight: 1,
+		Validators:  []*types.Validator{types.NewValidator(key.PubKey(), 10)},
+		Count:       1,
+		Total:       1,
+	}
+
 	raw, err := cmtjson.Marshal(result)
 	require.NoError(t, err)
 	require.Contains(t, string(raw), mldsa65.PubKeyName)
+
 	var decoded ResultValidators
 	require.NoError(t, cmtjson.Unmarshal(raw, &decoded))
 	require.Len(t, decoded.Validators, 1)
