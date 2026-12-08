@@ -123,6 +123,7 @@ func NewEnvForTest(tb testing.TB) *Environment {
 	env := &Environment{
 		ProxyAppQuery:    proxyApp.Query(),
 		ProxyAppMempool:  proxyApp.Mempool(),
+		ProxyAppSnapshot: proxyApp.Snapshot(),
 		StateStore:       stateStore,
 		BlockStore:       blockStore,
 		EvidencePool:     evpool,
