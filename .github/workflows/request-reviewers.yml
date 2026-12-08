@@ -3,7 +3,7 @@ name: request-reviewers
 # Request a review from this repo's designated reviewers on each new PR.
 # Drafts wait until they are marked ready for review.
 #
-# An hourly sweep also requests reviewers on any open, non-draft PR that has
+# A daily sweep also requests reviewers on any open, non-draft PR that has
 # no requested reviewer and no human review. It catches PRs the event run
 # missed: PRs opened with GITHUB_TOKEN (which start no workflows) and runs
 # that GitHub failed to start.
@@ -15,7 +15,8 @@ on:
   pull_request_target:
     types: [opened, reopened, ready_for_review]
   schedule:
-    - cron: "17 * * * *"
+    # Once a day at 06:17 UTC, before the European workday.
+    - cron: "17 6 * * *"
   workflow_dispatch:
 
 permissions: {}
