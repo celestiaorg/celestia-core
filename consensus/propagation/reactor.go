@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	stdsync "sync"
 	"sync/atomic"
 	"time"
 
@@ -109,6 +110,13 @@ type Reactor struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	// storeReads counts the goroutines that read the block store outside the
+	// message processor. OnStop waits for them, because the node closes the
+	// store after it stops the reactors and a read on a closed store panics.
+	// storeReadsMtx orders a new goroutine against OnStop.
+	storeReadsMtx sync.Mutex
+	storeReads    stdsync.WaitGroup
 }
 
 type Config struct {
@@ -187,7 +195,22 @@ func (blockProp *Reactor) OnStart() error {
 }
 
 func (blockProp *Reactor) OnStop() {
+	blockProp.storeReadsMtx.Lock()
 	blockProp.cancel()
+	blockProp.storeReadsMtx.Unlock()
+	blockProp.storeReads.Wait()
+}
+
+// goServeCommitted runs serveCommitted on its own goroutine, unless the
+// reactor stopped: after OnStop returns, the block store may be closed.
+func (blockProp *Reactor) goServeCommitted(height int64) {
+	blockProp.storeReadsMtx.Lock()
+	defer blockProp.storeReadsMtx.Unlock()
+	if blockProp.ctx.Err() != nil {
+		return
+	}
+	blockProp.storeReads.Add(1)
+	go blockProp.serveCommitted(height)
 }
 
 func (blockProp *Reactor) GetChannels() []*conn.ChannelDescriptor {
@@ -363,7 +386,7 @@ func (blockProp *Reactor) Prune(committedHeight int64) {
 		peer.prune(prunePast)
 	}
 	blockProp.prune(prunePast)
-	go blockProp.serveCommitted(committedHeight)
+	blockProp.goServeCommitted(committedHeight)
 	blockProp.pmtx.Lock()
 	defer blockProp.pmtx.Unlock()
 	blockProp.height = committedHeight
