@@ -1289,6 +1289,43 @@ func TestMedianTime(t *testing.T) {
 		// activated were made this way and must keep validating.
 		require.Equal(t, medianTime, now)
 	})
+
+	t.Run("nil precommits do not count from the strict rule", func(t *testing.T) {
+		now := time.Now()
+		// val3 sends a Nil precommit with an old timestamp. Nil votes do not
+		// justify the block, so from StrictMedianTimeAppVersion they do not
+		// count. Without val3 the median is now+1min; with it, it is now.
+		commit := &types.Commit{
+			Height: 1,
+			Signatures: []types.CommitSig{
+				{
+					BlockIDFlag:      types.BlockIDFlagCommit,
+					ValidatorAddress: val1.Address,
+					Timestamp:        now,
+				},
+				{
+					BlockIDFlag:      types.BlockIDFlagCommit,
+					ValidatorAddress: val2.Address,
+					Timestamp:        now.Add(1 * time.Minute),
+				},
+				{
+					BlockIDFlag:      types.BlockIDFlagNil,
+					ValidatorAddress: val3.Address,
+					Timestamp:        now.Add(-100 * time.Minute),
+				},
+			},
+		}
+
+		medianTime, err := sm.MedianTime(commit, vals, sm.StrictMedianTimeAppVersion)
+		require.NoError(t, err)
+		require.Equal(t, now.Add(1*time.Minute), medianTime)
+
+		// Earlier app versions still count Nil votes, so historical blocks
+		// keep validating.
+		medianTime, err = sm.MedianTime(commit, vals, sm.StrictMedianTimeAppVersion-1)
+		require.NoError(t, err)
+		require.Equal(t, now, medianTime)
+	})
 }
 
 // TestMakeBlockMedianTimeRuleByAppVersion checks that a proposer uses the

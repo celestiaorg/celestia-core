@@ -316,9 +316,11 @@ func (state State) MakeBlockWithoutPartset(
 }
 
 // StrictMedianTimeAppVersion is the first app version whose block time uses
-// cmttime.WeightedMedian, which requires a strict majority of the commit power.
-// Earlier app versions use cmttime.LegacyWeightedMedian so that nodes on either
-// side of the upgrade agree on block time and historical blocks still validate.
+// cmttime.WeightedMedian, which requires a strict majority of the commit power,
+// and counts only precommits for the block (not Nil precommits).
+// Earlier app versions use cmttime.LegacyWeightedMedian and count Nil
+// precommits, so that nodes on either side of the upgrade agree on block time
+// and historical blocks still validate.
 const StrictMedianTimeAppVersion uint64 = 12
 
 // MedianTime computes a median time for a given Commit (based on Timestamp field of votes messages) and the
@@ -326,11 +328,38 @@ const StrictMedianTimeAppVersion uint64 = 12
 // the votes sent by honest processes, i.e., a faulty processes can not arbitrarily increase or decrease the
 // computed value. appVersion selects the median rule; see StrictMedianTimeAppVersion.
 func MedianTime(commit *types.Commit, validators *types.ValidatorSet, appVersion uint64) (time.Time, error) {
+	if appVersion < StrictMedianTimeAppVersion {
+		return medianTime(commit, validators, true, cmttime.LegacyWeightedMedian)
+	}
+	// Only precommits for the block justify it (see VerifyCommit), so Nil
+	// precommits do not set its time.
+	return medianTime(commit, validators, false, cmttime.WeightedMedian)
+}
+
+// medianTimeWithNilVotes is the strict median that also counts Nil precommits.
+// celestia-core v0.43.0 used it from StrictMedianTimeAppVersion, so validation
+// still accepts it for blocks those proposers made.
+func medianTimeWithNilVotes(commit *types.Commit, validators *types.ValidatorSet) (time.Time, error) {
+	return medianTime(commit, validators, true, cmttime.WeightedMedian)
+}
+
+func medianTime(
+	commit *types.Commit,
+	validators *types.ValidatorSet,
+	countNilVotes bool,
+	weightedMedian func([]*cmttime.WeightedTime, int64) time.Time,
+) (time.Time, error) {
 	weightedTimes := make([]*cmttime.WeightedTime, len(commit.Signatures))
 	totalVotingPower := int64(0)
 
 	for i, commitSig := range commit.Signatures {
-		if commitSig.BlockIDFlag == types.BlockIDFlagAbsent {
+		switch commitSig.BlockIDFlag {
+		case types.BlockIDFlagCommit:
+		case types.BlockIDFlagNil:
+			if !countNilVotes {
+				continue
+			}
+		default:
 			continue
 		}
 		_, validator := validators.GetByAddress(commitSig.ValidatorAddress)
@@ -343,10 +372,7 @@ func MedianTime(commit *types.Commit, validators *types.ValidatorSet, appVersion
 		weightedTimes[i] = cmttime.NewWeightedTime(commitSig.Timestamp, validator.VotingPower)
 	}
 
-	if appVersion < StrictMedianTimeAppVersion {
-		return cmttime.LegacyWeightedMedian(weightedTimes, totalVotingPower), nil
-	}
-	return cmttime.WeightedMedian(weightedTimes, totalVotingPower), nil
+	return weightedMedian(weightedTimes, totalVotingPower), nil
 }
 
 //------------------------------------------------------------------------
