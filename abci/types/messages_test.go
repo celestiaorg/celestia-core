@@ -99,6 +99,10 @@ func TestWriteReadMessage2(t *testing.T) {
 					},
 				},
 			},
+			Cosigners: []TxSigner{
+				{Address: []byte("cosigner-1"), Sequence: 3},
+				{Address: []byte("cosigner-2"), Sequence: 7},
+			},
 		},
 		// TODO: add the rest
 	}
