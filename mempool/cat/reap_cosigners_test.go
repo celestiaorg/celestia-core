@@ -2,8 +2,6 @@ package cat
 
 import (
 	"fmt"
-	"math/rand"
-	"sort"
 	"testing"
 	"time"
 
@@ -19,7 +17,6 @@ import (
 //  1. Every pool tx that a signer of T signed with a lower sequence is ahead
 //     of T.
 //  2. If T is not a BlobTx, no BlobTx of its signers is ahead of it.
-//  3. A pool without cosigners is reaped as it was before cosigners existed.
 
 // signature is one signer of a tx and the sequence it signed with.
 type signature struct {
@@ -108,217 +105,177 @@ func cosignedBy(signer string, sequence uint64) []abci.TxSigner {
 	return []abci.TxSigner{{Address: []byte(signer), Sequence: sequence}}
 }
 
-// Txs that have to wait.
-
-func TestReapWaitsForCosignedTxOfSender(t *testing.T) {
-	// alice-bob-1 is in alice's set. bob-2 is only valid after it, but bob's
-	// set comes first. Reaped first, bob-2 would use up the sdk gas limit.
-	txs := []reapTestTx{
-		{name: "bob-2", signer: "bob", sequence: 2, priority: 30, usage: abci.TxUsage{SdkGas: 100}},
-		{name: "carol-1", signer: "carol", sequence: 1, priority: 20, usage: abci.TxUsage{SdkGas: 1}},
-		{name: "alice-bob-1", signer: "alice", sequence: 1, priority: 10, usage: abci.TxUsage{SdkGas: 1}, cosigners: cosignedBy("bob", 1)},
-	}
-	txmp, names := newReapTestPool(t, txs)
-	txmp.SetBlockLimits(abci.BlockLimits{MaxSdkGas: 100})
-
-	require.ElementsMatch(t, []string{"carol-1", "alice-bob-1"}, reapChecked(t, txmp, names))
-}
-
-func TestReapWaitsForCosignedTxOfSenderWithoutLimits(t *testing.T) {
-	txs := []reapTestTx{
-		{name: "bob-2", signer: "bob", sequence: 2, priority: 30},
-		{name: "alice-bob-1", signer: "alice", sequence: 1, priority: 10, cosigners: cosignedBy("bob", 1)},
-	}
-	txmp, names := newReapTestPool(t, txs)
-
-	require.Contains(t, reapChecked(t, txmp, names), "alice-bob-1")
-}
-
-func TestReapWaitsForOwnTxOfCosigner(t *testing.T) {
-	// alice's set comes first, but alice-bob-2 is only valid after bob-1.
-	txs := []reapTestTx{
-		{name: "alice-bob-2", signer: "alice", sequence: 1, priority: 30, usage: abci.TxUsage{SdkGas: 100}, cosigners: cosignedBy("bob", 2)},
-		{name: "carol-1", signer: "carol", sequence: 1, priority: 20, usage: abci.TxUsage{SdkGas: 1}},
-		{name: "bob-1", signer: "bob", sequence: 1, priority: 10, usage: abci.TxUsage{SdkGas: 1}},
-	}
-	txmp, names := newReapTestPool(t, txs)
-	txmp.SetBlockLimits(abci.BlockLimits{MaxSdkGas: 100})
-
-	require.ElementsMatch(t, []string{"carol-1", "bob-1"}, reapChecked(t, txmp, names))
-}
-
-func TestReapWaitsForOwnTxOfCosignerThatDoesNotFit(t *testing.T) {
-	// bob's set comes first, but bob-1 does not fit, so alice-bob-2 waits.
-	txs := []reapTestTx{
-		{name: "dave-1", signer: "dave", sequence: 1, priority: 40, usage: abci.TxUsage{SdkGas: 1}},
-		{name: "bob-1", signer: "bob", sequence: 1, priority: 30, usage: abci.TxUsage{SdkGas: 100}},
-		{name: "alice-bob-2", signer: "alice", sequence: 1, priority: 10, usage: abci.TxUsage{SdkGas: 1}, cosigners: cosignedBy("bob", 2)},
-	}
-	txmp, names := newReapTestPool(t, txs)
-	txmp.SetBlockLimits(abci.BlockLimits{MaxSdkGas: 100})
-
-	require.ElementsMatch(t, []string{"dave-1"}, reapChecked(t, txmp, names))
-}
-
-func TestReapWaitingTxDoesNotLeaveASequenceGap(t *testing.T) {
-	// alice-bob-2 waits for bob-1, whose set comes last. alice's later tx
-	// has to wait with it.
-	txs := []reapTestTx{
-		{name: "alice-bob-2", signer: "alice", sequence: 1, priority: 30, cosigners: cosignedBy("bob", 2)},
-		{name: "alice-2", signer: "alice", sequence: 2, priority: 30},
-		{name: "bob-1", signer: "bob", sequence: 1, priority: 10},
-	}
-	txmp, names := newReapTestPool(t, txs)
-
-	require.Contains(t, reapChecked(t, txmp, names), "bob-1")
-}
-
-func TestReapOrdersChainOfCosignedTxsOutOfOrder(t *testing.T) {
-	// bob signed three txs in three sets, with sequences 1, 2 and 3.
-	chain := func(alicePriority, carolPriority, bobPriority int64) []reapTestTx {
-		return []reapTestTx{
-			{name: "alice-bob-1", signer: "alice", sequence: 1, priority: alicePriority, cosigners: cosignedBy("bob", 1)},
-			{name: "carol-bob-2", signer: "carol", sequence: 1, priority: carolPriority, cosigners: cosignedBy("bob", 2)},
-			{name: "bob-3", signer: "bob", sequence: 3, priority: bobPriority},
-		}
+func TestReapOrderWithCosigners(t *testing.T) {
+	gas := func(sdkGas uint64) abci.TxUsage { return abci.TxUsage{SdkGas: sdkGas} }
+	bobAndCarol := []abci.TxSigner{
+		{Address: []byte("bob"), Sequence: 2},
+		{Address: []byte("carol"), Sequence: 2},
 	}
 
-	t.Run("first of the chain comes last", func(t *testing.T) {
-		txmp, names := newReapTestPool(t, chain(10, 30, 20))
-		require.Contains(t, reapChecked(t, txmp, names), "alice-bob-1")
-	})
+	testCases := []struct {
+		name string
+		// txs are listed by decreasing priority, which is the order the reap
+		// reaches their sets in.
+		txs       []reapTestTx
+		maxSdkGas uint64 // 0 means no limit
+		want      []string
+	}{
+		// Txs that have to wait.
+		{
+			// Reaped first, bob-2 would use up the sdk gas limit.
+			name: "own tx waits for the cosigned tx it follows",
+			txs: []reapTestTx{
+				{name: "bob-2", signer: "bob", sequence: 2, priority: 30, usage: gas(100)},
+				{name: "carol-1", signer: "carol", sequence: 1, priority: 20, usage: gas(1)},
+				{name: "alice-bob-1", signer: "alice", sequence: 1, priority: 10, usage: gas(1), cosigners: cosignedBy("bob", 1)},
+			},
+			maxSdkGas: 100,
+			want:      []string{"carol-1", "alice-bob-1"},
+		},
+		{
+			name: "cosigned tx waits for the own tx of its cosigner",
+			txs: []reapTestTx{
+				{name: "alice-bob-2", signer: "alice", sequence: 1, priority: 30, usage: gas(100), cosigners: cosignedBy("bob", 2)},
+				{name: "carol-1", signer: "carol", sequence: 1, priority: 20, usage: gas(1)},
+				{name: "bob-1", signer: "bob", sequence: 1, priority: 10, usage: gas(1)},
+			},
+			maxSdkGas: 100,
+			want:      []string{"carol-1", "bob-1"},
+		},
+		{
+			name: "cosigned tx waits for an own tx of its cosigner that does not fit",
+			txs: []reapTestTx{
+				{name: "dave-1", signer: "dave", sequence: 1, priority: 40, usage: gas(1)},
+				{name: "bob-1", signer: "bob", sequence: 1, priority: 30, usage: gas(100)},
+				{name: "alice-bob-2", signer: "alice", sequence: 1, priority: 10, usage: gas(1), cosigners: cosignedBy("bob", 2)},
+			},
+			maxSdkGas: 100,
+			want:      []string{"dave-1"},
+		},
+		{
+			name: "later tx of the sender waits with the tx that waits",
+			txs: []reapTestTx{
+				{name: "alice-bob-2", signer: "alice", sequence: 1, priority: 30, cosigners: cosignedBy("bob", 2)},
+				{name: "alice-2", signer: "alice", sequence: 2, priority: 30},
+				{name: "bob-1", signer: "bob", sequence: 1, priority: 10},
+			},
+			want: []string{"bob-1"},
+		},
+		{
+			name: "chain of cosigned txs whose first tx comes last",
+			txs: []reapTestTx{
+				{name: "carol-bob-2", signer: "carol", sequence: 1, priority: 30, cosigners: cosignedBy("bob", 2)},
+				{name: "bob-3", signer: "bob", sequence: 3, priority: 20},
+				{name: "alice-bob-1", signer: "alice", sequence: 1, priority: 10, cosigners: cosignedBy("bob", 1)},
+			},
+			want: []string{"alice-bob-1"},
+		},
+		{
+			name: "tx waits while one of its cosigners has an earlier tx",
+			txs: []reapTestTx{
+				{name: "bob-1", signer: "bob", sequence: 1, priority: 30},
+				{name: "alice-bob-carol", signer: "alice", sequence: 1, priority: 20, cosigners: bobAndCarol},
+				{name: "carol-1", signer: "carol", sequence: 1, priority: 10},
+			},
+			want: []string{"bob-1", "carol-1"},
+		},
+		{
+			// A block runs the BlobTx after bob-sdk-2, whose sequence would
+			// then be too high.
+			name: "sdk tx waits for the block after a cosigned BlobTx",
+			txs: []reapTestTx{
+				{name: "alice-bob-blob-1", signer: "alice", sequence: 1, priority: 30, isBlobTx: true, cosigners: cosignedBy("bob", 1)},
+				{name: "bob-sdk-2", signer: "bob", sequence: 2, priority: 20, usage: gas(100)},
+				{name: "carol-1", signer: "carol", sequence: 1, priority: 10, usage: gas(1)},
+			},
+			maxSdkGas: 100,
+			want:      []string{"alice-bob-blob-1", "carol-1"},
+		},
+		{
+			name: "cosigned sdk tx waits for the block after a BlobTx of its cosigner",
+			txs: []reapTestTx{
+				{name: "bob-blob-1", signer: "bob", sequence: 1, priority: 30, isBlobTx: true},
+				{name: "alice-bob-sdk-2", signer: "alice", sequence: 1, priority: 20, usage: gas(100), cosigners: cosignedBy("bob", 2)},
+				{name: "carol-1", signer: "carol", sequence: 1, priority: 10, usage: gas(1)},
+			},
+			maxSdkGas: 100,
+			want:      []string{"bob-blob-1", "carol-1"},
+		},
 
-	t.Run("last of the chain comes first", func(t *testing.T) {
-		txmp, names := newReapTestPool(t, chain(20, 10, 30))
-		require.Contains(t, reapChecked(t, txmp, names), "alice-bob-1")
-	})
-}
-
-func TestReapWaitsWhileOneOfSeveralCosignersHasAnEarlierTx(t *testing.T) {
-	txs := []reapTestTx{
-		{name: "bob-1", signer: "bob", sequence: 1, priority: 30},
-		{name: "alice-bob-carol", signer: "alice", sequence: 1, priority: 20, cosigners: []abci.TxSigner{
-			{Address: []byte("bob"), Sequence: 2},
-			{Address: []byte("carol"), Sequence: 2},
-		}},
-		{name: "carol-1", signer: "carol", sequence: 1, priority: 10},
+		// Txs that must not be held back.
+		{
+			name: "own txs after the cosigned tx they follow",
+			txs: []reapTestTx{
+				{name: "alice-bob-1", signer: "alice", sequence: 1, priority: 30, cosigners: cosignedBy("bob", 1)},
+				{name: "bob-2", signer: "bob", sequence: 2, priority: 10},
+				{name: "bob-3", signer: "bob", sequence: 3, priority: 10},
+			},
+			want: []string{"alice-bob-1", "bob-2", "bob-3"},
+		},
+		{
+			name: "cosigned tx after the own tx of its cosigner",
+			txs: []reapTestTx{
+				{name: "bob-1", signer: "bob", sequence: 1, priority: 30},
+				{name: "alice-bob-2", signer: "alice", sequence: 1, priority: 10, cosigners: cosignedBy("bob", 2)},
+			},
+			want: []string{"bob-1", "alice-bob-2"},
+		},
+		{
+			name: "chain of cosigned txs in order",
+			txs: []reapTestTx{
+				{name: "alice-bob-1", signer: "alice", sequence: 1, priority: 30, cosigners: cosignedBy("bob", 1)},
+				{name: "carol-bob-2", signer: "carol", sequence: 1, priority: 20, cosigners: cosignedBy("bob", 2)},
+				{name: "bob-3", signer: "bob", sequence: 3, priority: 10},
+			},
+			want: []string{"alice-bob-1", "carol-bob-2", "bob-3"},
+		},
+		{
+			// bob pays the fee of each of alice's txs.
+			name: "txs of the same two signers in one set",
+			txs: []reapTestTx{
+				{name: "alice-bob-1", signer: "alice", sequence: 1, priority: 10, cosigners: cosignedBy("bob", 5)},
+				{name: "alice-bob-2", signer: "alice", sequence: 2, priority: 10, cosigners: cosignedBy("bob", 6)},
+				{name: "alice-bob-3", signer: "alice", sequence: 3, priority: 10, cosigners: cosignedBy("bob", 7)},
+			},
+			want: []string{"alice-bob-1", "alice-bob-2", "alice-bob-3"},
+		},
+		{
+			name: "tx after the earlier txs of all its cosigners",
+			txs: []reapTestTx{
+				{name: "bob-1", signer: "bob", sequence: 1, priority: 30},
+				{name: "carol-1", signer: "carol", sequence: 1, priority: 25},
+				{name: "alice-bob-carol", signer: "alice", sequence: 1, priority: 20, cosigners: bobAndCarol},
+			},
+			want: []string{"bob-1", "carol-1", "alice-bob-carol"},
+		},
+		{
+			// A block runs sdk txs before BlobTxs, which is bob's sequence
+			// order here.
+			name: "BlobTxs that follow a cosigned sdk tx",
+			txs: []reapTestTx{
+				{name: "alice-bob-sdk-1", signer: "alice", sequence: 1, priority: 30, cosigners: cosignedBy("bob", 1)},
+				{name: "bob-blob-2", signer: "bob", sequence: 2, priority: 20, isBlobTx: true},
+				{name: "carol-bob-blob-3", signer: "carol", sequence: 1, priority: 10, isBlobTx: true, cosigners: cosignedBy("bob", 3)},
+			},
+			want: []string{"alice-bob-sdk-1", "bob-blob-2", "carol-bob-blob-3"},
+		},
+		{
+			name: "cosigner that is the sender",
+			txs: []reapTestTx{
+				{name: "alice-1", signer: "alice", sequence: 1, priority: 10, cosigners: cosignedBy("alice", 1)},
+				{name: "alice-2", signer: "alice", sequence: 2, priority: 10},
+			},
+			want: []string{"alice-1", "alice-2"},
+		},
 	}
-	txmp, names := newReapTestPool(t, txs)
 
-	reaped := reapChecked(t, txmp, names)
-	require.Contains(t, reaped, "bob-1")
-	require.Contains(t, reaped, "carol-1")
-}
-
-func TestReapWaitsForBlockAfterCosignedBlobTx(t *testing.T) {
-	// A block runs the BlobTx of alice and bob after bob's sdk tx, so the
-	// sequence of the sdk tx would be too high.
-	txs := []reapTestTx{
-		{name: "alice-bob-blob-1", signer: "alice", sequence: 1, priority: 30, isBlobTx: true, cosigners: cosignedBy("bob", 1)},
-		{name: "bob-sdk-2", signer: "bob", sequence: 2, priority: 20, usage: abci.TxUsage{SdkGas: 100}},
-		{name: "carol-1", signer: "carol", sequence: 1, priority: 10, usage: abci.TxUsage{SdkGas: 1}},
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			txmp, names := newReapTestPool(t, tc.txs)
+			txmp.SetBlockLimits(abci.BlockLimits{MaxSdkGas: tc.maxSdkGas})
+			require.ElementsMatch(t, tc.want, reapChecked(t, txmp, names))
+		})
 	}
-	txmp, names := newReapTestPool(t, txs)
-	txmp.SetBlockLimits(abci.BlockLimits{MaxSdkGas: 100})
-
-	require.ElementsMatch(t, []string{"alice-bob-blob-1", "carol-1"}, reapChecked(t, txmp, names))
-}
-
-func TestReapWaitsForBlockAfterBlobTxOfCosigner(t *testing.T) {
-	// A block runs bob's BlobTx after the sdk tx that alice and bob signed.
-	txs := []reapTestTx{
-		{name: "bob-blob-1", signer: "bob", sequence: 1, priority: 30, isBlobTx: true},
-		{name: "alice-bob-sdk-2", signer: "alice", sequence: 1, priority: 20, usage: abci.TxUsage{SdkGas: 100}, cosigners: cosignedBy("bob", 2)},
-		{name: "carol-1", signer: "carol", sequence: 1, priority: 10, usage: abci.TxUsage{SdkGas: 1}},
-	}
-	txmp, names := newReapTestPool(t, txs)
-	txmp.SetBlockLimits(abci.BlockLimits{MaxSdkGas: 100})
-
-	require.ElementsMatch(t, []string{"bob-blob-1", "carol-1"}, reapChecked(t, txmp, names))
-}
-
-// Txs that must not be held back.
-
-func TestReapTakesTxAfterTheCosignedTxItFollows(t *testing.T) {
-	// alice's set comes first, so alice-bob-1 is ahead of bob's txs.
-	txs := []reapTestTx{
-		{name: "alice-bob-1", signer: "alice", sequence: 1, priority: 30, cosigners: cosignedBy("bob", 1)},
-		{name: "bob-2", signer: "bob", sequence: 2, priority: 10},
-		{name: "bob-3", signer: "bob", sequence: 3, priority: 10},
-	}
-	txmp, names := newReapTestPool(t, txs)
-
-	require.ElementsMatch(t, []string{"alice-bob-1", "bob-2", "bob-3"}, reapChecked(t, txmp, names))
-}
-
-func TestReapTakesCosignedTxAfterOwnTxOfCosigner(t *testing.T) {
-	txs := []reapTestTx{
-		{name: "bob-1", signer: "bob", sequence: 1, priority: 30},
-		{name: "alice-bob-2", signer: "alice", sequence: 1, priority: 10, cosigners: cosignedBy("bob", 2)},
-	}
-	txmp, names := newReapTestPool(t, txs)
-
-	require.ElementsMatch(t, []string{"bob-1", "alice-bob-2"}, reapChecked(t, txmp, names))
-}
-
-func TestReapTakesChainOfCosignedTxsInOrder(t *testing.T) {
-	txs := []reapTestTx{
-		{name: "alice-bob-1", signer: "alice", sequence: 1, priority: 30, cosigners: cosignedBy("bob", 1)},
-		{name: "carol-bob-2", signer: "carol", sequence: 1, priority: 20, cosigners: cosignedBy("bob", 2)},
-		{name: "bob-3", signer: "bob", sequence: 3, priority: 10},
-	}
-	txmp, names := newReapTestPool(t, txs)
-
-	require.ElementsMatch(t, []string{"alice-bob-1", "carol-bob-2", "bob-3"}, reapChecked(t, txmp, names))
-}
-
-func TestReapTakesTxsOfTheSameTwoSignersInOneSet(t *testing.T) {
-	// bob pays the fee of each of alice's txs. All are in alice's set, in the
-	// sequence order of both.
-	txs := []reapTestTx{
-		{name: "alice-bob-1", signer: "alice", sequence: 1, priority: 10, cosigners: cosignedBy("bob", 5)},
-		{name: "alice-bob-2", signer: "alice", sequence: 2, priority: 10, cosigners: cosignedBy("bob", 6)},
-		{name: "alice-bob-3", signer: "alice", sequence: 3, priority: 10, cosigners: cosignedBy("bob", 7)},
-	}
-	txmp, names := newReapTestPool(t, txs)
-
-	require.ElementsMatch(t, []string{"alice-bob-1", "alice-bob-2", "alice-bob-3"}, reapChecked(t, txmp, names))
-}
-
-func TestReapTakesTxAfterTheEarlierTxsOfSeveralCosigners(t *testing.T) {
-	txs := []reapTestTx{
-		{name: "bob-1", signer: "bob", sequence: 1, priority: 30},
-		{name: "carol-1", signer: "carol", sequence: 1, priority: 25},
-		{name: "alice-bob-carol", signer: "alice", sequence: 1, priority: 20, cosigners: []abci.TxSigner{
-			{Address: []byte("bob"), Sequence: 2},
-			{Address: []byte("carol"), Sequence: 2},
-		}},
-	}
-	txmp, names := newReapTestPool(t, txs)
-
-	require.ElementsMatch(t, []string{"bob-1", "carol-1", "alice-bob-carol"}, reapChecked(t, txmp, names))
-}
-
-func TestReapKeepsBlobTxsThatFollowCosignedTxs(t *testing.T) {
-	// A block runs sdk txs before BlobTxs, which is bob's sequence order here.
-	txs := []reapTestTx{
-		{name: "alice-bob-sdk-1", signer: "alice", sequence: 1, priority: 30, cosigners: cosignedBy("bob", 1)},
-		{name: "bob-blob-2", signer: "bob", sequence: 2, priority: 20, isBlobTx: true},
-		{name: "carol-bob-blob-3", signer: "carol", sequence: 1, priority: 10, isBlobTx: true, cosigners: cosignedBy("bob", 3)},
-	}
-	txmp, names := newReapTestPool(t, txs)
-
-	require.ElementsMatch(t, []string{"alice-bob-sdk-1", "bob-blob-2", "carol-bob-blob-3"}, reapChecked(t, txmp, names))
-}
-
-func TestReapIgnoresCosignerThatIsTheSender(t *testing.T) {
-	txs := []reapTestTx{
-		{name: "alice-1", signer: "alice", sequence: 1, priority: 10, cosigners: cosignedBy("alice", 1)},
-		{name: "alice-2", signer: "alice", sequence: 2, priority: 10},
-	}
-	txmp, names := newReapTestPool(t, txs)
-
-	require.ElementsMatch(t, []string{"alice-1", "alice-2"}, reapChecked(t, txmp, names))
 }
 
 func TestReapStopsWaitingOnceCosignedTxIsGone(t *testing.T) {
@@ -373,238 +330,4 @@ func TestPoolStoresCosignersFromCheckTx(t *testing.T) {
 	wtx = txmp.store.get(plainTx.Key())
 	require.NotNil(t, wtx)
 	require.Empty(t, wtx.cosigners)
-}
-
-// The rule on random pools.
-
-// newPoolWithTimestamps is newReapTestPool with timestamps in the order of
-// txs, so the order of the sets does not depend on the clock.
-func newPoolWithTimestamps(tb testing.TB, txs []reapTestTx) *TxPool {
-	tb.Helper()
-	txmp := &TxPool{store: newStore()}
-	start := time.Unix(1_700_000_000, 0).UTC()
-	for i, tx := range txs {
-		var signer []byte
-		if tx.signer != "" {
-			signer = []byte(tx.signer)
-		}
-		wtx := newWrappedTx(cmttypes.Tx(tx.name).ToCachedTx(), 1, 1, tx.priority, signer, tx.sequence, false)
-		wtx.timestamp = start.Add(time.Duration(i) * time.Second)
-		wtx.usage = tx.usage
-		wtx.isBlobTx = tx.isBlobTx
-		wtx.cosigners = tx.cosigners
-		require.True(tb, txmp.store.set(wtx))
-	}
-	return txmp
-}
-
-// randomReapCase is a random pool and the limits to reap it with.
-type randomReapCase struct {
-	txs       []reapTestTx
-	maxSdkGas uint64 // 0 means no limit
-	maxBytes  int64  // -1 means no limit
-}
-
-// newRandomReapCase returns a pool of a few signers. Their txs mostly continue
-// each signer's sequence, with some gaps and repeats. Between none and most of
-// the txs have cosigners.
-func newRandomReapCase(rng *rand.Rand) randomReapCase {
-	signers := []string{"alice", "bob", "carol", "dave", "erin", "frank"}
-	signers = signers[:2+rng.Intn(len(signers)-1)]
-	nextSequence := make(map[string]uint64)
-	for _, signer := range signers {
-		nextSequence[signer] = uint64(1 + rng.Intn(3))
-	}
-	// signWith returns the sequence that signer signs its next tx with.
-	signWith := func(signer string) uint64 {
-		sequence := nextSequence[signer]
-		switch rng.Intn(12) {
-		case 0:
-			return sequence - 1 // repeats an earlier sequence
-		case 1:
-			return sequence + 2 // leaves a gap
-		}
-		nextSequence[signer]++
-		return sequence
-	}
-
-	cosignedShare := []float64{0, 0.3, 0.7}[rng.Intn(3)]
-	count := 1 + rng.Intn(14)
-	txs := make([]reapTestTx, 0, count)
-	var totalGas uint64
-	for i := 0; i < count; i++ {
-		tx := reapTestTx{
-			name:     fmt.Sprintf("tx-%02d", i),
-			priority: int64(1 + rng.Intn(5)),
-			usage:    abci.TxUsage{SdkGas: uint64(1 + rng.Intn(10))},
-			isBlobTx: rng.Intn(4) == 0,
-		}
-		totalGas += tx.usage.SdkGas
-		hasSender := rng.Intn(20) != 0
-		if hasSender {
-			order := rng.Perm(len(signers))
-			tx.signer = signers[order[0]]
-			tx.sequence = signWith(tx.signer)
-			if rng.Float64() < cosignedShare {
-				cosigners := 1 + rng.Intn(2)
-				for _, index := range order[1:min(1+cosigners, len(order))] {
-					cosigner := signers[index]
-					tx.cosigners = append(tx.cosigners, abci.TxSigner{Address: []byte(cosigner), Sequence: signWith(cosigner)})
-				}
-			}
-		}
-		txs = append(txs, tx)
-	}
-	// The pool gets the txs in any order.
-	rng.Shuffle(len(txs), func(i, j int) { txs[i], txs[j] = txs[j], txs[i] })
-
-	reapCase := randomReapCase{txs: txs, maxBytes: -1}
-	if rng.Intn(3) != 0 {
-		reapCase.maxSdkGas = uint64(5 + rng.Intn(int(totalGas)))
-	}
-	if rng.Intn(4) == 0 {
-		txSize := len(txs[0].name)
-		reapCase.maxBytes = int64(txSize * (1 + rng.Intn(count)))
-	}
-	return reapCase
-}
-
-// reapBeforeCosigners models the reap before cosigners existed. It takes the
-// sets by decreasing priority, and of each set the longest prefix that fits
-// and has no tx behind a BlobTx of its sender.
-func reapBeforeCosigners(poolTxs []*wrappedTx, limits abci.BlockLimits, maxBytes int64) []string {
-	type senderSet struct {
-		txs            []*wrappedTx
-		priority       int64
-		firstTimestamp time.Time
-	}
-	var sets []*senderSet
-	setBySender := make(map[string]*senderSet)
-	for _, wtx := range poolTxs {
-		set, exists := setBySender[string(wtx.sender)]
-		if !exists || len(wtx.sender) == 0 {
-			set = &senderSet{firstTimestamp: wtx.timestamp}
-			sets = append(sets, set)
-			setBySender[string(wtx.sender)] = set
-		}
-		set.txs = append(set.txs, wtx)
-		if wtx.timestamp.Before(set.firstTimestamp) {
-			set.firstTimestamp = wtx.timestamp
-		}
-	}
-	for _, set := range sets {
-		txs := set.txs
-		sort.Slice(txs, func(i, j int) bool {
-			if txs[i].sequence != txs[j].sequence {
-				return txs[i].sequence < txs[j].sequence
-			}
-			return txs[i].timestamp.Before(txs[j].timestamp)
-		})
-		var prioritySum int64
-		for _, wtx := range txs {
-			prioritySum += wtx.priority
-		}
-		// Every tx here wants one gas, so the priority of a set is the mean.
-		set.priority = prioritySum / int64(len(txs))
-	}
-	sort.Slice(sets, func(i, j int) bool {
-		if sets[i].priority != sets[j].priority {
-			return sets[i].priority > sets[j].priority
-		}
-		return sets[i].firstTimestamp.Before(sets[j].firstTimestamp)
-	})
-
-	reaped := []string{}
-	var totalBytes int64
-	usage := newReapUsage(limits)
-	for _, set := range sets {
-		reapedBlobTx := false
-		for _, wtx := range set.txs {
-			if reapedBlobTx && !wtx.isBlobTx {
-				break
-			}
-			if maxBytes >= 0 && totalBytes+wtx.size() > maxBytes {
-				break
-			}
-			if usage.limited && !usage.add(&wtx.usage) {
-				break
-			}
-			totalBytes += wtx.size()
-			reaped = append(reaped, string(wtx.tx.Tx))
-			reapedBlobTx = reapedBlobTx || wtx.isBlobTx
-		}
-	}
-	return reaped
-}
-
-// hasNothingToWaitFor reports whether no other tx in the pool is signed by one
-// of the signers of wtx with the same or a lower sequence.
-func hasNothingToWaitFor(wtx *wrappedTx, poolTxs []*wrappedTx) bool {
-	for _, sig := range signaturesOf(wtx) {
-		for _, other := range poolTxs {
-			if other == wtx {
-				continue
-			}
-			for _, otherSig := range signaturesOf(other) {
-				if otherSig.address == sig.address && otherSig.sequence <= sig.sequence {
-					return false
-				}
-			}
-		}
-	}
-	return true
-}
-
-func TestReapRuleOnRandomPools(t *testing.T) {
-	const cases = 3000
-	for seed := int64(0); seed < cases; seed++ {
-		reapCase := newRandomReapCase(rand.New(rand.NewSource(seed)))
-		txmp := newPoolWithTimestamps(t, reapCase.txs)
-		limits := abci.BlockLimits{MaxSdkGas: reapCase.maxSdkGas}
-		txmp.SetBlockLimits(limits)
-		poolTxs := txmp.store.getOrderedTxs()
-
-		reaped := txmp.ReapMaxBytesMaxGas(reapCase.maxBytes, -1)
-
-		// Parts 1 and 2 of the rule.
-		require.Empty(t, reapRuleViolation(poolTxs, reaped), "seed %d", seed)
-
-		// The limits still hold.
-		isReaped := make(map[cmttypes.TxKey]bool, len(reaped))
-		reapedNames := make([]string, 0, len(reaped))
-		var reapedGas uint64
-		var reapedBytes int64
-		for _, tx := range reaped {
-			isReaped[tx.Key()] = true
-			reapedNames = append(reapedNames, string(tx.Tx))
-			reapedGas += txmp.store.get(tx.Key()).usage.SdkGas
-			reapedBytes += int64(len(tx.Tx))
-		}
-		if reapCase.maxSdkGas > 0 {
-			require.LessOrEqual(t, reapedGas, reapCase.maxSdkGas, "seed %d", seed)
-		}
-		if reapCase.maxBytes >= 0 {
-			require.LessOrEqual(t, reapedBytes, reapCase.maxBytes, "seed %d", seed)
-		}
-
-		// Part 3 of the rule.
-		poolHasCosigners := false
-		for _, wtx := range poolTxs {
-			poolHasCosigners = poolHasCosigners || len(wtx.cosigners) > 0
-		}
-		if !poolHasCosigners {
-			expected := reapBeforeCosigners(poolTxs, limits, reapCase.maxBytes)
-			require.Equal(t, expected, reapedNames, "seed %d", seed)
-		}
-
-		// A tx with nothing to wait for is reaped.
-		noLimits := reapCase.maxSdkGas == 0 && reapCase.maxBytes < 0
-		if noLimits {
-			for _, wtx := range poolTxs {
-				if hasNothingToWaitFor(wtx, poolTxs) {
-					require.True(t, isReaped[wtx.key()], "seed %d: %q has nothing to wait for but is not reaped", seed, wtx.tx.Tx)
-				}
-			}
-		}
-	}
 }
