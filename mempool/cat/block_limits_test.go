@@ -10,10 +10,10 @@ import (
 	squaretx "github.com/celestiaorg/go-square/v4/tx"
 	"github.com/stretchr/testify/require"
 
-	db "github.com/cometbft/cometbft-db"
+	dbm "github.com/cometbft/cometbft-db"
 	"github.com/cometbft/cometbft/abci/example/kvstore"
 	abci "github.com/cometbft/cometbft/abci/types"
-	"github.com/cometbft/cometbft/config"
+	cmtcfg "github.com/cometbft/cometbft/config"
 	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/mempool"
 	"github.com/cometbft/cometbft/proxy"
@@ -224,11 +224,11 @@ func TestReapKeepsBlobTxsThatFollowOtherTxs(t *testing.T) {
 
 func TestPoolRecordsWhetherTxIsBlobTx(t *testing.T) {
 	// The plain kvstore app accepts a BlobTx, unlike the app that setup uses.
-	app := kvstore.NewApplication(db.NewMemDB())
+	app := kvstore.NewApplication(dbm.NewMemDB())
 	appConnMem, err := proxy.NewLocalClientCreator(app).NewABCIClient()
 	require.NoError(t, err)
 	require.NoError(t, appConnMem.Start())
-	cfg := config.TestMempoolConfig()
+	cfg := cmtcfg.TestMempoolConfig()
 	t.Cleanup(func() {
 		os.RemoveAll(cfg.RootDir)
 		require.NoError(t, appConnMem.Stop())
