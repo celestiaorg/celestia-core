@@ -93,6 +93,12 @@ func makePeers(numPeers int, minHeight, maxHeight int64) testPeers {
 	for i := 0; i < numPeers; i++ {
 		peerID := p2p.ID(cmtrand.Str(12))
 		height := minHeight + cmtrand.Int63n(maxHeight-minHeight)
+		if i == 0 {
+			// The pool only counts peers whose base is at or below its height
+			// toward maxPeerHeight. Let the first peer serve the whole range so
+			// the pool can always request the next block and does not stall.
+			height = maxHeight - 1
+		}
 		base := minHeight + int64(i)
 		if base > height {
 			base = height
@@ -1050,6 +1056,100 @@ func TestAddBlockDuplicateKeepsPoolNumPending(t *testing.T) {
 
 	_, numPending, _ := pool.GetStatus()
 	assert.EqualValues(t, 0, numPending)
+}
+
+func TestRetryTimeoutFromRequestLatency(t *testing.T) {
+	const mebibyte = 1024 * 1024
+	cases := []struct {
+		name      string
+		blockSize int
+		samples   []latencySample
+		exp       time.Duration
+	}{
+		{"no samples: size-based", 32 * mebibyte, nil, 60 * time.Second},
+		{"twice the slowest request", 32 * mebibyte, []latencySample{{time.Second, 32 * mebibyte}, {3 * time.Second, 30 * mebibyte}}, 6 * time.Second},
+		{"floor", 32 * mebibyte, []latencySample{{100 * time.Millisecond, 32 * mebibyte}}, 5 * time.Second},
+		{"capped at size-based", 32 * mebibyte, []latencySample{{40 * time.Second, 32 * mebibyte}}, 60 * time.Second},
+		{"small blocks ignored", 32 * mebibyte, []latencySample{{100 * time.Millisecond, 1024}}, 60 * time.Second},
+		{"small chain capped", mebibyte, []latencySample{{10 * time.Second, mebibyte}}, 7 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := BlockPool{lastReceivedBlocks: newBlockStats(1)}
+			pool.lastReceivedBlocks.Add(tc.blockSize)
+			for _, s := range tc.samples {
+				pool.requestLatencies.add(s.latency, s.size)
+			}
+			pool.recalculateParams()
+			assert.Equal(t, tc.exp, pool.retryTimeout)
+		})
+	}
+}
+
+func TestLatencyStatsKeepsLatestSamples(t *testing.T) {
+	var s latencyStats
+	s.add(time.Hour, 1)
+	for i := 0; i < blockSizeBufferCapacity; i++ {
+		s.add(time.Second, 1)
+	}
+	assert.Equal(t, time.Second, s.max(1), "the oldest sample should be evicted")
+	assert.Zero(t, s.max(2))
+}
+
+func TestGetRetryTimeoutBacksOff(t *testing.T) {
+	pool := BlockPool{retryTimeout: 5 * time.Second, retryTimeoutCap: 60 * time.Second}
+	for retries, exp := range []time.Duration{5, 10, 20, 40, 60, 60} {
+		assert.Equal(t, exp*time.Second, pool.getRetryTimeout(retries), "retries=%d", retries)
+	}
+}
+
+// TestLateAnswerIsTimed checks that a peer whose request was moved to another
+// peer is timed from its own request when it answers late, even after the
+// height was applied, and only once.
+func TestLateAnswerIsTimed(t *testing.T) {
+	pool := NewBlockPool(1, make(chan BlockRequest, 10), make(chan peerError, 10))
+	pool.SetLogger(log.TestingLogger())
+	pool.SetPeerRange("A", 1, 10)
+	pool.SetPeerRange("B", 1, 10)
+
+	assignRequest(t, pool, 1, "A")
+	pool.mtx.Lock()
+	pool.peers["A"].sentAt[1] = time.Now().Add(-8 * time.Second)
+	pool.abandonPeerRequest("A", 1) // the retry moves the request to B
+	pool.mtx.Unlock()
+	assignRequest(t, pool, 1, "B")
+
+	block, extCommit := testBlock(1)
+	require.NoError(t, pool.AddBlock("B", block, extCommit, 100))
+	pool.PopRequest()
+	// A answers after height 1 was applied.
+	require.Error(t, pool.AddBlock("A", block, extCommit, 100))
+	require.Error(t, pool.AddBlock("A", block, extCommit, 100)) // a resend adds no sample
+
+	pool.mtx.Lock()
+	defer pool.mtx.Unlock()
+	require.Len(t, pool.requestLatencies.samples, 2)
+	assert.GreaterOrEqual(t, pool.requestLatencies.max(100), 8*time.Second)
+	assert.Empty(t, pool.peers["A"].sentAt)
+}
+
+// TestSentAtForgetsOldRequests checks that requests a silent peer never
+// answers do not accumulate.
+func TestSentAtForgetsOldRequests(t *testing.T) {
+	pool := NewBlockPool(1, make(chan BlockRequest, 10), make(chan peerError, 10))
+	pool.SetLogger(log.TestingLogger())
+	pool.SetPeerRange("A", 1, 1000)
+
+	pool.mtx.Lock()
+	defer pool.mtx.Unlock()
+	peer := pool.peers["A"]
+	peer.incrPending(1)
+	peer.incrPending(2)
+	pool.height = 2 + defaultMaxRequesters
+	peer.incrPending(pool.height)
+	assert.NotContains(t, peer.sentAt, int64(1))
+	assert.Contains(t, peer.sentAt, int64(2))
+	assert.Contains(t, peer.sentAt, pool.height)
 }
 
 // A request re-sent to another peer is still answered by the first peer's
