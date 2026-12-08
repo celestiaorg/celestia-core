@@ -93,6 +93,12 @@ func makePeers(numPeers int, minHeight, maxHeight int64) testPeers {
 	for i := 0; i < numPeers; i++ {
 		peerID := p2p.ID(cmtrand.Str(12))
 		height := minHeight + cmtrand.Int63n(maxHeight-minHeight)
+		if i == 0 {
+			// The pool only counts peers whose base is at or below its height
+			// toward maxPeerHeight. Let the first peer serve the whole range so
+			// the pool can always request the next block and does not stall.
+			height = maxHeight - 1
+		}
 		base := minHeight + int64(i)
 		if base > height {
 			base = height
