@@ -202,8 +202,10 @@ func (blockProp *Reactor) AddCommitment(height int64, round int32, psh *types.Pa
 
 // serveCommitted fills incomplete entries of the committed block from the store and
 // answers the wants parked on them: a node that committed from its locked block never
-// receives those parts, so nothing else would.
+// receives those parts, so nothing else would. Start it with goServeCommitted,
+// which counts it in storeReads.
 func (blockProp *Reactor) serveCommitted(height int64) {
+	defer blockProp.storeReads.Done()
 	meta := blockProp.store.LoadBlockMeta(height)
 	if meta == nil {
 		return
