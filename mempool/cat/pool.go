@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -687,6 +688,18 @@ func (txmp *TxPool) addNewTransaction(wtx *wrappedTx) error {
 		// sequence gap the new tx could not fill.
 		victimSets, victimBytes := txmp.store.getTxSetsBelowPriority(newAggPriority, string(wtx.sender))
 
+		// With cosigners, a signer's txs are spread over several sets.
+		// See evict_order.go.
+		var cosignedTxs map[string][]*wrappedTx
+		hasCosigners := len(wtx.cosigners) > 0 || txmp.store.hasMultiSignerTxs()
+		if hasCosigners {
+			cosignedTxs = txmp.store.cosignedTxsBySigner()
+			// Never evict from a set that holds a tx the new tx needs
+			// first: that would leave the new tx with a sequence gap.
+			neededFirst := txmp.store.earlierTxs(wtx, cosignedTxs)
+			victimSets, victimBytes = withoutSetsHolding(victimSets, neededFirst)
+		}
+
 		victimTxs := 0
 		for _, set := range victimSets {
 			victimTxs += len(set.txs)
@@ -739,10 +752,28 @@ func (txmp *TxPool) addNewTransaction(wtx *wrappedTx) error {
 		}
 		for _, set := range victimSets {
 			// Iterate in reverse order removing the higher sequence numbers first
-			for i := len(set.txs) - 1; i >= 0 && needsRoom(); i-- {
-				tx := set.txs[i]
+			setTxs := set.txs
+			if hasCosigners {
+				// Evicting the later txs below can take txs out of this set.
+				setTxs = slices.Clone(set.txs)
+			}
+			for i := len(setTxs) - 1; i >= 0 && needsRoom(); i-- {
+				tx := setTxs[i]
+				if !txmp.store.has(tx.key()) {
+					// Evicted as a later tx of another evicted tx.
+					continue
+				}
 				txmp.evictTx(tx)
 				availableBytes += tx.size()
+				if !hasCosigners {
+					continue
+				}
+				// The later txs of its signers in other sets cannot run
+				// without it, so they go too.
+				for _, laterTx := range txmp.store.laterTxs(tx, cosignedTxs) {
+					txmp.evictTx(laterTx)
+					availableBytes += laterTx.size()
+				}
 			}
 			if !needsRoom() {
 				break
