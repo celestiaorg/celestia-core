@@ -12,6 +12,9 @@ pull_request_rules:
           - main
   - name: backport patches to v0.43.x
     conditions:
+      # Only PRs merged into main: a stacked PR that merges into its parent
+      # branch must not be backported before the stack reaches main.
+      - base=main
       - label=backport-to-v0.43.x
     actions:
       backport:
