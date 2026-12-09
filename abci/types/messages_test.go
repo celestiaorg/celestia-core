@@ -6,8 +6,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cosmos/gogoproto/jsonpb"
 	"github.com/cosmos/gogoproto/proto"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 )
@@ -37,6 +39,69 @@ func TestMarshalJSON(t *testing.T) {
 	err = json.Unmarshal(b, &r2)
 	assert.Nil(t, err)
 	assert.Equal(t, r1, r2)
+}
+
+// A client released before ResponseCheckTx had the usage field decodes it
+// strictly, so the field must not appear in the JSON.
+func TestResponseCheckTxJSONOmitsUsage(t *testing.T) {
+	response := ResponseCheckTx{
+		Code:      0,
+		GasWanted: 200000,
+		GasUsed:   48840,
+		Events:    []Event{},
+		Priority:  5,
+		Sequence:  1,
+		Usage:     TxUsage{SdkGas: 48840, SdkMessages: 1},
+	}
+
+	encoded, err := json.Marshal(&response)
+	require.NoError(t, err)
+
+	fields := make(map[string]json.RawMessage)
+	require.NoError(t, json.Unmarshal(encoded, &fields))
+	require.NotContains(t, fields, "usage")
+
+	// every field an older client knows is still there
+	knownFields := []string{
+		"code", "data", "log", "info", "gas_wanted", "gas_used", "events",
+		"codespace", "address", "priority", "sequence",
+	}
+	for _, name := range knownFields {
+		require.Contains(t, fields, name)
+	}
+	require.Len(t, fields, len(knownFields))
+
+	// a decoder that rejects unknown fields, like the one older clients use
+	strictUnmarshaller := jsonpb.Unmarshaler{AllowUnknownFields: false}
+	var decoded ResponseCheckTx
+	require.NoError(t, strictUnmarshaller.Unmarshal(bytes.NewReader(encoded), &decoded))
+
+	expected := response
+	expected.Usage = TxUsage{}
+	require.Equal(t, expected, decoded)
+}
+
+// A response from a newer node can carry fields this client does not know.
+func TestResponseJSONAllowsUnknownFields(t *testing.T) {
+	withUnknownField := []byte(`{"code":7,"field_added_later":{"value":"1"}}`)
+
+	var checkTx ResponseCheckTx
+	require.NoError(t, json.Unmarshal(withUnknownField, &checkTx))
+	require.Equal(t, uint32(7), checkTx.Code)
+
+	var execTx ExecTxResult
+	require.NoError(t, json.Unmarshal(withUnknownField, &execTx))
+	require.Equal(t, uint32(7), execTx.Code)
+
+	var query ResponseQuery
+	require.NoError(t, json.Unmarshal(withUnknownField, &query))
+	require.Equal(t, uint32(7), query.Code)
+
+	// a response that does carry usage still decodes
+	withUsage := []byte(`{"code":0,"usage":{"sdkGas":"48840","sdkMessages":"1"}}`)
+	var checkTxWithUsage ResponseCheckTx
+	require.NoError(t, json.Unmarshal(withUsage, &checkTxWithUsage))
+	require.Equal(t, TxUsage{SdkGas: 48840, SdkMessages: 1}, checkTxWithUsage.Usage)
 }
 
 func TestWriteReadMessageSimple(t *testing.T) {
