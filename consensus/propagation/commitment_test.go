@@ -720,12 +720,7 @@ func TestHandleCompactBlockForwarding(t *testing.T) {
 			tt.setup(n1, cb)
 			n1.handleCompactBlock(cb, n2.self, false)
 
-			// n3 caches compact blocks it rejects, so this
-			// also catches a forwarded block that fails its validation.
-			received := func() bool {
-				return hasProposalFn(n3)() ||
-					n3.getPeer(n1.self).GetUnverifiedProposal(1) != nil
-			}
+			received := receivedCompactBlockFn(n3, n1)
 			if tt.forwarded {
 				require.Eventually(t, received, 5*time.Second, 10*time.Millisecond)
 			} else {
@@ -733,6 +728,32 @@ func TestHandleCompactBlockForwarding(t *testing.T) {
 			}
 		})
 	}
+}
+
+// receivedCompactBlockFn reports whether dst has received the compact block
+// for height 1, round 0 from src. dst caches compact blocks it rejects, so this
+// also catches a forwarded block that fails its validation. A removed src has
+// no cache left, so it counts as not received.
+func receivedCompactBlockFn(dst, src *Reactor) func() bool {
+	return func() bool {
+		if hasProposalFn(dst)() {
+			return true
+		}
+		p := dst.getPeer(src.self)
+		return p != nil && p.GetUnverifiedProposal(1) != nil
+	}
+}
+
+// TestReceivedCompactBlockFnRemovedPeer checks that receivedCompactBlockFn does
+// not panic after dst removes src. require.Never can run the condition once
+// more after it returns, while cleanup stops the switches.
+func TestReceivedCompactBlockFnRemovedPeer(t *testing.T) {
+	reactors, leakedSwitches := testBlockPropReactors(2, defaultTestP2PConf())
+	stopSwitchesOnCleanup(t, leakedSwitches)
+	dst, src := reactors[0], reactors[1]
+	dst.RemovePeer(dst.getPeer(src.self).peer, nil)
+
+	require.False(t, receivedCompactBlockFn(dst, src)())
 }
 
 // hasProposalFn reports whether r has stored the proposal for height 1, round 0.

@@ -23,16 +23,35 @@ const workerPoolSize = 16
 // the worker of that node for good, and the load stalls on a healthy network.
 var loadRequestTimeout = 5 * time.Second
 
+// loadInitialTimeout is how long the load may go without a first successful
+// transaction.
+var loadInitialTimeout = 1 * time.Minute
+
+// loadStartTimeout bounds the wait for the first node that takes load to serve
+// RPC. The initial timeout starts only after that.
+var loadStartTimeout = 5 * time.Minute
+
+// loadStartPollInterval is the time between two checks for a node that serves
+// RPC.
+var loadStartPollInterval = 500 * time.Millisecond
+
 // Load generates transactions against the network until the given context is
 // canceled.
 func Load(ctx context.Context, testnet *e2e.Testnet) error {
-	initialTimeout := 1 * time.Minute
 	stallTimeout := 30 * time.Second
 	chSuccess := make(chan struct{})
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	logger.Info("load", "msg", log.NewLazySprintf("Starting transaction load (%v workers)...", workerPoolSize))
+
+	// The runner starts the load before the nodes, and starting the node
+	// containers can take longer than the initial timeout on a slow runner.
+	// Start the timeout only once a node can take transactions.
+	if err := waitForLoadTarget(ctx, testnet); err != nil {
+		return err
+	}
+
 	started := time.Now()
 	u := [16]byte(uuid.New()) // generate run ID on startup
 
@@ -51,7 +70,7 @@ func Load(ctx context.Context, testnet *e2e.Testnet) error {
 
 	// Monitor successful transactions, and abort on stalls.
 	success := 0
-	timeout := initialTimeout
+	timeout := loadInitialTimeout
 	for {
 		select {
 		case <-chSuccess:
@@ -71,6 +90,36 @@ func Load(ctx context.Context, testnet *e2e.Testnet) error {
 			logger.Info("load", "msg", log.NewLazySprintf("Ending transaction load after %v txs (%.1f tx/s)...",
 				success, float64(success)/time.Since(started).Seconds()))
 			return nil
+		}
+	}
+}
+
+// waitForLoadTarget returns once a node that takes load serves RPC.
+func waitForLoadTarget(ctx context.Context, testnet *e2e.Testnet) error {
+	ctx, cancel := context.WithTimeout(ctx, loadStartTimeout)
+	defer cancel()
+	ticker := time.NewTicker(loadStartPollInterval)
+	defer ticker.Stop()
+	for {
+		for _, n := range testnet.Nodes {
+			if n.SendNoLoad {
+				continue
+			}
+			client, err := n.Client()
+			if err != nil {
+				continue
+			}
+			reqCtx, reqCancel := context.WithTimeout(ctx, loadRequestTimeout)
+			_, err = client.Status(reqCtx)
+			reqCancel()
+			if err == nil {
+				return nil
+			}
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return fmt.Errorf("no node served RPC to take transaction load: %w", ctx.Err())
 		}
 	}
 }

@@ -267,48 +267,77 @@ func TestCommitValidateBasic(t *testing.T) {
 }
 
 func TestMaxCommitBytes(t *testing.T) {
-	// time is varint encoded so need to pick the max.
-	// year int, month Month, day, hour, min, sec, nsec int, loc *Location
-	timestamp := time.Date(math.MaxInt64, 0, 0, 0, 0, 0, math.MaxInt64, time.UTC)
+	// Before the epoch, seconds use ten varint bytes; nanos use five.
+	timestamp := time.Date(1, 1, 1, 0, 0, 0, 999999999, time.UTC)
+
+	signature, err := mldsaTestKey(t, 0).Sign([]byte("commit sizing"))
+	require.NoError(t, err)
 
 	cs := CommitSig{
 		BlockIDFlag:      BlockIDFlagNil,
-		ValidatorAddress: crypto.AddressHash([]byte("validator_address")),
+		ValidatorAddress: crypto.AddressHash([]byte("validator")),
 		Timestamp:        timestamp,
-		Signature:        crypto.CRandBytes(MaxSignatureSize),
+		Signature:        signature,
 	}
+	require.NoError(t, cs.ValidateBasic())
 
 	pbSig := cs.ToProto()
-	// test that a single commit sig doesn't exceed max commit sig bytes
-	assert.EqualValues(t, MaxCommitSigBytes, pbSig.Size())
+	raw, err := pbSig.Marshal()
+	require.NoError(t, err)
+	require.EqualValues(t, MaxCommitSigBytes, len(raw))
+	require.Equal(t, len(raw), pbSig.Size())
 
-	// check size with a single commit
 	commit := &Commit{
 		Height: math.MaxInt64,
 		Round:  math.MaxInt32,
 		BlockID: BlockID{
-			Hash: tmhash.Sum([]byte("blockID_hash")),
+			Hash: tmhash.Sum([]byte("block")),
 			PartSetHeader: PartSetHeader{
 				Total: MaxBlockPartsCount,
-				Hash:  tmhash.Sum([]byte("blockID_part_set_header_hash")),
+				Hash:  tmhash.Sum([]byte("parts")),
 			},
 		},
-		Signatures: []CommitSig{cs},
 	}
+	raw, err = commit.ToProto().Marshal()
+	require.NoError(t, err)
+	require.EqualValues(t, MaxCommitOverheadBytes, len(raw))
 
-	pb := commit.ToProto()
+	for _, count := range []int{1, 100, MaxVotesCount} {
+		commit.Signatures = make([]CommitSig, count)
+		for i := range commit.Signatures {
+			commit.Signatures[i] = cs
+		}
+		require.NoError(t, commit.ValidateBasic())
 
-	assert.EqualValues(t, MaxCommitBytes(1), int64(pb.Size()))
+		pb := commit.ToProto()
+		raw, err = pb.Marshal()
+		require.NoError(t, err)
+		require.EqualValues(t, MaxCommitBytes(count), len(raw))
+		require.Equal(t, len(raw), pb.Size())
 
-	// check the upper bound of the commit size
-	for i := 1; i < MaxVotesCount; i++ {
-		commit.Signatures = append(commit.Signatures, cs)
+		var decoded cmtproto.Commit
+		require.NoError(t, decoded.Unmarshal(raw))
+		restored, err := CommitFromProto(&decoded)
+		require.NoError(t, err)
+		require.Equal(t, commit, restored)
+		t.Logf("validators=%d serialized=%d reserve=%d", count, len(raw), MaxCommitBytes(count))
+
+		if count <= 100 {
+			// Include the outer commit length prefix in a full serialized block.
+			budget := MaxDataBytesNoEvidence(ReducedMaxBlockSizeBytes, count)
+			txs := Txs{make(Tx, budget-5)}
+			require.Equal(t, budget, ComputeProtoSizeForTxs(txs))
+
+			blockCommit := *commit
+			blockCommit.Height--
+			block := MakeBlock(math.MaxInt64, MakeData(txs), &blockCommit, nil)
+			blockPB, err := block.ToProto()
+			require.NoError(t, err)
+			blockBytes, err := blockPB.Marshal()
+			require.NoError(t, err)
+			require.LessOrEqual(t, len(blockBytes), ReducedMaxBlockSizeBytes)
+		}
 	}
-
-	pb = commit.ToProto()
-
-	assert.EqualValues(t, MaxCommitBytes(MaxVotesCount), int64(pb.Size()))
-
 }
 
 func TestHeaderHash(t *testing.T) {
@@ -452,6 +481,8 @@ func hexBytesFromString(s string) bytes.HexBytes {
 }
 
 func TestBlockMaxDataBytes(t *testing.T) {
+	overhead := MaxOverheadForBlock + MaxHeaderBytes + MaxCommitBytes(1)
+	overhead2 := MaxOverheadForBlock + MaxHeaderBytes + MaxCommitBytes(2)
 	testCases := []struct {
 		maxBytes      int64
 		valsCount     int
@@ -461,11 +492,11 @@ func TestBlockMaxDataBytes(t *testing.T) {
 	}{
 		0: {-10, 1, 0, true, 0},
 		1: {10, 1, 0, true, 0},
-		2: {835, 1, 0, true, 0},
-		3: {836, 1, 0, false, 0},
-		4: {837, 1, 0, false, 1},
-		5: {948, 2, 0, false, 1},
-		6: {1047, 2, 100, false, 0},
+		2: {overhead - 1, 1, 0, true, 0},
+		3: {overhead, 1, 0, false, 0},
+		4: {overhead + 1, 1, 0, false, 1},
+		5: {overhead2 + 1, 2, 0, false, 1},
+		6: {overhead2 + 100, 2, 100, false, 0},
 	}
 
 	for i, tc := range testCases {
@@ -484,6 +515,7 @@ func TestBlockMaxDataBytes(t *testing.T) {
 }
 
 func TestBlockMaxDataBytesNoEvidence(t *testing.T) {
+	overhead := MaxOverheadForBlock + MaxHeaderBytes + MaxCommitBytes(1)
 	testCases := []struct {
 		maxBytes  int64
 		valsCount int
@@ -492,9 +524,9 @@ func TestBlockMaxDataBytesNoEvidence(t *testing.T) {
 	}{
 		0: {-10, 1, true, 0},
 		1: {10, 1, true, 0},
-		2: {835, 1, true, 0},
-		3: {836, 1, false, 0},
-		4: {837, 1, false, 1},
+		2: {overhead - 1, 1, true, 0},
+		3: {overhead, 1, false, 0},
+		4: {overhead + 1, 1, false, 1},
 	}
 
 	for i, tc := range testCases {

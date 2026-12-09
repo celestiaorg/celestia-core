@@ -28,6 +28,7 @@ linters:
             - google.golang.org/
             - golang.org/x
             - go.opentelemetry.io/otel
+            - github.com/cloudflare/circl/sign/mldsa/mldsa65
             - github.com/cosmos
             - github.com/btcsuite/btcd/btcec/v2
             - github.com/BurntSushi/toml

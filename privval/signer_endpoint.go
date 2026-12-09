@@ -9,11 +9,17 @@ import (
 	"github.com/cometbft/cometbft/libs/service"
 	cmtsync "github.com/cometbft/cometbft/libs/sync"
 	privvalproto "github.com/cometbft/cometbft/proto/tendermint/privval"
+	"github.com/cometbft/cometbft/types"
 )
 
 const (
 	defaultTimeoutReadWriteSeconds = 5
 )
+
+// A precommit can carry an extension and two signatures. The remaining vote
+// fields and protobuf envelopes fit within 1 KiB (see the wire-size tests).
+// This also covers Celestia's full compact-block SignRawBytes requests.
+var maxRemoteSignerMsgSize = types.MaxVoteExtensionSize + 2*types.MaxSignatureSize + 1024
 
 type signerEndpoint struct {
 	service.BaseService
@@ -92,7 +98,6 @@ func (se *signerEndpoint) ReadMessage() (msg privvalproto.Message, err error) {
 	if err != nil {
 		return
 	}
-	const maxRemoteSignerMsgSize = 1024 * 10
 	protoReader := protoio.NewDelimitedReader(se.conn, maxRemoteSignerMsgSize)
 	_, err = protoReader.ReadMsg(&msg)
 	if _, ok := err.(timeoutError); ok {

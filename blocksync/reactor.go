@@ -20,6 +20,12 @@ import (
 )
 
 const (
+	// maxUnrequestedMsgSize bounds messages from peers we are not waiting on
+	// for a block: status and block requests and responses without a block.
+	maxUnrequestedMsgSize = 1024
+)
+
+const (
 	// BlocksyncChannel is a channel for blocks and status updates (`BlockStore` height)
 	BlocksyncChannel = byte(0x40)
 
@@ -29,8 +35,10 @@ const (
 	// within this much of the system time.
 	// stopSyncingDurationMinutes = 10
 
-	// ask for best height every 10s
-	statusUpdateIntervalSeconds = 10
+	// statusUpdateInterval is how often we ask peers for their height.
+	// IsCaughtUp treats maxPeerHeight as current, so a longer interval hands
+	// over to consensus further behind the tip.
+	statusUpdateInterval = time.Second
 	// check if we should switch to consensus reactor
 	switchToConsensusIntervalSeconds = 1
 
@@ -215,6 +223,13 @@ func (bcR *Reactor) GetChannels() []*p2p.ChannelDescriptor {
 			RecvMessageCapacity: MaxMsgSize,
 			MessageType:         &bcproto.Message{},
 			RecvMessagePrecheck: bcR.validateBlockSyncBytes,
+			// Only a peer we are waiting on for a block may send one.
+			PeerRecvMessageCapacity: func(peerID string) int {
+				if bcR.pool.awaitsBlockFrom(p2p.ID(peerID)) {
+					return MaxMsgSize
+				}
+				return maxUnrequestedMsgSize
+			},
 		},
 	}
 }
@@ -383,7 +398,7 @@ func (bcR *Reactor) poolRoutine(stateSynced bool) {
 	trySyncTicker := time.NewTicker(trySyncIntervalMS * time.Millisecond)
 	defer trySyncTicker.Stop()
 
-	statusUpdateTicker := time.NewTicker(statusUpdateIntervalSeconds * time.Second)
+	statusUpdateTicker := time.NewTicker(statusUpdateInterval)
 	defer statusUpdateTicker.Stop()
 
 	if bcR.switchToConsensusMs == 0 {
