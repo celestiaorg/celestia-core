@@ -1,22 +1,13 @@
 package cat
 
 import (
-	"bytes"
 	"math"
-	"os"
 	"testing"
 
-	"github.com/celestiaorg/go-square/v4/share"
-	squaretx "github.com/celestiaorg/go-square/v4/tx"
 	"github.com/stretchr/testify/require"
 
-	dbm "github.com/cometbft/cometbft-db"
-	"github.com/cometbft/cometbft/abci/example/kvstore"
 	abci "github.com/cometbft/cometbft/abci/types"
-	cmtcfg "github.com/cometbft/cometbft/config"
-	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/mempool"
-	"github.com/cometbft/cometbft/proxy"
 	"github.com/cometbft/cometbft/types"
 )
 
@@ -44,6 +35,14 @@ func TestWithinLimit(t *testing.T) {
 	}
 }
 
+// The execution groups the reap tests use, in the order celestia-app runs
+// them in a block.
+const (
+	sdkGroup uint32 = iota
+	blobGroup
+	pffGroup
+)
+
 // reapTestTx describes a tx that the reap tests put straight into the store.
 type reapTestTx struct {
 	name     string
@@ -51,7 +50,8 @@ type reapTestTx struct {
 	sequence uint64
 	priority int64
 	usage    abci.TxUsage
-	isBlobTx bool
+	// executionGroup is sdkGroup if not set.
+	executionGroup uint32
 	// cosigners are the signers other than signer.
 	cosigners []abci.TxSigner
 }
@@ -70,7 +70,7 @@ func newReapTestPool(t *testing.T, txs []reapTestTx) (*TxPool, map[types.TxKey]s
 		}
 		wtx := newWrappedTx(cachedTx, 1, 1, tx.priority, signer, tx.sequence, false)
 		wtx.usage = tx.usage
-		wtx.isBlobTx = tx.isBlobTx
+		wtx.executionGroup = tx.executionGroup
 		wtx.cosigners = tx.cosigners
 		require.True(t, txmp.store.set(wtx))
 		names[cachedTx.Key()] = tx.name
@@ -189,9 +189,9 @@ func TestReapStopsSignerAtTxThatFollowsBlobTx(t *testing.T) {
 	// out. alice's later BlobTx is not reaped either: it would leave a
 	// sequence gap.
 	txs := []reapTestTx{
-		{name: "alice-blob-1", signer: "alice", sequence: 1, priority: 30, isBlobTx: true},
+		{name: "alice-blob-1", signer: "alice", sequence: 1, priority: 30, executionGroup: blobGroup},
 		{name: "alice-sdk-2", signer: "alice", sequence: 2, priority: 30, usage: abci.TxUsage{SdkGas: 100}},
-		{name: "alice-blob-3", signer: "alice", sequence: 3, priority: 30, isBlobTx: true},
+		{name: "alice-blob-3", signer: "alice", sequence: 3, priority: 30, executionGroup: blobGroup},
 		{name: "bob-sdk-1", signer: "bob", sequence: 1, priority: 10, usage: abci.TxUsage{SdkGas: 1}},
 	}
 	txmp, names := newReapTestPool(t, txs)
@@ -202,7 +202,7 @@ func TestReapStopsSignerAtTxThatFollowsBlobTx(t *testing.T) {
 
 func TestReapStopsSignerAtTxThatFollowsBlobTxWithoutLimits(t *testing.T) {
 	txs := []reapTestTx{
-		{name: "alice-blob-1", signer: "alice", sequence: 1, priority: 30, isBlobTx: true},
+		{name: "alice-blob-1", signer: "alice", sequence: 1, priority: 30, executionGroup: blobGroup},
 		{name: "alice-sdk-2", signer: "alice", sequence: 2, priority: 30},
 	}
 	txmp, names := newReapTestPool(t, txs)
@@ -216,8 +216,8 @@ func TestReapKeepsBlobTxsThatFollowOtherTxs(t *testing.T) {
 	txs := []reapTestTx{
 		{name: "alice-sdk-1", signer: "alice", sequence: 1, priority: 30, usage: abci.TxUsage{SdkGas: 1}},
 		{name: "alice-sdk-2", signer: "alice", sequence: 2, priority: 30, usage: abci.TxUsage{SdkGas: 1}},
-		{name: "alice-blob-3", signer: "alice", sequence: 3, priority: 30, isBlobTx: true},
-		{name: "alice-blob-4", signer: "alice", sequence: 4, priority: 30, isBlobTx: true},
+		{name: "alice-blob-3", signer: "alice", sequence: 3, priority: 30, executionGroup: blobGroup},
+		{name: "alice-blob-4", signer: "alice", sequence: 4, priority: 30, executionGroup: blobGroup},
 	}
 	txmp, names := newReapTestPool(t, txs)
 	txmp.SetBlockLimits(abci.BlockLimits{MaxSdkGas: 100})
@@ -225,36 +225,45 @@ func TestReapKeepsBlobTxsThatFollowOtherTxs(t *testing.T) {
 	require.Equal(t, []string{"alice-sdk-1", "alice-sdk-2", "alice-blob-3", "alice-blob-4"}, reapedNames(txmp, names, -1))
 }
 
-func TestPoolRecordsWhetherTxIsBlobTx(t *testing.T) {
-	// The plain kvstore app accepts a BlobTx, unlike the app that setup uses.
-	app := kvstore.NewApplication(dbm.NewMemDB())
-	appConnMem, err := proxy.NewLocalClientCreator(app).NewABCIClient()
-	require.NoError(t, err)
-	require.NoError(t, appConnMem.Start())
-	cfg := cmtcfg.TestMempoolConfig()
-	t.Cleanup(func() {
-		os.RemoveAll(cfg.RootDir)
-		require.NoError(t, appConnMem.Stop())
-	})
-	txmp := NewTxPool(log.TestingLogger(), cfg, appConnMem, 1)
-
-	sdkTx := types.Tx("sender=00001")
-	require.NoError(t, txmp.CheckTx(sdkTx, nil, mempool.TxInfo{}))
-
-	namespace := share.MustNewV0Namespace(bytes.Repeat([]byte{1}, share.NamespaceVersionZeroIDSize))
-	blob, err := share.NewV0Blob(namespace, []byte("blob data"))
-	require.NoError(t, err)
-	blobTx, err := squaretx.MarshalBlobTx([]byte("sender=00002"), blob)
-	require.NoError(t, err)
-	require.NoError(t, txmp.CheckTx(blobTx, nil, mempool.TxInfo{}))
-
-	require.Equal(t, 2, txmp.Size())
-	isBlobTxByKey := make(map[types.TxKey]bool)
-	for _, wtx := range txmp.store.getOrderedTxs() {
-		isBlobTxByKey[wtx.key()] = wtx.isBlobTx
+func TestReapKeepsFibreTxThatFollowsBlobTx(t *testing.T) {
+	// The app runs alice's BlobTx first and then her PayForFibre tx, which is
+	// also their sequence order.
+	txs := []reapTestTx{
+		{name: "alice-blob-1", signer: "alice", sequence: 1, priority: 30, executionGroup: blobGroup},
+		{name: "alice-pff-2", signer: "alice", sequence: 2, priority: 30, executionGroup: pffGroup},
 	}
-	require.False(t, isBlobTxByKey[sdkTx.Key()])
-	require.True(t, isBlobTxByKey[types.Tx(blobTx).Key()])
+	txmp, names := newReapTestPool(t, txs)
+
+	require.Equal(t, []string{"alice-blob-1", "alice-pff-2"}, reapedNames(txmp, names, -1))
+}
+
+func TestReapStopsSignerAtBlobTxThatFollowsFibreTx(t *testing.T) {
+	// The app runs alice's BlobTx before her PayForFibre tx, so the BlobTx
+	// would have a sequence that is too high.
+	txs := []reapTestTx{
+		{name: "alice-pff-1", signer: "alice", sequence: 1, priority: 30, executionGroup: pffGroup},
+		{name: "alice-blob-2", signer: "alice", sequence: 2, priority: 30, executionGroup: blobGroup},
+		{name: "alice-pff-3", signer: "alice", sequence: 3, priority: 30, executionGroup: pffGroup},
+	}
+	txmp, names := newReapTestPool(t, txs)
+
+	require.Equal(t, []string{"alice-pff-1"}, reapedNames(txmp, names, -1))
+}
+
+func TestPoolStoresExecutionGroupFromCheckTx(t *testing.T) {
+	txmp := setup(t, 0)
+
+	groupedTx := types.Tx(testExecutionGroupSenderPrefix + "=key=1")
+	require.NoError(t, txmp.CheckTx(groupedTx, nil, mempool.TxInfo{}))
+	wtx := txmp.store.get(groupedTx.Key())
+	require.NotNil(t, wtx)
+	require.Equal(t, testTxExecutionGroup, wtx.executionGroup)
+
+	plainTx := newDefaultTx("plain")
+	require.NoError(t, txmp.CheckTx(plainTx, nil, mempool.TxInfo{}))
+	wtx = txmp.store.get(plainTx.Key())
+	require.NotNil(t, wtx)
+	require.Zero(t, wtx.executionGroup)
 }
 
 func TestBlockLimitsDefaultToNoLimits(t *testing.T) {

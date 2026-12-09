@@ -84,15 +84,27 @@ func (app *application) CheckTx(ctx context.Context, req *abci.RequestCheckTx) (
 		cosigners = []abci.TxSigner{testTxCosigner}
 	}
 
+	var executionGroup uint32
+	if strings.HasPrefix(sender, testExecutionGroupSenderPrefix) {
+		executionGroup = testTxExecutionGroup
+	}
+
 	return &abci.ResponseCheckTx{
-		Priority:  priority,
-		Address:   []byte(sender),
-		Code:      abci.CodeTypeOK,
-		GasWanted: 1,
-		Usage:     testTxUsage,
-		Cosigners: cosigners,
+		Priority:       priority,
+		Address:        []byte(sender),
+		Code:           abci.CodeTypeOK,
+		GasWanted:      1,
+		Usage:          testTxUsage,
+		Cosigners:      cosigners,
+		ExecutionGroup: executionGroup,
 	}, nil
 }
+
+// testExecutionGroupSenderPrefix marks a sender whose txs the test application
+// reports in testTxExecutionGroup.
+const testExecutionGroupSenderPrefix = "grouped"
+
+const testTxExecutionGroup uint32 = 2
 
 // testTxUsage is the usage the test application reports for every valid tx.
 var testTxUsage = abci.TxUsage{SdkGas: 1, SdkMessages: 1}
