@@ -52,6 +52,8 @@ type reapTestTx struct {
 	priority int64
 	usage    abci.TxUsage
 	isBlobTx bool
+	// cosigners are the signers other than signer.
+	cosigners []abci.TxSigner
 }
 
 // newReapTestPool returns a pool that holds the given txs and a lookup from
@@ -69,6 +71,7 @@ func newReapTestPool(t *testing.T, txs []reapTestTx) (*TxPool, map[types.TxKey]s
 		wtx := newWrappedTx(cachedTx, 1, 1, tx.priority, signer, tx.sequence, false)
 		wtx.usage = tx.usage
 		wtx.isBlobTx = tx.isBlobTx
+		wtx.cosigners = tx.cosigners
 		require.True(t, txmp.store.set(wtx))
 		names[cachedTx.Key()] = tx.name
 	}

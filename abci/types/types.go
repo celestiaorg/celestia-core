@@ -74,24 +74,29 @@ var (
 	jsonpbUnmarshaller = jsonpb.Unmarshaler{AllowUnknownFields: true}
 )
 
-// responseCheckTxUsageJSONKey is the JSON key of ResponseCheckTx.Usage.
-const responseCheckTxUsageJSONKey = "usage"
+// The JSON keys of ResponseCheckTx.Usage and ResponseCheckTx.Cosigners.
+const (
+	responseCheckTxUsageJSONKey     = "usage"
+	responseCheckTxCosignersJSONKey = "cosigners"
+)
 
-// MarshalJSON leaves usage out of the JSON. Clients released before the field
-// existed decode ResponseCheckTx strictly and fail on a field they do not
-// know, so check_tx and broadcast_tx_commit would break for them. The mempool
-// reads usage from the protobuf response, so nothing needs it over JSON.
+// MarshalJSON leaves usage and cosigners out of the JSON. Clients released
+// before these fields existed decode ResponseCheckTx strictly and fail on a
+// field they do not know, so check_tx and broadcast_tx_commit would break for
+// them. The mempool reads both from the protobuf response, so nothing needs
+// them over JSON.
 func (r *ResponseCheckTx) MarshalJSON() ([]byte, error) {
-	withUsage, err := jsonpbMarshaller.MarshalToString(r)
+	allFields, err := jsonpbMarshaller.MarshalToString(r)
 	if err != nil {
 		return nil, err
 	}
 
 	fields := make(map[string]json.RawMessage)
-	if err := json.Unmarshal([]byte(withUsage), &fields); err != nil {
+	if err := json.Unmarshal([]byte(allFields), &fields); err != nil {
 		return nil, err
 	}
 	delete(fields, responseCheckTxUsageJSONKey)
+	delete(fields, responseCheckTxCosignersJSONKey)
 
 	return json.Marshal(fields)
 }

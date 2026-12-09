@@ -311,6 +311,12 @@ message ResponseCheckTx {
   // usage is how much of each per-block limit this transaction uses. The
   // mempool sums it when it reaps.
   TxUsage usage = 18 [(gogoproto.nullable) = false];
+
+  // cosigners are the signers of this transaction other than the one in
+  // address, each with the sequence it signed with. The mempool uses them to
+  // reap a transaction only after the earlier transactions of all its signers.
+  repeated TxSigner cosigners = 19
+      [(gogoproto.nullable) = false, (gogoproto.jsontag) = "cosigners,omitempty"];
 }
 
 message ResponseCommit {
@@ -580,4 +586,11 @@ message TxUsage {
   uint64 sdk_messages      = 2;
   uint64 zk_proof_messages = 3;
   uint64 ism_signatures    = 4;
+}
+
+// TxSigner is an account that signed a transaction and the sequence it signed
+// with.
+message TxSigner {
+  bytes  address  = 1;
+  uint64 sequence = 2;
 }
