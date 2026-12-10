@@ -1,5 +1,5 @@
 # We use Debian instead of Alpine for compatibility.
-FROM golang:1.26.11
+FROM golang:1.26.12
 
 # iproute2 provides tc for the latency and partition perturbations.
 RUN apt-get -qq update -y && apt-get -qq upgrade -y >/dev/null && \
