@@ -426,8 +426,8 @@ func NewNodeWithContext(ctx context.Context,
 	logNodeStartupInfo(state, pubKey, logger, consensusLogger)
 
 	mempool, mempoolReactor := createMempoolAndMempoolReactor(config, proxyApp, state, memplMetrics, logger, tracer)
-	// With state sync the app has no state to answer from yet. The block
-	// executor sets the limits after the first block it applies.
+	// With state sync the app has no state to answer from yet. The limits
+	// are set once the snapshot is restored, see completeStateSync.
 	if !stateSync {
 		if err := setMempoolBlockLimits(ctx, proxyApp, mempool); err != nil {
 			return nil, err
@@ -716,7 +716,7 @@ func (n *Node) OnStart() (err error) {
 			return fmt.Errorf("this blocksync reactor does not support switching from state sync")
 		}
 		err := startStateSync(n.stateSyncReactor, bcR, n.stateSyncProvider,
-			n.config.StateSync, n.stateStore, n.blockStore, n.stateSyncGenesis)
+			n.config.StateSync, n.stateStore, n.blockStore, n.stateSyncGenesis, n.proxyApp, n.mempool)
 		if err != nil {
 			return fmt.Errorf("failed to start state sync: %w", err)
 		}

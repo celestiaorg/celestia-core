@@ -50,14 +50,10 @@ type reapTestTx struct {
 	sequence uint64
 	priority int64
 	usage    abci.TxUsage
-<<<<<<< HEAD
-	isBlobTx bool
-=======
 	// executionGroup is sdkGroup if not set.
 	executionGroup uint32
 	// cosigners are the signers other than signer.
 	cosigners []abci.TxSigner
->>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 }
 
 // newReapTestPool returns a pool that holds the given txs and a lookup from
@@ -74,12 +70,8 @@ func newReapTestPool(t *testing.T, txs []reapTestTx) (*TxPool, map[types.TxKey]s
 		}
 		wtx := newWrappedTx(cachedTx, 1, 1, tx.priority, signer, tx.sequence, false)
 		wtx.usage = tx.usage
-<<<<<<< HEAD
-		wtx.isBlobTx = tx.isBlobTx
-=======
 		wtx.executionGroup = tx.executionGroup
 		wtx.cosigners = tx.cosigners
->>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 		require.True(t, txmp.store.set(wtx))
 		names[cachedTx.Key()] = tx.name
 	}

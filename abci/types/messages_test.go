@@ -41,16 +41,10 @@ func TestMarshalJSON(t *testing.T) {
 	assert.Equal(t, r1, r2)
 }
 
-<<<<<<< HEAD
-// A client released before ResponseCheckTx had the usage field decodes it
-// strictly, so the field must not appear in the JSON.
-func TestResponseCheckTxJSONOmitsUsage(t *testing.T) {
-=======
 // A client released before ResponseCheckTx had the usage, cosigners and
 // execution group fields decodes it strictly, so none of them must appear in
 // the JSON.
 func TestResponseCheckTxJSONOmitsMempoolFields(t *testing.T) {
->>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 	response := ResponseCheckTx{
 		Code:      0,
 		GasWanted: 200000,
@@ -59,12 +53,9 @@ func TestResponseCheckTxJSONOmitsMempoolFields(t *testing.T) {
 		Priority:  5,
 		Sequence:  1,
 		Usage:     TxUsage{SdkGas: 48840, SdkMessages: 1},
-<<<<<<< HEAD
-=======
 		Cosigners: []TxSigner{{Address: []byte("cosigner"), Sequence: 3}},
 		// not zero, so that it would be in the JSON
 		ExecutionGroup: 2,
->>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 	}
 
 	encoded, err := json.Marshal(&response)
@@ -73,12 +64,9 @@ func TestResponseCheckTxJSONOmitsMempoolFields(t *testing.T) {
 	fields := make(map[string]json.RawMessage)
 	require.NoError(t, json.Unmarshal(encoded, &fields))
 	require.NotContains(t, fields, "usage")
-<<<<<<< HEAD
-=======
 	require.NotContains(t, fields, "cosigners")
 	require.NotContains(t, fields, "executionGroup")
 	require.NotContains(t, fields, "execution_group")
->>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 
 	// every field an older client knows is still there
 	knownFields := []string{
@@ -97,11 +85,8 @@ func TestResponseCheckTxJSONOmitsMempoolFields(t *testing.T) {
 
 	expected := response
 	expected.Usage = TxUsage{}
-<<<<<<< HEAD
-=======
 	expected.Cosigners = nil
 	expected.ExecutionGroup = 0
->>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 	require.Equal(t, expected, decoded)
 }
 
@@ -185,14 +170,11 @@ func TestWriteReadMessage2(t *testing.T) {
 					},
 				},
 			},
-<<<<<<< HEAD
-=======
 			Cosigners: []TxSigner{
 				{Address: []byte("cosigner-1"), Sequence: 3},
 				{Address: []byte("cosigner-2"), Sequence: 7},
 			},
 			ExecutionGroup: 2,
->>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 		},
 		// TODO: add the rest
 	}

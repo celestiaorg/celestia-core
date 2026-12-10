@@ -595,6 +595,8 @@ func startStateSync(
 	stateStore sm.Store,
 	blockStore *store.BlockStore,
 	state sm.State,
+	proxyApp proxy.AppConns,
+	mp mempl.Mempool,
 ) error {
 	ssR.Logger.Info("Starting state sync")
 
@@ -621,24 +623,46 @@ func startStateSync(
 			ssR.Logger.Error("State sync failed", "err", err)
 			return
 		}
-		// The seen commit goes first: once the state is bootstrapped, a restart needs it.
-		err = blockStore.SaveSeenCommit(state.LastBlockHeight, commit)
+		err = completeStateSync(ssR.Logger, state, commit, stateStore, blockStore, bcR, proxyApp, mp)
 		if err != nil {
-			ssR.Logger.Error("Failed to store last seen commit", "err", err)
-			return
-		}
-		err = stateStore.Bootstrap(state)
-		if err != nil {
-			ssR.Logger.Error("Failed to bootstrap node with new state", "err", err)
-			return
-		}
-
-		err = bcR.SwitchToBlockSync(state)
-		if err != nil {
-			ssR.Logger.Error("Failed to switch to block sync", "err", err)
-			return
+			ssR.Logger.Error("Failed to complete state sync", "err", err)
 		}
 	}()
+	return nil
+}
+
+// completeStateSync stores the state and commit that state sync returned,
+// passes the app's per-block limits to the mempool and switches to block sync.
+func completeStateSync(
+	logger log.Logger,
+	state sm.State,
+	commit *types.Commit,
+	stateStore sm.Store,
+	blockStore *store.BlockStore,
+	bcR blockSyncReactor,
+	proxyApp proxy.AppConns,
+	mp mempl.Mempool,
+) error {
+	// The seen commit goes first: once the state is bootstrapped, a restart needs it.
+	if err := blockStore.SaveSeenCommit(state.LastBlockHeight, commit); err != nil {
+		return fmt.Errorf("failed to store last seen commit: %w", err)
+	}
+	if err := stateStore.Bootstrap(state); err != nil {
+		return fmt.Errorf("failed to bootstrap node with new state: %w", err)
+	}
+
+	// The node skipped the limits at startup because the app had no state
+	// then. It has the snapshot now. Block sync can hand over to consensus
+	// without applying a block, so the block executor may not set them before
+	// the first proposal.
+	if err := setMempoolBlockLimits(context.Background(), proxyApp, mp); err != nil {
+		// The block executor sets them after the first block it applies.
+		logger.Error("Failed to set the mempool block limits after state sync", "err", err)
+	}
+
+	if err := bcR.SwitchToBlockSync(state); err != nil {
+		return fmt.Errorf("failed to switch to block sync: %w", err)
+	}
 	return nil
 }
 

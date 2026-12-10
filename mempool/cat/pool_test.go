@@ -79,14 +79,6 @@ func (app *application) CheckTx(ctx context.Context, req *abci.RequestCheckTx) (
 		}, nil
 	}
 
-<<<<<<< HEAD
-	return &abci.ResponseCheckTx{
-		Priority:  priority,
-		Address:   []byte(sender),
-		Code:      abci.CodeTypeOK,
-		GasWanted: 1,
-		Usage:     testTxUsage,
-=======
 	var cosigners []abci.TxSigner
 	if strings.HasPrefix(sender, testCosignedSenderPrefix) {
 		cosigners = []abci.TxSigner{testTxCosigner}
@@ -105,7 +97,6 @@ func (app *application) CheckTx(ctx context.Context, req *abci.RequestCheckTx) (
 		Usage:          testTxUsage,
 		Cosigners:      cosigners,
 		ExecutionGroup: executionGroup,
->>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 	}, nil
 }
 
@@ -117,6 +108,12 @@ const testTxExecutionGroup uint32 = 2
 
 // testTxUsage is the usage the test application reports for every valid tx.
 var testTxUsage = abci.TxUsage{SdkGas: 1, SdkMessages: 1}
+
+// testCosignedSenderPrefix marks a sender whose txs the test application
+// reports as cosigned by testTxCosigner.
+const testCosignedSenderPrefix = "cosigned"
+
+var testTxCosigner = abci.TxSigner{Address: []byte("cosigner"), Sequence: 7}
 
 func setup(t testing.TB, cacheSize int, options ...TxPoolOption) *TxPool {
 	t.Helper()

@@ -405,12 +405,8 @@ func (txmp *TxPool) tryAddNewTx(tx *types.CachedTx, key types.TxKey, txInfo memp
 		tx, txmp.height.Load(), rsp.GasWanted, rsp.Priority, rsp.Address, rsp.Sequence, txInfo.FromBroadcast,
 	)
 	wtx.usage = rsp.Usage
-<<<<<<< HEAD
-	wtx.isBlobTx = isBlobTx(tx.Tx)
-=======
 	wtx.executionGroup = rsp.ExecutionGroup
 	wtx.cosigners = rsp.Cosigners
->>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 
 	// Perform the post check
 	err = txmp.postCheck(wtx.tx, rsp)
@@ -493,6 +489,11 @@ func (txmp *TxPool) PeerHasTx(peer uint16, txKey types.TxKey) {
 // of execution group, so that transaction would run ahead of an earlier one
 // and could not be in the same block.
 //
+// A transaction is reaped only after the earlier transactions of all its
+// signers. One that the reap reaches too early is passed over with the later
+// transactions of its sender and is not tried again in this reap. Two
+// transactions that each need the other first are never reaped.
+//
 // If the mempool is empty or has no transactions fitting within the given
 // constraints, the result will also be empty.
 func (txmp *TxPool) ReapMaxBytesMaxGas(maxBytes, maxGas int64) []*types.CachedTx {
@@ -501,20 +502,13 @@ func (txmp *TxPool) ReapMaxBytesMaxGas(maxBytes, maxGas int64) []*types.CachedTx
 
 	var keep []*types.CachedTx
 	txmp.store.processOrderedTxSets(func(txSets []*txSet) {
+		multiSetSigners := findMultiSetSigners(txmp.store.multiSignerTxs, txmp.store.setsBySigner)
+		// With no multi-signer txs, each signer's txs are in one set.
+		hasMultiSetSigners := len(multiSetSigners) > 0
 		for _, txSet := range txSets {
 			// Take the longest sequence-ordered prefix of each set that still fits.
 			highestReapedGroup := uint32(0)
 			for _, wtx := range txSet.txs {
-<<<<<<< HEAD
-				// A block runs every BlobTx after all other txs. A tx that
-				// is not a BlobTx and follows a BlobTx of the same signer
-				// would therefore run before it, with a sequence that is
-				// too high, so the app would drop it from the proposal.
-				// Stop here so that it does not use up the limits. It is
-				// reaped at a later height, once the BlobTx is committed.
-				followsBlobTx := reapedBlobTx && !wtx.isBlobTx
-				if followsBlobTx {
-=======
 				if hasMultiSetSigners && breaksSequenceOrder(wtx, multiSetSigners) {
 					break
 				}
@@ -527,7 +521,6 @@ func (txmp *TxPool) ReapMaxBytesMaxGas(maxBytes, maxGas int64) []*types.CachedTx
 				// tx is committed.
 				runsBeforeReapedTx := wtx.executionGroup < highestReapedGroup
 				if runsBeforeReapedTx {
->>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 					break
 				}
 				if maxBytes >= 0 && totalBytes+wtx.size() > maxBytes ||
@@ -540,14 +533,9 @@ func (txmp *TxPool) ReapMaxBytesMaxGas(maxBytes, maxGas int64) []*types.CachedTx
 				totalBytes += wtx.size()
 				totalGas += wtx.gasWanted
 				keep = append(keep, wtx.tx)
-<<<<<<< HEAD
-				if wtx.isBlobTx {
-					reapedBlobTx = true
-=======
 				highestReapedGroup = wtx.executionGroup
 				if hasMultiSetSigners {
 					markReaped(wtx, multiSetSigners)
->>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 				}
 			}
 		}

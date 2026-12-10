@@ -74,15 +74,6 @@ var (
 	jsonpbUnmarshaller = jsonpb.Unmarshaler{AllowUnknownFields: true}
 )
 
-<<<<<<< HEAD
-// responseCheckTxUsageJSONKey is the JSON key of ResponseCheckTx.Usage.
-const responseCheckTxUsageJSONKey = "usage"
-
-// MarshalJSON leaves usage out of the JSON. Clients released before the field
-// existed decode ResponseCheckTx strictly and fail on a field they do not
-// know, so check_tx and broadcast_tx_commit would break for them. The mempool
-// reads usage from the protobuf response, so nothing needs it over JSON.
-=======
 // The JSON keys of ResponseCheckTx.Usage, ResponseCheckTx.Cosigners and
 // ResponseCheckTx.ExecutionGroup.
 const (
@@ -96,23 +87,19 @@ const (
 // strictly and fail on a field they do not know, so check_tx and
 // broadcast_tx_commit would break for them. The mempool reads them from the
 // protobuf response, so nothing needs them over JSON.
->>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 func (r *ResponseCheckTx) MarshalJSON() ([]byte, error) {
-	withUsage, err := jsonpbMarshaller.MarshalToString(r)
+	allFields, err := jsonpbMarshaller.MarshalToString(r)
 	if err != nil {
 		return nil, err
 	}
 
 	fields := make(map[string]json.RawMessage)
-	if err := json.Unmarshal([]byte(withUsage), &fields); err != nil {
+	if err := json.Unmarshal([]byte(allFields), &fields); err != nil {
 		return nil, err
 	}
 	delete(fields, responseCheckTxUsageJSONKey)
-<<<<<<< HEAD
-=======
 	delete(fields, responseCheckTxCosignersJSONKey)
 	delete(fields, responseCheckTxExecutionGroupJSONKey)
->>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 
 	return json.Marshal(fields)
 }

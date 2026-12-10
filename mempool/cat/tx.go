@@ -1,6 +1,7 @@
 package cat
 
 import (
+	"iter"
 	"sort"
 	"time"
 
@@ -13,18 +14,6 @@ import (
 // seen this transaction, this struct should never be modified
 type wrappedTx struct {
 	// these fields are immutable
-<<<<<<< HEAD
-	tx            *types.CachedTx // the original transaction data
-	height        int64           // height when this transaction was initially checked (for expiry)
-	timestamp     time.Time       // time when transaction was entered (for TTL)
-	gasWanted     int64           // app: gas required to execute this transaction
-	priority      int64           // app: priority value for this transaction
-	sender        []byte          // app: assigned sender label
-	sequence      uint64          // app: sequence number for this transaction
-	usage         abci.TxUsage    // app: what this transaction uses of the per-block limits
-	isBlobTx      bool            // true if the transaction is a BlobTx, which a block orders after every other tx
-	fromBroadcast bool            // true if submitted via local RPC broadcast
-=======
 	tx             *types.CachedTx // the original transaction data
 	height         int64           // height when this transaction was initially checked (for expiry)
 	timestamp      time.Time       // time when transaction was entered (for TTL)
@@ -36,7 +25,6 @@ type wrappedTx struct {
 	executionGroup uint32          // app: a block runs its transactions in ascending order of execution group
 	cosigners      []abci.TxSigner // app: the other signers of the tx and their sequences
 	fromBroadcast  bool            // true if submitted via local RPC broadcast
->>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 }
 
 func newWrappedTx(tx *types.CachedTx, height, gasWanted, priority int64, sender []byte, sequence uint64, fromBroadcast bool) *wrappedTx {
@@ -57,6 +45,21 @@ func (w *wrappedTx) size() int64 { return int64(len(w.tx.Tx)) }
 
 // key returns the underlying tx key.
 func (w *wrappedTx) key() types.TxKey { return w.tx.Key() }
+
+// signers yields the sender and the cosigners of the tx with their sequences.
+func (w *wrappedTx) signers() iter.Seq[abci.TxSigner] {
+	return func(yield func(abci.TxSigner) bool) {
+		sender := abci.TxSigner{Address: w.sender, Sequence: w.sequence}
+		if !yield(sender) {
+			return
+		}
+		for _, cosigner := range w.cosigners {
+			if !yield(cosigner) {
+				return
+			}
+		}
+	}
+}
 
 // txSet groups transactions from the same signer and carries an aggregated priority.
 // Transactions within a set are ordered by sequence (ascending). If sequences are
