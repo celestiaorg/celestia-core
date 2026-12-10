@@ -76,6 +76,8 @@ func TestRestartedValidatorCommitsHeightPeersCommitted(t *testing.T) {
 	committed := css[(victim+1)%n].blockStore.LoadBlockMeta(height).BlockID
 
 	// Restart the victim on the same stores, WAL and privval, with a fresh propagator.
+	// restartNode starts a new event bus, so stop the old one first.
+	require.NoError(t, eventBuses[victim].Stop())
 	cs := restartNode(victim)
 	r := NewReactor(cs, cs.propagator, true, WithGossipDataEnabled(false))
 	r.SetLogger(cs.Logger)
