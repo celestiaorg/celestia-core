@@ -1,7 +1,7 @@
 ---
 name: Feature request
 about: Create a proposal to request a feature
-labels: enhancement, needs-triage
+labels: enhancement
 ---
 
 <!-- < < < < < < < < < < < < < < < < < < < < < < < < < < < < < < < < < ☺ 
