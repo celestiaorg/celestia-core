@@ -16,7 +16,8 @@ import (
 //
 //  1. Every pool tx that a signer of T signed with a lower sequence is ahead
 //     of T.
-//  2. If T is not a BlobTx, no BlobTx of its signers is ahead of it.
+//  2. No tx of its signers that is in a higher execution group is ahead of
+//     it.
 
 // signature is one signer of a tx and the sequence it signed with.
 type signature struct {
@@ -77,8 +78,8 @@ func reapRuleViolation(poolTxs []*wrappedTx, reaped []*cmttypes.CachedTx) string
 					return fmt.Sprintf("%q is reaped but %q, which %s signed with a lower sequence, is not ahead of it",
 						tx.Tx, other.wtx.tx.Tx, sig.address)
 				}
-				if !wtx.isBlobTx && other.wtx.isBlobTx && otherReaped && otherPosition < i {
-					return fmt.Sprintf("%q is not a BlobTx but the BlobTx %q of its signer %s is ahead of it",
+				if other.wtx.executionGroup > wtx.executionGroup && otherReaped && otherPosition < i {
+					return fmt.Sprintf("%q is reaped after %q of its signer %s, which is in a higher execution group",
 						tx.Tx, other.wtx.tx.Tx, sig.address)
 				}
 			}
@@ -184,7 +185,7 @@ func TestReapOrderWithCosigners(t *testing.T) {
 			// then be too high.
 			name: "sdk tx waits for the block after a cosigned BlobTx",
 			txs: []reapTestTx{
-				{name: "alice-bob-blob-1", signer: "alice", sequence: 1, priority: 30, isBlobTx: true, cosigners: cosignedBy("bob", 1)},
+				{name: "alice-bob-blob-1", signer: "alice", sequence: 1, priority: 30, executionGroup: blobGroup, cosigners: cosignedBy("bob", 1)},
 				{name: "bob-sdk-2", signer: "bob", sequence: 2, priority: 20, usage: gas(100)},
 				{name: "carol-1", signer: "carol", sequence: 1, priority: 10, usage: gas(1)},
 			},
@@ -192,9 +193,28 @@ func TestReapOrderWithCosigners(t *testing.T) {
 			want:      []string{"alice-bob-blob-1", "carol-1"},
 		},
 		{
+			// The app runs BlobTxs before PayForFibre txs, which is bob's
+			// sequence order here.
+			name: "cosigned PayForFibre tx that follows a BlobTx of its cosigner",
+			txs: []reapTestTx{
+				{name: "bob-blob-1", signer: "bob", sequence: 1, priority: 30, executionGroup: blobGroup},
+				{name: "alice-bob-pff-2", signer: "alice", sequence: 1, priority: 20, executionGroup: pffGroup, cosigners: cosignedBy("bob", 2)},
+			},
+			want: []string{"bob-blob-1", "alice-bob-pff-2"},
+		},
+		{
+			name: "cosigned BlobTx waits for the block after a PayForFibre tx of its cosigner",
+			txs: []reapTestTx{
+				{name: "bob-pff-1", signer: "bob", sequence: 1, priority: 30, executionGroup: pffGroup},
+				{name: "alice-bob-blob-2", signer: "alice", sequence: 1, priority: 20, executionGroup: blobGroup, cosigners: cosignedBy("bob", 2)},
+				{name: "carol-1", signer: "carol", sequence: 1, priority: 10},
+			},
+			want: []string{"bob-pff-1", "carol-1"},
+		},
+		{
 			name: "cosigned sdk tx waits for the block after a BlobTx of its cosigner",
 			txs: []reapTestTx{
-				{name: "bob-blob-1", signer: "bob", sequence: 1, priority: 30, isBlobTx: true},
+				{name: "bob-blob-1", signer: "bob", sequence: 1, priority: 30, executionGroup: blobGroup},
 				{name: "alice-bob-sdk-2", signer: "alice", sequence: 1, priority: 20, usage: gas(100), cosigners: cosignedBy("bob", 2)},
 				{name: "carol-1", signer: "carol", sequence: 1, priority: 10, usage: gas(1)},
 			},
@@ -254,8 +274,8 @@ func TestReapOrderWithCosigners(t *testing.T) {
 			name: "BlobTxs that follow a cosigned sdk tx",
 			txs: []reapTestTx{
 				{name: "alice-bob-sdk-1", signer: "alice", sequence: 1, priority: 30, cosigners: cosignedBy("bob", 1)},
-				{name: "bob-blob-2", signer: "bob", sequence: 2, priority: 20, isBlobTx: true},
-				{name: "carol-bob-blob-3", signer: "carol", sequence: 1, priority: 10, isBlobTx: true, cosigners: cosignedBy("bob", 3)},
+				{name: "bob-blob-2", signer: "bob", sequence: 2, priority: 20, executionGroup: blobGroup},
+				{name: "carol-bob-blob-3", signer: "carol", sequence: 1, priority: 10, executionGroup: blobGroup, cosigners: cosignedBy("bob", 3)},
 			},
 			want: []string{"alice-bob-sdk-1", "bob-blob-2", "carol-bob-blob-3"},
 		},

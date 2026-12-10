@@ -317,6 +317,14 @@ message ResponseCheckTx {
   // reap a transaction only after the earlier transactions of all its signers.
   repeated TxSigner cosigners = 19
       [(gogoproto.nullable) = false, (gogoproto.jsontag) = "cosigners,omitempty"];
+
+  // execution_group says when the application runs this transaction within a
+  // block. The application runs the transactions of a block in ascending order
+  // of execution_group, and keeps the order of the proposal within a group.
+  // The mempool reaps a transaction only if no earlier transaction of one of
+  // its signers has a higher execution_group. An application that runs a block
+  // in the order of the proposal leaves it at zero.
+  uint32 execution_group = 20;
 }
 
 message ResponseCommit {

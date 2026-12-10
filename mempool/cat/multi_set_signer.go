@@ -13,8 +13,9 @@ type multiSetSigner struct {
 	// unreapedSequences are the sequences of the signer's txs that are not
 	// reaped yet, in ascending order.
 	unreapedSequences []uint64
-	// reapedBlobTx is true once a BlobTx of the signer is reaped.
-	reapedBlobTx bool
+	// highestReapedGroup is the highest execution group of the signer's
+	// reaped txs.
+	highestReapedGroup uint32
 }
 
 // findMultiSetSigners returns, by address, every signer that cosigned a tx in
@@ -44,9 +45,9 @@ func findMultiSetSigners(multiSignerTxs map[types.TxKey]*wrappedTx, setsBySigner
 }
 
 // breaksSequenceOrder reports whether reaping wtx now would put it ahead of an
-// earlier tx of one of its signers. That is also the case if wtx is not a
-// BlobTx and a BlobTx of one of its signers is reaped, because a block runs
-// BlobTxs last.
+// earlier tx of one of its signers. That is also the case if a reaped tx of
+// one of its signers is in a higher execution group, because the app runs a
+// block in ascending order of execution group.
 func breaksSequenceOrder(wtx *wrappedTx, multiSetSigners map[string]*multiSetSigner) bool {
 	for txSigner := range wtx.signers() {
 		signer, hasSeveralSets := multiSetSigners[string(txSigner.Address)]
@@ -56,8 +57,8 @@ func breaksSequenceOrder(wtx *wrappedTx, multiSetSigners map[string]*multiSetSig
 			continue
 		}
 		hasEarlierTx := signer.unreapedSequences[0] < txSigner.Sequence
-		followsBlobTx := signer.reapedBlobTx && !wtx.isBlobTx
-		if hasEarlierTx || followsBlobTx {
+		runsBeforeReapedTx := wtx.executionGroup < signer.highestReapedGroup
+		if hasEarlierTx || runsBeforeReapedTx {
 			return true
 		}
 	}
@@ -73,6 +74,6 @@ func markReaped(wtx *wrappedTx, multiSetSigners map[string]*multiSetSigner) {
 			continue
 		}
 		signer.unreapedSequences = signer.unreapedSequences[1:]
-		signer.reapedBlobTx = signer.reapedBlobTx || wtx.isBlobTx
+		signer.highestReapedGroup = max(signer.highestReapedGroup, wtx.executionGroup)
 	}
 }

@@ -41,9 +41,10 @@ func TestMarshalJSON(t *testing.T) {
 	assert.Equal(t, r1, r2)
 }
 
-// A client released before ResponseCheckTx had the usage and cosigners fields
-// decodes it strictly, so neither field must appear in the JSON.
-func TestResponseCheckTxJSONOmitsUsageAndCosigners(t *testing.T) {
+// A client released before ResponseCheckTx had the usage, cosigners and
+// execution group fields decodes it strictly, so none of them must appear in
+// the JSON.
+func TestResponseCheckTxJSONOmitsMempoolFields(t *testing.T) {
 	response := ResponseCheckTx{
 		Code:      0,
 		GasWanted: 200000,
@@ -53,6 +54,8 @@ func TestResponseCheckTxJSONOmitsUsageAndCosigners(t *testing.T) {
 		Sequence:  1,
 		Usage:     TxUsage{SdkGas: 48840, SdkMessages: 1},
 		Cosigners: []TxSigner{{Address: []byte("cosigner"), Sequence: 3}},
+		// not zero, so that it would be in the JSON
+		ExecutionGroup: 2,
 	}
 
 	encoded, err := json.Marshal(&response)
@@ -62,6 +65,8 @@ func TestResponseCheckTxJSONOmitsUsageAndCosigners(t *testing.T) {
 	require.NoError(t, json.Unmarshal(encoded, &fields))
 	require.NotContains(t, fields, "usage")
 	require.NotContains(t, fields, "cosigners")
+	require.NotContains(t, fields, "executionGroup")
+	require.NotContains(t, fields, "execution_group")
 
 	// every field an older client knows is still there
 	knownFields := []string{
@@ -81,6 +86,7 @@ func TestResponseCheckTxJSONOmitsUsageAndCosigners(t *testing.T) {
 	expected := response
 	expected.Usage = TxUsage{}
 	expected.Cosigners = nil
+	expected.ExecutionGroup = 0
 	require.Equal(t, expected, decoded)
 }
 
@@ -168,6 +174,7 @@ func TestWriteReadMessage2(t *testing.T) {
 				{Address: []byte("cosigner-1"), Sequence: 3},
 				{Address: []byte("cosigner-2"), Sequence: 7},
 			},
+			ExecutionGroup: 2,
 		},
 		// TODO: add the rest
 	}
