@@ -693,3 +693,59 @@ func TestNodeSetsMempoolBlockLimitsFromInfo(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, limits, txPool.BlockLimits())
 }
+
+// limitsAtSwitchReactor is a block sync reactor that records the limits the
+// mempool has when state sync hands over to it.
+type limitsAtSwitchReactor struct {
+	txPool         *cat.TxPool
+	limitsAtSwitch abci.BlockLimits
+	switched       bool
+}
+
+func (r *limitsAtSwitchReactor) SwitchToBlockSync(sm.State) error {
+	r.limitsAtSwitch = r.txPool.BlockLimits()
+	r.switched = true
+	return nil
+}
+
+// State sync can hand over to consensus without applying a block, so the
+// mempool needs the limits before block sync starts.
+func TestCompleteStateSyncSetsMempoolBlockLimits(t *testing.T) {
+	config := test.ResetTestRoot("node_state_sync_block_limits_test")
+	defer os.RemoveAll(config.RootDir)
+
+	limits := abci.BlockLimits{
+		MaxSdkGas:          100_000_000,
+		MaxSdkMessages:     300,
+		MaxZkProofMessages: 64,
+		MaxIsmSignatures:   2048,
+	}
+	app := &blockLimitsApp{
+		Application: kvstore.NewInMemoryApplication(),
+		blockLimits: limits,
+	}
+	proxyApp := proxy.NewAppConns(proxy.NewLocalClientCreator(app), proxy.NopMetrics())
+	require.NoError(t, proxyApp.Start())
+	defer proxyApp.Stop() //nolint:errcheck // ignore for tests
+
+	var height int64 = 3
+	syncedState, stateDB, _ := state(1, height)
+	stateStore := sm.NewStore(stateDB, sm.StoreOptions{DiscardABCIResponses: false})
+	blockStore := store.NewBlockStore(dbm.NewMemDB())
+	commit := &types.Commit{Height: syncedState.LastBlockHeight}
+
+	txPool := cat.NewTxPool(
+		log.TestingLogger(),
+		config.Mempool,
+		proxyApp.Mempool(),
+		syncedState.LastBlockHeight,
+	)
+	require.Equal(t, abci.BlockLimits{}, txPool.BlockLimits())
+
+	bcR := &limitsAtSwitchReactor{txPool: txPool}
+	err := completeStateSync(log.TestingLogger(), syncedState, commit, stateStore, blockStore, bcR, proxyApp, txPool)
+	require.NoError(t, err)
+
+	require.True(t, bcR.switched)
+	require.Equal(t, limits, bcR.limitsAtSwitch)
+}
