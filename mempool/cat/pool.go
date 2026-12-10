@@ -9,8 +9,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	squaretx "github.com/celestiaorg/go-square/v4/tx"
-
 	abci "github.com/cometbft/cometbft/abci/types"
 	"github.com/cometbft/cometbft/config"
 	"github.com/cometbft/cometbft/libs/log"
@@ -407,7 +405,12 @@ func (txmp *TxPool) tryAddNewTx(tx *types.CachedTx, key types.TxKey, txInfo memp
 		tx, txmp.height.Load(), rsp.GasWanted, rsp.Priority, rsp.Address, rsp.Sequence, txInfo.FromBroadcast,
 	)
 	wtx.usage = rsp.Usage
+<<<<<<< HEAD
 	wtx.isBlobTx = isBlobTx(tx.Tx)
+=======
+	wtx.executionGroup = rsp.ExecutionGroup
+	wtx.cosigners = rsp.Cosigners
+>>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 
 	// Perform the post check
 	err = txmp.postCheck(wtx.tx, rsp)
@@ -485,9 +488,10 @@ func (txmp *TxPool) PeerHasTx(peer uint16, txKey types.TxKey) {
 // A transaction that does not fit is passed over without counting towards
 // any total, so it does not take the place of a transaction that fits.
 //
-// A signer's transactions are reaped only up to the first one that is not a
-// BlobTx and follows a BlobTx of that signer. A block runs every BlobTx after
-// all other transactions, so that transaction could not be in the same block.
+// A signer's transactions are reaped only up to the first one with a lower
+// execution group than one before it. The app runs a block in ascending order
+// of execution group, so that transaction would run ahead of an earlier one
+// and could not be in the same block.
 //
 // If the mempool is empty or has no transactions fitting within the given
 // constraints, the result will also be empty.
@@ -499,8 +503,9 @@ func (txmp *TxPool) ReapMaxBytesMaxGas(maxBytes, maxGas int64) []*types.CachedTx
 	txmp.store.processOrderedTxSets(func(txSets []*txSet) {
 		for _, txSet := range txSets {
 			// Take the longest sequence-ordered prefix of each set that still fits.
-			reapedBlobTx := false
+			highestReapedGroup := uint32(0)
 			for _, wtx := range txSet.txs {
+<<<<<<< HEAD
 				// A block runs every BlobTx after all other txs. A tx that
 				// is not a BlobTx and follows a BlobTx of the same signer
 				// would therefore run before it, with a sequence that is
@@ -509,6 +514,20 @@ func (txmp *TxPool) ReapMaxBytesMaxGas(maxBytes, maxGas int64) []*types.CachedTx
 				// reaped at a later height, once the BlobTx is committed.
 				followsBlobTx := reapedBlobTx && !wtx.isBlobTx
 				if followsBlobTx {
+=======
+				if hasMultiSetSigners && breaksSequenceOrder(wtx, multiSetSigners) {
+					break
+				}
+				// The app runs a block in ascending order of execution
+				// group. A tx in a lower group than an earlier tx of the
+				// same signer would therefore run before it, with a
+				// sequence that is too high, so the app would drop it from
+				// the proposal. Stop here so that it does not use up the
+				// limits. It is reaped at a later height, once the earlier
+				// tx is committed.
+				runsBeforeReapedTx := wtx.executionGroup < highestReapedGroup
+				if runsBeforeReapedTx {
+>>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 					break
 				}
 				if maxBytes >= 0 && totalBytes+wtx.size() > maxBytes ||
@@ -521,19 +540,19 @@ func (txmp *TxPool) ReapMaxBytesMaxGas(maxBytes, maxGas int64) []*types.CachedTx
 				totalBytes += wtx.size()
 				totalGas += wtx.gasWanted
 				keep = append(keep, wtx.tx)
+<<<<<<< HEAD
 				if wtx.isBlobTx {
 					reapedBlobTx = true
+=======
+				highestReapedGroup = wtx.executionGroup
+				if hasMultiSetSigners {
+					markReaped(wtx, multiSetSigners)
+>>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 				}
 			}
 		}
 	})
 	return keep
-}
-
-// isBlobTx reports whether tx is a BlobTx.
-func isBlobTx(tx types.Tx) bool {
-	_, isBlob, err := squaretx.UnmarshalBlobTxNoCopy(tx)
-	return isBlob && err == nil
 }
 
 // ReapMaxTxs returns up to max transactions from the mempool. The results are

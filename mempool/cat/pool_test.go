@@ -79,14 +79,41 @@ func (app *application) CheckTx(ctx context.Context, req *abci.RequestCheckTx) (
 		}, nil
 	}
 
+<<<<<<< HEAD
 	return &abci.ResponseCheckTx{
 		Priority:  priority,
 		Address:   []byte(sender),
 		Code:      abci.CodeTypeOK,
 		GasWanted: 1,
 		Usage:     testTxUsage,
+=======
+	var cosigners []abci.TxSigner
+	if strings.HasPrefix(sender, testCosignedSenderPrefix) {
+		cosigners = []abci.TxSigner{testTxCosigner}
+	}
+
+	var executionGroup uint32
+	if strings.HasPrefix(sender, testExecutionGroupSenderPrefix) {
+		executionGroup = testTxExecutionGroup
+	}
+
+	return &abci.ResponseCheckTx{
+		Priority:       priority,
+		Address:        []byte(sender),
+		Code:           abci.CodeTypeOK,
+		GasWanted:      1,
+		Usage:          testTxUsage,
+		Cosigners:      cosigners,
+		ExecutionGroup: executionGroup,
+>>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 	}, nil
 }
+
+// testExecutionGroupSenderPrefix marks a sender whose txs the test application
+// reports in testTxExecutionGroup.
+const testExecutionGroupSenderPrefix = "grouped"
+
+const testTxExecutionGroup uint32 = 2
 
 // testTxUsage is the usage the test application reports for every valid tx.
 var testTxUsage = abci.TxUsage{SdkGas: 1, SdkMessages: 1}

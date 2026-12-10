@@ -13,6 +13,7 @@ import (
 // seen this transaction, this struct should never be modified
 type wrappedTx struct {
 	// these fields are immutable
+<<<<<<< HEAD
 	tx            *types.CachedTx // the original transaction data
 	height        int64           // height when this transaction was initially checked (for expiry)
 	timestamp     time.Time       // time when transaction was entered (for TTL)
@@ -23,6 +24,19 @@ type wrappedTx struct {
 	usage         abci.TxUsage    // app: what this transaction uses of the per-block limits
 	isBlobTx      bool            // true if the transaction is a BlobTx, which a block orders after every other tx
 	fromBroadcast bool            // true if submitted via local RPC broadcast
+=======
+	tx             *types.CachedTx // the original transaction data
+	height         int64           // height when this transaction was initially checked (for expiry)
+	timestamp      time.Time       // time when transaction was entered (for TTL)
+	gasWanted      int64           // app: gas required to execute this transaction
+	priority       int64           // app: priority value for this transaction
+	sender         []byte          // app: assigned sender label
+	sequence       uint64          // app: sequence number for this transaction
+	usage          abci.TxUsage    // app: what this transaction uses of the per-block limits
+	executionGroup uint32          // app: a block runs its transactions in ascending order of execution group
+	cosigners      []abci.TxSigner // app: the other signers of the tx and their sequences
+	fromBroadcast  bool            // true if submitted via local RPC broadcast
+>>>>>>> be81dae (fix(mempool): [high] order a signer's reaped txs by the app's execution group (#3917))
 }
 
 func newWrappedTx(tx *types.CachedTx, height, gasWanted, priority int64, sender []byte, sequence uint64, fromBroadcast bool) *wrappedTx {
