@@ -7,6 +7,7 @@ import (
 	proptypes "github.com/cometbft/cometbft/consensus/propagation/types"
 	"github.com/cometbft/cometbft/libs/bits"
 	"github.com/cometbft/cometbft/libs/sync"
+	"github.com/cometbft/cometbft/p2p"
 	"github.com/cometbft/cometbft/store"
 	"github.com/cometbft/cometbft/types"
 )
@@ -19,18 +20,27 @@ type proposalData struct {
 	// forwarded is set once this entry's proposal has been handed to
 	// consensus, so each proposal is forwarded at most once.
 	forwarded bool
-	// partCount is the part count the scan last saw and lastProgress when it changed or
-	// the entry was created; the scan reads and writes them under claimMtx.
-	partCount    uint32
-	lastProgress time.Time
+	// windowAt is when the scan last measured the entry's progress and windowCount its part
+	// count then, and judged whether it judged a window yet; the scan reads and writes them
+	// under claimMtx. firstWant is when a want was first sent, in Unix nanoseconds, or zero.
+	windowAt    time.Time
+	windowCount uint32
+	judged      bool
+	firstWant   atomic.Int64
 	// created is when the entry was added; behind marks a tip entry the claim pass also
 	// fetches because peers report the network moved past it.
 	created time.Time
 	behind  bool
-	// handedOff marks a tip entry the claim pass took over because it was idle, not behind.
+	// handedOff marks a tip entry the claim pass took over because it was idle, not behind,
+	// at handedAt, and widen is how many more peers it fans out to for each window without
+	// progress since.
 	handedOff bool
+	handedAt  time.Time
+	widen     int
 	// committed marks the entry MarkCommitted named as the height's committed block.
 	committed bool
+	// from is the peer that sent the entry's compact block, if any.
+	from p2p.ID
 }
 
 // newProposalData returns an entry for cb whose parts are tracked in block.
@@ -40,8 +50,8 @@ func newProposalData(cb *proptypes.CompactBlock, block *proptypes.CombinedPartSe
 		compactBlock: cb,
 		block:        block,
 		maxRequests:  bits.NewBitArray(int(block.Total())),
-		partCount:    block.Count(),
-		lastProgress: now,
+		windowAt:     now,
+		windowCount:  block.Count(),
 		created:      now,
 	}
 }
@@ -108,6 +118,15 @@ func (p *ProposalCache) AddProposal(cb *proptypes.CompactBlock) (added bool) {
 
 	p.setCurrentProposalPartsCount(int64(block.Total()))
 	return true
+}
+
+// setFrom records peer as the sender of cb's entry unless one is recorded.
+func (p *ProposalCache) setFrom(cb *proptypes.CompactBlock, peer p2p.ID) {
+	p.pmtx.Lock()
+	defer p.pmtx.Unlock()
+	if prop := p.proposals[cb.Proposal.Height][cb.Proposal.Round]; prop != nil && prop.from == "" && sameProposalIdentity(prop, cb) {
+		prop.from = peer
+	}
 }
 
 // claimForward reports whether cb's proposal should be forwarded to
@@ -241,12 +260,6 @@ func (p *ProposalCache) safeRelevant(height int64, round int32) bool {
 	p.pmtx.Lock()
 	defer p.pmtx.Unlock()
 	return p.relevant(height, round)
-}
-
-// isCatchup reports whether the entry at height and round is a catch-up entry.
-func (p *ProposalCache) isCatchup(height int64, round int32) bool {
-	_, catchup, _ := p.entryAt(height, round)
-	return catchup
 }
 
 // entryAt returns the entry at height and round, or nil, and whether it is a catch-up

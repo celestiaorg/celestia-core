@@ -2,7 +2,9 @@ package propagation
 
 import (
 	"bytes"
+	"math"
 	"math/rand"
+	"slices"
 	"sort"
 	"time"
 
@@ -28,11 +30,11 @@ func (blockProp *Reactor) retry(only *proposalData) {
 	peers := blockProp.getPeers()
 	blockProp.claimMtx.Lock()
 	defer blockProp.claimMtx.Unlock()
-	blockProp.claimPass(blockProp.sortedUnfinished(), peers, only)
+	blockProp.claimPass(blockProp.sortedUnfinished(), peers, only, nil)
 }
 
 // scan expires requests of every unfinished entry, then claims the unclaimed parts of
-// catch-up entries.
+// catch-up entries and lets drained claimants take over from slow ones.
 func (blockProp *Reactor) scan() {
 	if !blockProp.started.Load() {
 		return
@@ -42,21 +44,25 @@ func (blockProp *Reactor) scan() {
 	peers := blockProp.getPeers()
 	// before expiry, so a behind tip's expired requests are not asked of other announcers.
 	blockProp.catchUpBehindTip(entries, peers)
-	// after a stall, such as a paused process, expiry and hand-off wait a scan: the heights
-	// and parts peers sent meanwhile are not read yet.
+	// after a stall, such as a paused process, expiry, take-overs and hand-off wait a scan:
+	// the heights and parts peers sent meanwhile are not read yet.
 	stalled := blockProp.stalled()
+	var stolen map[*PeerState]bool
 	if !stalled {
+		stolen = make(map[*PeerState]bool)
 		credits := lastCredits(peers)
 		for _, prop := range entries {
 			for _, peer := range peers {
 				blockProp.expireRequests(peer, prop.compactBlock.Proposal.Height, prop.compactBlock.Proposal.Round, credits)
 			}
 		}
+	} else {
+		blockProp.stallEnd.Store(time.Now().UnixNano())
 	}
 	blockProp.claimMtx.Lock()
 	defer blockProp.claimMtx.Unlock()
-	blockProp.handOffIdleTip(entries, peers, stalled)
-	blockProp.claimPass(entries, peers, nil)
+	blockProp.measureProgress(entries, stalled)
+	blockProp.claimPass(entries, peers, nil, stolen)
 }
 
 // stalled reports whether no scan ended within requestTimeout, or two scan intervals if
@@ -64,6 +70,16 @@ func (blockProp *Reactor) scan() {
 func (blockProp *Reactor) stalled() bool {
 	last := blockProp.lastScan.Load()
 	return last != 0 && time.Since(time.Unix(0, last)) > max(blockProp.requestTimeout, 2*RetryScanInterval)
+}
+
+// busyFrom returns the earliest a peer's busy time may start, the end of our last stall,
+// and whether we are paused: the scan has not yet seen the stall, so a peer's busy time is
+// unknown and it is not charged for our own pause.
+func (blockProp *Reactor) busyFrom() (from time.Time, paused bool) {
+	if blockProp.stalled() {
+		return time.Now(), true
+	}
+	return time.Unix(0, blockProp.stallEnd.Load()), false
 }
 
 // isCurrentTip reports whether prop is the entry at the current height and round and
@@ -81,39 +97,68 @@ func (blockProp *Reactor) isCurrentTipLocked(prop *proposalData) bool {
 		height == blockProp.height && round == blockProp.round
 }
 
-// handOffIdleTip makes the current tip a catch-up entry once no peer holds a request there
-// and it gained no part for requestTimeout: nothing else asks for it when its requester
-// left, a want failed to send or no peer announced it. After a stall it restarts every
-// entry's progress window instead. The caller must hold claimMtx.
-func (blockProp *Reactor) handOffIdleTip(entries []*proposalData, peers []*PeerState, stalled bool) {
+// tipOrHandedOffLocked reports whether prop is the entry at the current height and round,
+// a tip or a handed-off tip. The caller must hold pmtx.
+func (blockProp *Reactor) tipOrHandedOffLocked(prop *proposalData) bool {
+	height, round := prop.compactBlock.Proposal.Height, prop.compactBlock.Proposal.Round
+	return blockProp.proposals[height][round] == prop && (!prop.catchup || prop.handedOff) &&
+		height == blockProp.height && round == blockProp.round
+}
+
+// measureProgress judges each entry's progress over windows of requestTimeout, the first from
+// its first want. A tip that gains too few parts is handed off, a handed-off entry fans out
+// wider. After a stall the windows restart instead. The caller must hold claimMtx.
+func (blockProp *Reactor) measureProgress(entries []*proposalData, stalled bool) {
 	now := time.Now()
 	for _, prop := range entries {
 		if stalled {
-			prop.partCount, prop.lastProgress = prop.block.Count(), now
+			prop.windowAt, prop.windowCount = now, prop.block.Count()
 			continue
 		}
-		if count := prop.block.Count(); count != prop.partCount {
-			prop.partCount, prop.lastProgress = count, now
+		start := prop.windowAt
+		if first := time.Unix(0, prop.firstWant.Load()); !prop.judged && first.After(start) {
+			start = first // nothing was asked before the first want
 		}
-		height, round := prop.compactBlock.Proposal.Height, prop.compactBlock.Proposal.Round
-		if now.Sub(prop.lastProgress) < blockProp.requestTimeout ||
-			!blockProp.isCurrentTip(prop) || prop.block.IsComplete() {
+		if now.Sub(start) < blockProp.requestTimeout {
 			continue
 		}
-		outstanding := 0
-		for _, peer := range peers {
-			outstanding += peer.Claim(height, round).outstanding()
-		}
-		if outstanding > 0 {
+		first := !prop.judged
+		prop.judged = true
+		count := prop.block.Count()
+		gained := int(count) - int(prop.windowCount)
+		prop.windowAt, prop.windowCount = now, count
+		if prop.block.IsComplete() {
 			continue
 		}
-		blockProp.catchUpTip(prop, false)
+		// a window that gains the floor, or every missing original, is not slow.
+		needed := int(countRemainingParts(int(prop.block.Total()), int(count)))
+		if gained >= progressFloor(needed, first) || gained >= countSetParts(prop.block.MissingOriginal()) {
+			continue
+		}
+		if blockProp.isCurrentTip(prop) {
+			blockProp.catchUpTip(prop, false)
+			continue
+		}
+		blockProp.pmtx.Lock()
+		if prop.handedOff && RetryHandOffPeers+prop.widen < retryClaimants() {
+			prop.widen++
+		}
+		blockProp.pmtx.Unlock()
 	}
 }
 
-// catchUpBehindTip makes the tip entry a catch-up entry the claim pass also fetches once the
-// node is behind, and turns a behind entry not yet committed back into the tip once it is
-// not: peer heights are unverified, so they cannot keep it a catch-up entry.
+// progressFloor returns how many parts an entry must gain in a window: a sixteenth of the
+// parts it still needs, from RetryBacklogMin to twice that, or RetryBacklogMin at first.
+func progressFloor(needed int, first bool) int {
+	if first {
+		return RetryBacklogMin
+	}
+	return min(max(RetryBacklogMin, needed/16), 2*RetryBacklogMin)
+}
+
+// catchUpBehindTip makes the tip entry, handed off or not, a catch-up entry the claim pass
+// also fetches once the node is behind, and turns a behind entry not yet committed back into
+// the tip once it is not: peer heights are unverified, so they cannot keep it a catch-up entry.
 func (blockProp *Reactor) catchUpBehindTip(entries []*proposalData, peers []*PeerState) {
 	now := time.Now()
 	for _, prop := range entries {
@@ -121,7 +166,7 @@ func (blockProp *Reactor) catchUpBehindTip(entries []*proposalData, peers []*Pee
 			continue
 		}
 		blockProp.pmtx.Lock()
-		tip := blockProp.isCurrentTipLocked(prop)
+		tip := blockProp.tipOrHandedOffLocked(prop)
 		unverified := prop.behind && !prop.committed
 		blockProp.pmtx.Unlock()
 		if !tip && !unverified {
@@ -173,12 +218,17 @@ func (blockProp *Reactor) restoreTip(prop *proposalData) {
 }
 
 // catchUpTip makes prop, if still the current tip entry, a catch-up entry, marked behind
-// if behind, else handed off.
+// if behind, else handed off. A handed-off tip found behind stops fanning out.
 func (blockProp *Reactor) catchUpTip(prop *proposalData, behind bool) {
 	blockProp.pmtx.Lock()
-	tip := blockProp.isCurrentTipLocked(prop)
+	tip := blockProp.isCurrentTipLocked(prop) || behind && blockProp.tipOrHandedOffLocked(prop)
 	if tip {
 		prop.catchup, prop.behind, prop.handedOff = true, behind, !behind
+		if behind {
+			prop.handedAt, prop.widen = time.Time{}, 0
+		} else {
+			prop.handedAt = time.Now()
+		}
 	}
 	blockProp.pmtx.Unlock()
 	if !tip {
@@ -206,8 +256,27 @@ type entryClaims struct {
 	height        int64
 	round         int32
 	claims        map[*PeerState]claim
+	missing       *bits.BitArray
 	unclaimed     *bits.BitArray
 	claimantCount int
+	// at a fan-out entry each of up to maxClaimants claimants, from first, is asked for
+	// every missing part; elsewhere parts are claimed once, by up to retryClaimants.
+	// Requests from before handedAt do not make a claimant.
+	fanOut       bool
+	from         *PeerState
+	maxClaimants int
+	handedAt     time.Time
+	// unverified marks a behind or current-height entry no commit verified: peers' heights
+	// are not trusted there.
+	unverified bool
+	// missingOf caches the missing originals of entries for one claim pass, or is nil.
+	missingOf map[*proposalData]*bits.BitArray
+}
+
+// joined reports whether c makes its peer a claimant: it holds requests, at a fan-out
+// entry asked since the hand-off.
+func (ec *entryClaims) joined(c claim) bool {
+	return c.outstanding() > 0 && (!ec.fanOut || !c.askedAt.Before(ec.handedAt))
 }
 
 // loadClaims returns the claims at prop if it is a current, incomplete catch-up entry.
@@ -220,36 +289,85 @@ func (blockProp *Reactor) loadClaims(prop *proposalData, peers []*PeerState) *en
 	// skip an entry another block replaced since it was picked, and tip entries.
 	blockProp.pmtx.Lock()
 	current := blockProp.proposals[height][round] == prop && prop.catchup
+	atHeight := height == blockProp.height
+	handedOff, handedAt, behind, from := prop.handedOff, prop.handedAt, prop.behind, prop.from
+	// at the current height, peers reporting a higher one are too few to make it behind.
+	unverified := !prop.committed && (behind || atHeight)
+	maxFanOut := min(RetryHandOffPeers+prop.widen, retryClaimants())
 	blockProp.pmtx.Unlock()
 	if !current {
 		return nil
 	}
-	ec := &entryClaims{prop: prop, height: height, round: round, claims: make(map[*PeerState]claim, len(peers))}
+	ec := &entryClaims{prop: prop, height: height, round: round, claims: make(map[*PeerState]claim, len(peers)),
+		maxClaimants: retryClaimants(), unverified: unverified}
+	var sender *PeerState
 	for _, peer := range peers {
 		c := peer.Claim(height, round)
 		ec.claims[peer] = c
 		if c.outstanding() > 0 {
 			ec.claimantCount++
 		}
+		if from != "" && peer.peer.ID() == from {
+			sender = peer
+		}
 	}
 	// only original parts are requested, not parity parts. Read after the claims, a part
 	// delivered meanwhile is held here, as its request is cleared only once it is added.
-	ec.unclaimed = prop.block.MissingOriginal()
+	ec.missing = prop.block.MissingOriginal()
+	ec.unclaimed = ec.missing
 	for _, c := range ec.claims {
 		if c.outstanding() > 0 {
 			ec.unclaimed = ec.unclaimed.Sub(c.requests)
 		}
 	}
+	// at the current height an idle tip handed off fans out, as the sender may alone hold
+	// it, and so do the few parts nobody claims, as of a dropped push.
+	few := ec.claimantCount == 0 && !behind && countSetParts(ec.missing) <= RetryBacklogMin
+	if ec.fanOut = atHeight && (handedOff || few); ec.fanOut {
+		ec.from, ec.maxClaimants = sender, maxFanOut
+		if handedOff {
+			ec.handedAt, ec.claimantCount = handedAt, 0
+			for _, c := range ec.claims {
+				if ec.joined(c) {
+					ec.claimantCount++
+				}
+			}
+		}
+	}
 	return ec
 }
 
-// candidates returns the accepted peers, existing claimants first, the others in random
-// order.
+// candidates returns the accepted peers, existing claimants first, then the others: those
+// whose last catch-up claim was served before those whose claim expired unserved, above the
+// entry's height before at it, except at an unverified entry, then by held rate, fastest
+// first. The sender of a fan-out entry comes first of all.
 func (ec *entryClaims) candidates(peers []*PeerState) []*PeerState {
 	accepted := shuffle(ec.accepted(peers))
+	rates := make(map[*PeerState]int, len(accepted))
+	above := make(map[*PeerState]bool, len(accepted))
+	unserved := make(map[*PeerState]bool, len(accepted))
+	for _, peer := range accepted {
+		rates[peer] = peer.HeldRate()
+		unserved[peer] = peer.Unserved()
+		above[peer] = !ec.unverified && peer.consensusPeerState.GetHeight() > ec.height
+	}
 	sort.SliceStable(accepted, func(i, j int) bool {
-		return ec.claims[accepted[i]].outstanding() > 0 && ec.claims[accepted[j]].outstanding() == 0
+		p, q := accepted[i], accepted[j]
+		a, b := ec.joined(ec.claims[p]), ec.joined(ec.claims[q])
+		switch {
+		case a || b:
+			return a && !b
+		case unserved[p] != unserved[q]:
+			return unserved[q] // a claim left unserved outranks an unverified height
+		case above[p] != above[q]:
+			return above[p] // a peer at the entry's height may still be fetching it
+		default:
+			return rates[p] > rates[q]
+		}
 	})
+	if i := slices.Index(accepted, ec.from); i > 0 {
+		accepted = slices.Insert(slices.Delete(accepted, i, i+1), 0, ec.from)
+	}
 	return accepted
 }
 
@@ -274,16 +392,67 @@ func (ec *entryClaims) accepted(peers []*PeerState) []*PeerState {
 	return accepted
 }
 
+// cappedRate returns the peer's held rate up to retryWindowMax, as its window and backlog read it.
+func (blockProp *Reactor) cappedRate(peer *PeerState) int {
+	return min(peer.HeldRate(), retryWindowMax())
+}
+
+// window returns how many catch-up parts one peer may have outstanding at an entry: one
+// second of its held rate, clamped to the reactor's window bounds.
+func (blockProp *Reactor) window(peer *PeerState) int {
+	return max(blockProp.cappedRate(peer), retryWindowMin())
+}
+
+// backlog returns the original parts asked of the peer and still missing at incomplete entries
+// above the committed height, and the most it may hold: RetryPeerBacklog of its held rate
+// capped at retryWindowMax, so up to 2*retryWindowMax, and at least RetryBacklogMin. A non-nil cache
+// keeps each entry's missing parts for the rest of a claim pass.
+func (blockProp *Reactor) backlog(peer *PeerState, cache map[*proposalData]*bits.BitArray) (live, limit int) {
+	rate := blockProp.cappedRate(peer)
+	limit = max(RetryBacklogMin, int(math.Ceil(RetryPeerBacklog.Seconds()*float64(rate))))
+	requests := peer.AllRequests()
+	asked := make(map[*proposalData]*bits.BitArray, len(requests))
+	blockProp.pmtx.Lock()
+	committed := int64(0)
+	if blockProp.store != nil {
+		committed = blockProp.store.Height()
+	}
+	for key, parts := range requests {
+		if prop := blockProp.proposals[key.height][key.round]; prop != nil && key.height > committed {
+			asked[prop] = parts
+		}
+	}
+	blockProp.pmtx.Unlock()
+	// a decode holds the part set's lock, so completeness is checked without pmtx.
+	for prop, parts := range asked {
+		if prop.block.IsComplete() {
+			continue
+		}
+		m, ok := cache[prop]
+		if !ok {
+			m = prop.block.MissingOriginal()
+			if cache != nil {
+				cache[prop] = m
+			}
+		}
+		live += countSetParts(parts.And(m))
+	}
+	return live, limit
+}
+
 // claimPass asks peers for the unclaimed parts of the catch-up entries, in order. An entry
 // gains claimants only while no entry at a lower height has unclaimed parts; another round
 // of its height does not hold it. Only the entry only is asked, or every entry if only is nil.
-func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState, only *proposalData) {
+// A non-nil stolen enables take-overs, once per thief.
+func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState, only *proposalData, stolen map[*PeerState]bool) {
 	lower, here, cur := false, false, int64(-1)
+	missingOf := make(map[*proposalData]*bits.BitArray)
 	for _, prop := range entries {
 		ec := blockProp.loadClaims(prop, peers)
 		if ec == nil {
 			continue
 		}
+		ec.missingOf, missingOf[prop] = missingOf, ec.missing
 		if ec.height != cur {
 			lower, here, cur = lower || here, false, ec.height
 		}
@@ -291,7 +460,13 @@ func (blockProp *Reactor) claimPass(entries []*proposalData, peers []*PeerState,
 			cands := ec.candidates(peers)
 			expiredAll := ec.expiredAtAll(cands)
 			for _, peer := range cands {
-				blockProp.claimFor(ec, peer, expiredAll, !lower)
+				blockProp.claimFor(ec, peer, expiredAll, !lower, false)
+			}
+			if ec.claimantCount == 0 && !lower {
+				blockProp.claimFloor(ec, cands, expiredAll)
+			}
+			if stolen != nil && ec.unclaimed.IsEmpty() {
+				blockProp.takeOver(ec, cands, stolen)
 			}
 		}
 		here = here || !ec.unclaimed.IsEmpty()
@@ -315,19 +490,42 @@ func (ec *entryClaims) expiredAtAll(cands []*PeerState) *bits.BitArray {
 	return all
 }
 
-// claimFor asks peer for the lowest unclaimed parts of the entry, up to the window, once half
-// its window there arrived; a new claimant only if newClaimant and the entry has room. Parts
-// expired at the peer only if in expiredAll.
-func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll *bits.BitArray, newClaimant bool) {
-	c := ec.claims[peer]
-	outstanding, window := c.outstanding(), retryWindow()
-	if outstanding > window/2 {
-		return
+// claimFloor asks the first candidate, of the highest held rate as none claims, for
+// RetryBacklogMin parts of an entry nobody claims while no lower entry has unclaimed parts,
+// whatever its backlog: a backlog bound at every candidate must not stall catch-up.
+func (blockProp *Reactor) claimFloor(ec *entryClaims, cands []*PeerState, expiredAll *bits.BitArray) {
+	for _, peer := range cands {
+		blockProp.claimFor(ec, peer, expiredAll, true, true)
+		if ec.claimantCount > 0 {
+			return
+		}
 	}
-	if outstanding == 0 && (!newClaimant || ec.claimantCount >= retryClaimants()) {
+}
+
+// claimFor asks peer for the lowest unclaimed parts of the entry, up to its window and backlog
+// (RetryBacklogMin if floor), once half its window there arrived; a new claimant only if
+// newClaimant and the entry has room. Parts expired at the peer only if in expiredAll.
+func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll *bits.BitArray, newClaimant, floor bool) {
+	c := ec.claims[peer]
+	outstanding, window := c.outstanding(), blockProp.window(peer)
+	joined := ec.joined(c)
+	// a peer holding only requests from before the hand-off joins without waiting on them,
+	// and is asked nothing unless it joins, so the claimants stay bounded.
+	joins := !joined && newClaimant && ec.claimantCount < ec.maxClaimants
+	switch {
+	case joins:
+	case !joined:
+		return
+	case outstanding > window/2:
 		return
 	}
 	parts := ec.unclaimed
+	if ec.fanOut {
+		parts = ec.missing
+		if c.requests != nil {
+			parts = parts.Sub(c.requests)
+		}
+	}
 	if excluded := c.expired; excluded != nil {
 		if expiredAll != nil {
 			excluded = excluded.Sub(expiredAll)
@@ -336,19 +534,24 @@ func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll 
 	}
 	indices := parts.GetTrueIndices()
 	if len(indices) > window-outstanding {
-		indices = indices[:window-outstanding]
+		indices = indices[:max(window-outstanding, 0)]
 	}
 	if len(indices) == 0 {
 		return
 	}
-	asked := bits.NewBitArray(parts.Size())
-	for _, index := range indices {
-		asked.SetIndex(index, true)
+	if floor {
+		indices = indices[:min(len(indices), RetryBacklogMin)]
+	} else if live, limit := blockProp.backlog(peer, ec.missingOf); len(indices) > limit-live {
+		indices = indices[:max(limit-live, 0)]
+		if len(indices) == 0 {
+			return
+		}
 	}
+	asked := bitsOf(parts.Size(), indices)
 	if !blockProp.askParts(ec, peer, asked) {
 		return
 	}
-	if outstanding == 0 {
+	if joins {
 		ec.claimantCount++
 	}
 	ec.unclaimed = ec.unclaimed.Sub(asked)
@@ -357,7 +560,7 @@ func (blockProp *Reactor) claimFor(ec *entryClaims, peer *PeerState, expiredAll 
 // askParts sends peer a catch-up want for parts at the entry and records the claim.
 func (blockProp *Reactor) askParts(ec *entryClaims, peer *PeerState, parts *bits.BitArray) bool {
 	block := ec.prop.block
-	missingPartsCount := countRemainingParts(int(block.Total()), len(block.BitArray().GetTrueIndices()))
+	missingPartsCount := countRemainingParts(int(block.Total()), countSetParts(block.BitArray()))
 	if missingPartsCount == 0 {
 		return false
 	}
@@ -384,6 +587,7 @@ func (blockProp *Reactor) askParts(ec *entryClaims, peer *PeerState, parts *bits
 	} else {
 		c.requests = c.requests.Or(parts)
 	}
+	c.askedAt = time.Now() // as RequestParts did, so this pass takes nothing over from it
 	ec.claims[peer] = c
 	for other := range ec.claims {
 		if other != peer {
@@ -401,7 +605,7 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 		return
 	}
 	c := peer.Claim(height, round)
-	if c.refused || c.outstanding() == 0 || c.outstanding() > retryWindow()/2 {
+	if c.refused || c.outstanding() == 0 || c.outstanding() > blockProp.window(peer)/2 {
 		return
 	}
 	blockProp.claimMtx.Lock()
@@ -415,7 +619,109 @@ func (blockProp *Reactor) refill(peer *PeerState, height int64, round int32) {
 	if c := ec.claims[peer]; c.refused || c.outstanding() == 0 {
 		return
 	}
-	blockProp.claimFor(ec, peer, ec.expiredAtAll(ec.accepted(peers)), true)
+	blockProp.claimFor(ec, peer, ec.expiredAtAll(ec.accepted(peers)), true, false)
+}
+
+// takeOver lets each candidate holding no request at the entry take, once per scan, the
+// highest parts only a slow claimant asked requestTimeout ago holds, up to its window and
+// backlog, see victimFor.
+func (blockProp *Reactor) takeOver(ec *entryClaims, cands []*PeerState, stolen map[*PeerState]bool) {
+	now := time.Now()
+	askedBy := now.Add(-blockProp.requestTimeout)
+	idleBy := now.Add(-catchupTimeout())
+	claimed := blockProp.singleClaimed(ec, askedBy, now)
+	for _, thief := range cands {
+		if len(claimed) == 0 {
+			return
+		}
+		c := ec.claims[thief]
+		if stolen[thief] || c.outstanding() > 0 || c.refused ||
+			ec.claimantCount >= ec.maxClaimants {
+			continue
+		}
+		single := victimFor(claimed, thief.HeldRate(), idleBy, c.expired) // uncapped, unlike cappedRate
+		if single == nil {
+			continue
+		}
+		indices := single.GetTrueIndices()
+		live, limit := blockProp.backlog(thief, ec.missingOf)
+		window := blockProp.window(thief)
+		n := min(len(indices), window, limit-live)
+		if n <= 0 {
+			continue
+		}
+		if blockProp.askParts(ec, thief, bitsOf(single.Size(), indices[len(indices)-n:])) {
+			stolen[thief] = true
+			ec.claimantCount++
+			claimed = blockProp.singleClaimed(ec, askedBy, now)
+		}
+	}
+}
+
+// singleClaim is a claimant's missing parts no other peer was asked for, its rate now, held
+// rate capped at retryWindowMax, when it was last asked or sent a part there, and whether a part
+// arrived there since its last ask.
+type singleClaim struct {
+	parts      *bits.BitArray
+	rate, held int
+	active     time.Time
+	served     bool
+}
+
+// singleClaimed returns the claims of the claimants last asked by askedBy that hold missing
+// parts no other peer was asked for: a younger ask has had no time to be served.
+func (blockProp *Reactor) singleClaimed(ec *entryClaims, askedBy, now time.Time) []singleClaim {
+	var claimed []singleClaim
+	for peer, c := range ec.claims {
+		if c.outstanding() == 0 || c.askedAt.After(askedBy) {
+			continue
+		}
+		single := c.requests.And(ec.missing)
+		for other, oc := range ec.claims {
+			if other != peer && oc.requests != nil {
+				single = single.Sub(oc.requests)
+			}
+		}
+		if !single.IsEmpty() {
+			active := c.askedAt
+			if c.lastPartAt.After(active) {
+				active = c.lastPartAt
+			}
+			claimed = append(claimed, singleClaim{parts: single, rate: peer.Rate(now),
+				held: blockProp.cappedRate(peer), active: active, served: c.lastPartAt.After(c.askedAt)})
+		}
+	}
+	return claimed
+}
+
+// victimFor returns the parts, less those expired at the thief, of the claim a thief of held
+// rate thiefRate takes over, or nil: the slowest claim idle since idleBy or well below that
+// rate, then the largest. A held rate shields only a claim served since its ask.
+func victimFor(claimed []singleClaim, thiefRate int, idleBy time.Time, expired *bits.BitArray) *bits.BitArray {
+	var (
+		best      *bits.BitArray
+		bestRate  int
+		bestCount int
+	)
+	for _, v := range claimed {
+		// a claim with no part for the catch-up timeout is stalled, whatever the rates.
+		shielded := 2*v.rate >= thiefRate || v.served && 3*v.held >= thiefRate
+		if v.active.After(idleBy) && shielded {
+			continue
+		}
+		parts := v.parts
+		if expired != nil {
+			parts = parts.Sub(expired)
+		}
+		n := countSetParts(parts)
+		if n == 0 {
+			continue
+		}
+		if best == nil || v.rate < bestRate || v.rate == bestRate && n > bestCount {
+			best, bestRate, bestCount = parts, v.rate, n
+		}
+	}
+	return best
 }
 
 // AddBlock stores a complete block that has a polka or commit at (height, round), so peers'
@@ -458,7 +764,7 @@ func (blockProp *Reactor) addBlock(height int64, round int32, parts *types.PartS
 		return
 	default:
 		entry.compactBlock, entry.catchup, entry.behind, entry.forwarded = prop.compactBlock, prop.catchup, prop.behind, prop.forwarded
-		entry.handedOff, entry.committed = prop.handedOff, prop.committed
+		entry.handedOff, entry.committed, entry.from = prop.handedOff, prop.committed, prop.from
 	}
 	blockProp.proposals[height][round] = entry
 
@@ -565,6 +871,15 @@ func (blockProp *Reactor) serveCommitted(height int64) {
 	}
 }
 
+// bitsOf returns a bit array of size with the indices set.
+func bitsOf(size int, indices []int) *bits.BitArray {
+	ba := bits.NewBitArray(size)
+	for _, index := range indices {
+		ba.SetIndex(index, true)
+	}
+	return ba
+}
+
 func shuffle[T any](slice []T) []T {
 	n := len(slice)
 	for i := n - 1; i > 0; i-- {
@@ -621,7 +936,7 @@ func (blockProp *Reactor) applyCachedProposalIfAvailable() {
 		blockProp.Logger.Info("applying cached proposal from catchup",
 			"height", currentHeight, "round", cb.Proposal.Round, "peer", peer.peer.ID())
 
-		if blockProp.handleCachedCompactBlock(cb) {
+		if blockProp.handleCachedCompactBlock(cb, peer.peer.ID()) {
 			blockProp.grantPushToCachedSenders(peers, cb)
 			// Clean up the cache entry for this peer only if we successfully applied it.
 			peer.DeleteUnverifiedProposal(currentHeight)
@@ -662,10 +977,10 @@ func (blockProp *Reactor) grantPushToCachedSenders(peers []*PeerState, applied *
 	}
 }
 
-// handleCachedCompactBlock processes a verified cached compact block.
+// handleCachedCompactBlock processes a verified cached compact block, sent by from.
 // Similar to handleCompactBlock but skips validation (already verified) and triggers immediate catchup.
 // Returns true if the cached block was applied.
-func (blockProp *Reactor) handleCachedCompactBlock(cb *proptypes.CompactBlock) bool {
+func (blockProp *Reactor) handleCachedCompactBlock(cb *proptypes.CompactBlock, from p2p.ID) bool {
 	blockProp.Logger.Info("applying cached compact block", "height", cb.Proposal.Height, "round", cb.Proposal.Round)
 
 	// generate (and cache) the proofs from the partset hashes in the compact block
@@ -692,6 +1007,9 @@ func (blockProp *Reactor) handleCachedCompactBlock(cb *proptypes.CompactBlock) b
 			if sameProposalIdentity(prop, cb) {
 				// catchup keeps it in unfinishedHeights: parts are fetched and delayed precommit is skipped.
 				prop.catchup = true
+				if prop.from == "" {
+					prop.from = from
+				}
 				entry = prop
 				// forward the proposal to consensus only if it has not been
 				// forwarded already.
