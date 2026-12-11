@@ -90,6 +90,9 @@ type PeerState struct {
 	// These have NOT been verified via the consensus reactor's verification
 	// function. Limited to MaxUnverifiedProposals entries, keeping lowest heights.
 	unverifiedProposals map[int64]*proptypes.CompactBlock
+
+	// lastCreditAt is when the peer last sent a requested part at any entry.
+	lastCreditAt time.Time
 }
 
 type partData struct {
@@ -131,20 +134,6 @@ func (ps *PeerState) GetConsensusPeerState() PeerStateEditor {
 	ps.mtx.Lock()
 	defer ps.mtx.Unlock()
 	return ps.consensusPeerState
-}
-
-// MaxUnverifiedProposalHeight returns the highest cached unverified proposal height.
-// Returns 0 if none exist.
-func (ps *PeerState) MaxUnverifiedProposalHeight() int64 {
-	ps.mtx.RLock()
-	defer ps.mtx.RUnlock()
-	var max int64
-	for h := range ps.unverifiedProposals {
-		if h > max {
-			max = h
-		}
-	}
-	return max
 }
 
 // Initialize initializes the state for a given height and round in a
@@ -281,16 +270,15 @@ func (d *PeerState) GetRemainingRequests(height int64, round int32) int {
 	return d.remainingRequests[height][round]
 }
 
+// DecreaseConcurrentReqs lowers the concurrent request count by sub, to zero at least. It
+// may run concurrently with other updates of the count.
 func (d *PeerState) DecreaseConcurrentReqs(sub int64) {
-	concurrentReqs := d.concurrentReqs.Load()
-	if concurrentReqs == 0 {
-		return
+	for {
+		current := d.concurrentReqs.Load()
+		if current == 0 || d.concurrentReqs.CompareAndSwap(current, max(current-sub, 0)) {
+			return
+		}
 	}
-	if concurrentReqs < sub {
-		d.concurrentReqs.Store(0)
-		return
-	}
-	d.concurrentReqs.Store(d.concurrentReqs.Load() - sub)
 }
 
 // AddHaves sets the haves for a given height and round.
@@ -790,19 +778,30 @@ func (s *servedParts) isForBlock(blockHash []byte, partCount int) bool {
 }
 
 type partState struct {
-	haves    *bits.BitArray
-	wants    *bits.BitArray
+	haves *bits.BitArray
+	wants *bits.BitArray
+	// requests are outstanding until the part arrives or the peer sends no requested part
+	// for the request timeout. Haves request a part only below ReqLimit outstanding
+	// requests; maxRequests marks the parts at that limit and is cleared when they expire.
 	requests *bits.BitArray
-	// requestedAt is when requests were last added.
+	// requestedAt is when requests were last added to none, or while the peer was serving
+	// (see addRequests), and lastPartAt when the peer last sent a requested part we lacked.
 	requestedAt time.Time
+	lastPartAt  time.Time
 	// everRequested is every part we have asked this peer for. Unlike
 	// requests it is never cleared, so a reply that arrives after its request
 	// expired is still recognized as requested.
 	everRequested *bits.BitArray
+	// credited is the requested parts the peer was credited for, so each counts once.
+	credited *bits.BitArray
 	// pushAllowance is the parts the peer may still send unrequested. It is
 	// granted once, when the peer sends the compact block.
 	pushAllowance []uint32
 	pushGranted   bool
+	// expired is the requests that expired here and were not asked of another peer since;
+	// refused is set when they expired while the peer sent parts at another entry.
+	expired *bits.BitArray
+	refused bool
 }
 
 // newpartState initializes and returns a new partState
@@ -813,6 +812,8 @@ func newpartState(size int, _ int64, _ int32) *partState {
 		requests: bits.NewBitArray(size),
 
 		everRequested: bits.NewBitArray(size),
+		credited:      bits.NewBitArray(size),
+		expired:       bits.NewBitArray(size),
 	}
 }
 
@@ -824,9 +825,13 @@ func (p *partState) addWants(wants *bits.BitArray) {
 	p.wants.AddBitArray(wants)
 }
 
+// addRequests adds the requests. They extend older ones only if the peer sent a part we
+// lacked since those were asked: asking a silent peer for more must not keep it claimant.
 func (p *partState) addRequests(requests *bits.BitArray) {
+	if p.requests.IsEmpty() || !p.lastPartAt.Before(p.requestedAt) {
+		p.requestedAt = time.Now()
+	}
 	p.requests.AddBitArray(requests)
-	p.requestedAt = time.Now()
 	p.everRequested.AddBitArray(requests)
 }
 
@@ -841,20 +846,135 @@ func (p *partState) setWant(part int, wants bool) {
 	p.wants.SetIndex(part, wants)
 }
 
-// ExpireRequests clears the requests for a given height and round if none
-// were added within timeout.
-func (d *PeerState) ExpireRequests(height int64, round int32, timeout time.Duration) {
+// claimClockLocked returns when the peer's requests at height and round were last
+// refreshed: their last request, or a requested part we lacked at any entry up to them.
+// The caller must hold mtx.
+func (d *PeerState) claimClockLocked(height int64, round int32) time.Time {
+	var clock time.Time
+	if rdata := d.state[height][round]; rdata != nil {
+		clock = rdata.requestedAt
+	}
+	for h, rounds := range d.state {
+		if h > height {
+			continue
+		}
+		for r, rdata := range rounds {
+			if (h < height || r <= round) && rdata.lastPartAt.After(clock) {
+				clock = rdata.lastPartAt
+			}
+		}
+	}
+	return clock
+}
+
+// claim is a snapshot of the peer's requests at one entry.
+type claim struct {
+	requests *bits.BitArray // outstanding requests, nil if never asked
+	expired  *bits.BitArray // requests that expired and were not asked elsewhere since
+	refused  bool
+	// clock is when the requests were last refreshed, see claimClockLocked.
+	clock time.Time
+}
+
+// outstanding returns the number of outstanding requests.
+func (c claim) outstanding() int {
+	return countSetParts(c.requests)
+}
+
+// Claim returns a snapshot of the peer's requests at height and round.
+func (d *PeerState) Claim(height int64, round int32) claim {
+	d.mtx.RLock()
+	defer d.mtx.RUnlock()
+	rdata := d.state[height][round]
+	if rdata == nil {
+		return claim{}
+	}
+	return claim{
+		requests: rdata.requests.Copy(),
+		expired:  rdata.expired.Copy(),
+		refused:  rdata.refused,
+		clock:    d.claimClockLocked(height, round),
+	}
+}
+
+// LastCredit returns when the peer last sent a requested part at any entry.
+func (d *PeerState) LastCredit() time.Time {
+	d.mtx.RLock()
+	defer d.mtx.RUnlock()
+	return d.lastCreditAt
+}
+
+// ExpireClaim clears the requests at height and round unless they were refreshed after
+// clock, and returns them, or nil. With mark, they are remembered as expired here and
+// refused records whether the peer sent parts at another entry meanwhile.
+func (d *PeerState) ExpireClaim(height int64, round int32, clock time.Time, mark, refused bool) *bits.BitArray {
 	d.mtx.Lock()
 	defer d.mtx.Unlock()
-	hdata, has := d.state[height]
-	if !has {
+	rdata := d.state[height][round]
+	if rdata == nil || rdata.requests.IsEmpty() || d.claimClockLocked(height, round).After(clock) {
+		return nil
+	}
+	cleared := rdata.requests
+	rdata.requests = bits.NewBitArray(cleared.Size())
+	if mark {
+		rdata.expired = rdata.expired.Or(cleared)
+		rdata.refused = refused
+	}
+	return cleared
+}
+
+// AllRequests returns the outstanding requests at every entry that has some.
+func (d *PeerState) AllRequests() map[partData]*bits.BitArray {
+	d.mtx.RLock()
+	defer d.mtx.RUnlock()
+	all := make(map[partData]*bits.BitArray)
+	for height, rounds := range d.state {
+		for round, rdata := range rounds {
+			if !rdata.requests.IsEmpty() {
+				all[partData{height: height, round: round}] = rdata.requests.Copy()
+			}
+		}
+	}
+	return all
+}
+
+// ClearExpired forgets that the parts expired at the peer, once another peer is asked.
+func (d *PeerState) ClearExpired(height int64, round int32, parts *bits.BitArray) {
+	d.mtx.Lock()
+	defer d.mtx.Unlock()
+	if rdata := d.state[height][round]; rdata != nil {
+		rdata.expired = rdata.expired.Sub(parts)
+	}
+}
+
+// HasRequests reports whether requests to the peer are outstanding at height and round.
+func (d *PeerState) HasRequests(height int64, round int32) bool {
+	d.mtx.RLock()
+	defer d.mtx.RUnlock()
+	rdata := d.state[height][round]
+	return rdata != nil && !rdata.requests.IsEmpty()
+}
+
+// ReceivedPart records a part the peer sent for any request, even an expired one. The
+// first copy of each part clears refused there and, if fresh (a part we lacked at an entry
+// the scan still fetches), keeps the peer's requests outstanding. Requests cleared on
+// expiry stay cleared.
+func (d *PeerState) ReceivedPart(height int64, round int32, index uint32, fresh bool) {
+	d.mtx.Lock()
+	defer d.mtx.Unlock()
+	rdata := d.state[height][round]
+	if rdata == nil || !rdata.everRequested.GetIndex(int(index)) {
 		return
 	}
-	rdata, has := hdata[round]
-	if !has || rdata.requests.IsEmpty() {
+	rdata.requests.SetIndex(int(index), false)
+	if rdata.credited.GetIndex(int(index)) {
 		return
 	}
-	if time.Since(rdata.requestedAt) >= timeout {
-		rdata.requests = bits.NewBitArray(rdata.requests.Size())
+	rdata.credited.SetIndex(int(index), true)
+	now := time.Now()
+	rdata.refused, d.lastCreditAt = false, now
+	// a copy of a part we hold keeps no claim alive: dripping copies would hold its parts.
+	if fresh {
+		rdata.lastPartAt = now
 	}
 }
