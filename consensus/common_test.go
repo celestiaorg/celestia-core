@@ -790,7 +790,7 @@ func ensurePrecommitMatch(t *testing.T, voteCh <-chan cmtpubsub.Message, height 
 func ensureVoteMatch(t *testing.T, voteCh <-chan cmtpubsub.Message, height int64, round int32, hash []byte, voteType cmtproto.SignedMsgType) {
 	t.Helper()
 	select {
-	case <-time.After(ensureTimeout):
+	case <-time.After(ensureVoteTimeout):
 		t.Fatal("Timeout expired while waiting for NewVote event")
 	case msg := <-voteCh:
 		voteEvent, ok := msg.Data().(types.EventDataVote)
