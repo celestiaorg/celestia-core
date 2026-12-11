@@ -715,6 +715,8 @@ func TestHandleCompactBlockForwarding(t *testing.T) {
 			stopSwitchesOnCleanup(t, leakedSwitches)
 			// n2 sends the compact block to n1, which forwards it to n3 only if valid.
 			n1, n2, n3 := reactors[0], reactors[1], reactors[2]
+			// the peers connect in the background; n3 must know n1 before anything is sent.
+			require.Eventually(t, func() bool { return n3.getPeer(n1.self) != nil }, 5*time.Second, 10*time.Millisecond)
 
 			cb, _, _, _ := testCompactBlock(t, sm, pv, 1, 0)
 			tt.setup(n1, cb)

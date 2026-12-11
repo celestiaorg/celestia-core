@@ -59,6 +59,14 @@ type IntrospectivePeer interface {
 	TraceClient() trace.Tracer
 }
 
+// SendQueueSizer is an optional Peer extension that reports how many messages
+// wait in one channel's send queue.
+type SendQueueSizer interface {
+	SendQueueSize(chID byte) int
+}
+
+var _ SendQueueSizer = (*peer)(nil)
+
 //----------------------------------------------------------
 
 // peerConn contains the raw connection and its config.
@@ -429,6 +437,11 @@ func (pc *peerConn) CloseConn() {
 // RemoteAddr returns peer's remote network address.
 func (p *peer) RemoteAddr() net.Addr {
 	return p.peerConn.conn.RemoteAddr() //nolint:staticcheck
+}
+
+// SendQueueSize returns how many messages wait in the channel's send queue.
+func (p *peer) SendQueueSize(chID byte) int {
+	return p.mconn.SendQueueSize(chID)
 }
 
 // CanSend returns true if the send queue is not full, false otherwise.
