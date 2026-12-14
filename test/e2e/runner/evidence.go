@@ -98,9 +98,16 @@ func InjectEvidence(ctx context.Context, r *rand.Rand, testnet *e2e.Testnet, amo
 	// The pool keeps one piece of duplicate vote evidence per validator and
 	// height, so each piece must be for a different validator or height.
 	targets := &duplicateVoteTargets{
-		privVals:  privVals,
-		minHeight: lowestDuplicateVoteHeight(testnet.InitialHeight, evidenceHeight, earliestHeights),
-		height:    evidenceHeight + 1,
+		privVals:        privVals,
+		initialHeight:   testnet.InitialHeight,
+		earliestHeights: earliestHeights,
+		latest: func() (int64, error) {
+			status, err := client.Status(ctx)
+			if err != nil {
+				return 0, err
+			}
+			return status.SyncInfo.LatestBlockHeight, nil
+		},
 		fetch: func(height int64) (time.Time, *types.ValidatorSet, error) {
 			block, err := client.Block(ctx, &height)
 			if err != nil {
@@ -277,8 +284,8 @@ func earliestBlockHeights(ctx context.Context, testnet *e2e.Testnet) ([]int64, e
 // vote evidence for. It is in the newer half of the evidence age window, so
 // that the evidence is committed before it expires, and at or above the
 // earliest block of every node, so that every node can verify the evidence.
-func lowestDuplicateVoteHeight(initialHeight, evidenceHeight int64, earliestHeights []int64) int64 {
-	lowest := max(initialHeight, evidenceHeight-e2e.EvidenceAgeHeight/2)
+func lowestDuplicateVoteHeight(initialHeight, latestHeight int64, earliestHeights []int64) int64 {
+	lowest := max(initialHeight, latestHeight-e2e.EvidenceAgeHeight/2)
 	for _, h := range earliestHeights {
 		lowest = max(lowest, h)
 	}
@@ -289,12 +296,18 @@ var errNoDuplicateVoteTarget = errors.New("no height left to generate duplicate 
 
 // duplicateVoteTargets generates duplicate vote evidence for a different
 // (height, validator) pair each time. It uses every validator at a height, then
-// moves one height down.
+// moves to the newest unused height. The chain keeps growing while the runner
+// sends evidence, so it reads the latest height each time it moves. This keeps
+// each piece of evidence far enough from expiry, also when sending takes many
+// blocks.
 type duplicateVoteTargets struct {
-	privVals  []types.MockPV
-	minHeight int64
-	fetch     func(height int64) (time.Time, *types.ValidatorSet, error)
+	privVals        []types.MockPV
+	initialHeight   int64
+	earliestHeights []int64
+	latest          func() (int64, error)
+	fetch           func(height int64) (time.Time, *types.ValidatorSet, error)
 
+	used   map[int64]bool
 	height int64
 	time   time.Time
 	valSet *types.ValidatorSet
@@ -313,17 +326,37 @@ func (d *duplicateVoteTargets) generate(chainID string) (*types.DuplicateVoteEvi
 				}
 			}
 		}
-		if d.height-1 < d.minHeight {
-			return nil, errNoDuplicateVoteTarget
-		}
-		d.height--
-		var err error
-		d.time, d.valSet, err = d.fetch(d.height)
+		height, err := d.nextHeight()
 		if err != nil {
 			return nil, err
 		}
+		d.time, d.valSet, err = d.fetch(height)
+		if err != nil {
+			return nil, err
+		}
+		d.height = height
 		d.next = 0
 	}
+}
+
+// nextHeight marks and returns the newest unused height that is not too close
+// to expiry at the latest height.
+func (d *duplicateVoteTargets) nextHeight() (int64, error) {
+	latest, err := d.latest()
+	if err != nil {
+		return 0, err
+	}
+	if d.used == nil {
+		d.used = make(map[int64]bool)
+	}
+	lowest := lowestDuplicateVoteHeight(d.initialHeight, latest, d.earliestHeights)
+	for h := latest; h >= lowest; h-- {
+		if !d.used[h] {
+			d.used[h] = true
+			return h, nil
+		}
+	}
+	return 0, errNoDuplicateVoteTarget
 }
 
 // generateDuplicateVoteEvidence returns duplicate vote evidence against the
