@@ -61,9 +61,10 @@ func TestDuplicateVoteTargets(t *testing.T) {
 
 	var fetched []int64
 	targets := &duplicateVoteTargets{
-		privVals:  privVals,
-		minHeight: 8,
-		height:    11,
+		privVals:        privVals,
+		initialHeight:   1,
+		earliestHeights: []int64{8},
+		latest:          func() (int64, error) { return 10, nil },
 		fetch: func(height int64) (time.Time, *types.ValidatorSet, error) {
 			fetched = append(fetched, height)
 			return evTime, valSet, nil
@@ -98,9 +99,10 @@ func TestDuplicateVoteTargets(t *testing.T) {
 func TestDuplicateVoteTargetsMinHeightIsUsed(t *testing.T) {
 	privVals, valSet := targetsFixture(t, 1)
 	targets := &duplicateVoteTargets{
-		privVals:  privVals,
-		minHeight: 5,
-		height:    6,
+		privVals:        privVals,
+		initialHeight:   1,
+		earliestHeights: []int64{5},
+		latest:          func() (int64, error) { return 5, nil },
 		fetch: func(int64) (time.Time, *types.ValidatorSet, error) {
 			return time.Now(), valSet, nil
 		},
@@ -116,13 +118,60 @@ func TestDuplicateVoteTargetsFetchError(t *testing.T) {
 	privVals, _ := targetsFixture(t, 1)
 	fetchErr := errors.New("height 9 is not available, lowest height is 10")
 	targets := &duplicateVoteTargets{
-		privVals:  privVals,
-		minHeight: 1,
-		height:    10,
+		privVals:      privVals,
+		initialHeight: 1,
+		latest:        func() (int64, error) { return 10, nil },
 		fetch: func(int64) (time.Time, *types.ValidatorSet, error) {
 			return time.Time{}, nil, fetchErr
 		},
 	}
 	_, err := targets.generate("test-chain")
 	require.ErrorIs(t, err, fetchErr)
+}
+
+func TestDuplicateVoteTargetsLatestError(t *testing.T) {
+	privVals, _ := targetsFixture(t, 1)
+	latestErr := errors.New("node is down")
+	targets := &duplicateVoteTargets{
+		privVals:      privVals,
+		initialHeight: 1,
+		latest:        func() (int64, error) { return 0, latestErr },
+		fetch: func(int64) (time.Time, *types.ValidatorSet, error) {
+			t.Fatal("fetch must not be called")
+			return time.Time{}, nil, nil
+		},
+	}
+	_, err := targets.generate("test-chain")
+	require.ErrorIs(t, err, latestErr)
+}
+
+// The chain keeps growing while the runner sends evidence. Each piece of
+// duplicate vote evidence must be recent when it is made, not only when the
+// runner starts, or it can expire before a block includes it.
+func TestDuplicateVoteTargetsFollowChainHeight(t *testing.T) {
+	const chainID = "test-chain"
+	privVals, valSet := targetsFixture(t, 4)
+	latest := int64(64)
+	targets := &duplicateVoteTargets{
+		privVals:      privVals,
+		initialHeight: 1,
+		latest:        func() (int64, error) { return latest, nil },
+		fetch: func(int64) (time.Time, *types.ValidatorSet, error) {
+			return time.Now(), valSet, nil
+		},
+	}
+
+	seen := map[pair]bool{}
+	for i := 0; i < 17; i++ {
+		ev, err := targets.generate(chainID)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, ev.Height(), latest-e2e.EvidenceAgeHeight/2,
+			"evidence %d is too close to expiry at chain height %d", i, latest)
+		require.LessOrEqual(t, ev.Height(), latest)
+		p := pair{ev.Height(), ev.VoteA.ValidatorAddress.String()}
+		require.False(t, seen[p], "duplicate (height, validator) pair %v", p)
+		seen[p] = true
+		// The chain advances by about one block for each piece of evidence.
+		latest++
+	}
 }
