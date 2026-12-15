@@ -102,6 +102,11 @@ liveness-full: deps
 WITNESS := ./expect_witness.sh $(QUINT) run $(INST) --main fixedTraced --max-samples 50000 --max-steps 40
 REPLAY_TRACES ?= 200
 REPLAY_STEPS  ?= 50
+# a fresh seed per run, printed so that a failing run's traces can be
+# generated again: make replay REPLAY_SEED=<seed>
+ifndef REPLAY_SEED
+REPLAY_SEED := 0x$(shell od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+endif
 
 # representative ITF traces: one per scenario test, plus random runs of the
 # fixed model.
@@ -138,9 +143,11 @@ traces: deps
 # TestMBT*).
 replay: deps
 	rm -rf _replay && mkdir -p _replay
-	$(QUINT) run $(INST) --main fixedTraced --max-samples $(REPLAY_TRACES) --n-traces $(REPLAY_TRACES) \
+	@echo "replay seed: $(REPLAY_SEED) (generate the same traces with: make replay REPLAY_SEED=$(REPLAY_SEED))"
+	$(QUINT) run $(INST) --main fixedTraced --seed $(REPLAY_SEED) --max-samples $(REPLAY_TRACES) --n-traces $(REPLAY_TRACES) \
 	  --max-steps $(REPLAY_STEPS) --out-itf '_replay/t_{seq}.itf.json'
-	cd ../../.. && MBT_TRACE_DIR='$(CURDIR)/_replay' go test -count=1 -run 'TestMBT' ./consensus/propagation
+	cd ../../.. && MBT_TRACE_DIR='$(CURDIR)/_replay' go test -count=1 -run 'TestMBT' ./consensus/propagation \
+	  || { echo "replay failed with seed $(REPLAY_SEED): make replay REPLAY_SEED=$(REPLAY_SEED)"; exit 1; }
 
 clean:
 	rm -rf _apalache-out _replay

@@ -266,6 +266,7 @@ make verify-cap2      # verify with capacities 2 (wants a larger machine; see re
 make liveness-full    # L1 on rounds 0 and 1 (about 47 min)
 make traces           # rewrites traces/
 make replay           # conformance: fresh random traces and traces/ replayed against the Go reactor
+make replay REPLAY_SEED=0x...  # the same, with the traces of the seed a run printed
 ```
 
 Pinned: quint 0.34.0, Apalache 0.62.4 (its jar carries the TLC that
