@@ -230,35 +230,16 @@ func (s *dbs) Prune(size uint16) error {
 	numToPrune := sSize - size
 
 	// 2) Iterate over headers and perform a batch operation.
-	itr, err := s.db.Iterator(
-		s.lbKey(1),
-		append(s.lbKey(1<<63-1), byte(0x00)),
-	)
-	if err != nil {
-		return err
-	}
-	defer itr.Close()
-
 	b := s.db.NewBatch()
 	defer b.Close()
 
-	pruned := 0
-	for itr.Valid() && numToPrune > 0 {
-		key := itr.Key()
-		_, height, ok := parseLbKey(key)
-		if ok {
-			if err = b.Delete(s.lbKey(height)); err != nil {
-				return err
-			}
-		}
-		itr.Next()
-		numToPrune--
-		pruned++
-	}
-	if err = itr.Error(); err != nil {
+	pruned, err := s.batchDeleteOldest(b, numToPrune)
+	if err != nil {
 		return err
 	}
 
+	// The iterator is closed now. A MemDB iterator holds the DB read lock
+	// until it is closed, so writing the batch earlier would deadlock.
 	err = b.WriteSync()
 	if err != nil {
 		return err
@@ -275,6 +256,34 @@ func (s *dbs) Prune(size uint16) error {
 	}
 
 	return nil
+}
+
+// batchDeleteOldest adds deletes for the numToPrune oldest light blocks to b.
+// It closes its iterator before it returns.
+func (s *dbs) batchDeleteOldest(b dbm.Batch, numToPrune uint16) (int, error) {
+	itr, err := s.db.Iterator(
+		s.lbKey(1),
+		append(s.lbKey(1<<63-1), byte(0x00)),
+	)
+	if err != nil {
+		return 0, err
+	}
+	defer itr.Close()
+
+	pruned := 0
+	for itr.Valid() && numToPrune > 0 {
+		key := itr.Key()
+		_, height, ok := parseLbKey(key)
+		if ok {
+			if err = b.Delete(s.lbKey(height)); err != nil {
+				return 0, err
+			}
+		}
+		itr.Next()
+		numToPrune--
+		pruned++
+	}
+	return pruned, itr.Error()
 }
 
 // Size returns the number of header & validator set pairs.
