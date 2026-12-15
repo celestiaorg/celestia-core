@@ -580,6 +580,39 @@ func TestTxPool_Flush(t *testing.T) {
 	require.Equal(t, int64(0), txmp.SizeBytes())
 }
 
+// TestTxPool_FlushWaitsForLock checks that Flush does not empty the pool while
+// another caller (e.g. BlockExecutor.Commit running Update) holds the lock.
+// Otherwise Update can see a non-empty pool and then panic in
+// recheckTransactions after Flush has emptied it.
+func TestTxPool_FlushWaitsForLock(t *testing.T) {
+	txmp := setup(t, 0)
+	checkTxs(t, txmp, 10, 0)
+	require.Equal(t, 10, txmp.Size())
+
+	txmp.Lock()
+	done := make(chan struct{})
+	go func() {
+		txmp.Flush()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		txmp.Unlock()
+		t.Fatal("Flush emptied the pool while the pool lock was held")
+	case <-time.After(200 * time.Millisecond):
+	}
+	require.Equal(t, 10, txmp.Size())
+
+	txmp.Unlock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Flush did not finish after the pool lock was released")
+	}
+	require.Zero(t, txmp.Size())
+}
+
 func TestTxPool_ReapMaxBytesMaxGas(t *testing.T) {
 	txmp := setup(t, 0)
 	tTxs := checkTxs(t, txmp, 100, 0) // all txs request 1 gas unit
