@@ -127,6 +127,30 @@ func Test_Prune(t *testing.T) {
 	assert.EqualValues(t, 7, dbStore.Size())
 }
 
+// Test_PruneFewOfMany prunes a few blocks out of more than a MemDB iterator
+// buffers. Prune must not hold its iterator open while it writes the batch.
+func Test_PruneFewOfMany(t *testing.T) {
+	dbStore := New(dbm.NewMemDB(), "Test_PruneFewOfMany")
+	for i := int64(1); i <= 100; i++ {
+		require.NoError(t, dbStore.SaveLightBlock(randLightBlock(i)))
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- dbStore.Prune(90) }()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Prune did not return")
+	}
+	assert.EqualValues(t, 90, dbStore.Size())
+
+	height, err := dbStore.FirstLightBlockHeight()
+	require.NoError(t, err)
+	assert.EqualValues(t, 11, height)
+}
+
 func Test_Concurrency(t *testing.T) {
 	dbStore := New(dbm.NewMemDB(), "Test_Prune")
 
