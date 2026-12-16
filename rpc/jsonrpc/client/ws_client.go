@@ -381,7 +381,8 @@ func (c *WSClient) reconnectRoutine() {
 		LOOP:
 			for {
 				select {
-				case <-c.reconnectAfter:
+				case err := <-c.reconnectAfter:
+					c.Logger.Debug("dropping stale reconnect request", "err", err)
 				default:
 					break LOOP
 				}

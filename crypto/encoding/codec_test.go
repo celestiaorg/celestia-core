@@ -2,6 +2,7 @@ package encoding_test
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -42,7 +43,7 @@ func TestPublicKeyWireRoundTrip(t *testing.T) {
 				prefix = []byte{0x22, 0xa0, 0x0f}
 			}
 
-			require.Equal(t, append(prefix, pub.Bytes()...), bz)
+			require.Equal(t, slices.Concat(prefix, pub.Bytes()), bz)
 
 			var decoded pc.PublicKey
 			require.NoError(t, decoded.Unmarshal(bz))

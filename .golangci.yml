@@ -103,6 +103,8 @@ linters:
             - google.golang.org/protobuf/proto
             - github.com/filecoin-project/go-clock
             - github.com/klauspost/reedsolomon
+    goconst:
+      ignore-map-keys: true
     dogsled:
       max-blank-identifiers: 3
     gosec:

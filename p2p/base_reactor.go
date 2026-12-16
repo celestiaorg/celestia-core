@@ -365,7 +365,7 @@ func ProcessorWithReactor(impl Reactor, baseReactor *BaseReactor) ProcessorFunc 
 						}
 					}
 
-					labels := []string{
+					labels := []string{ //nolint:prealloc // hot path; left unchanged in the lint upgrade.
 						"peer_id", string(res.Src.ID()),
 						"chID", fmt.Sprintf("%#x", res.ChannelID),
 					}

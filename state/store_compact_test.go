@@ -85,8 +85,8 @@ func TestStateStore_Close_WaitsForCompaction(t *testing.T) {
 	go func() { closeDone <- store.Close() }()
 
 	select {
-	case <-closeDone:
-		t.Fatal("Close returned before compaction finished")
+	case err := <-closeDone:
+		t.Fatalf("Close returned before compaction finished: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
 
