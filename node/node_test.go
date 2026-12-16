@@ -19,6 +19,7 @@ import (
 	dbm "github.com/cometbft/cometbft-db"
 
 	"github.com/cometbft/cometbft/abci/example/kvstore"
+	abcitypes "github.com/cometbft/cometbft/abci/types"
 	cfg "github.com/cometbft/cometbft/config"
 	"github.com/cometbft/cometbft/crypto/ed25519"
 	"github.com/cometbft/cometbft/evidence"
@@ -149,6 +150,58 @@ func TestNodeSoftwareVersion(t *testing.T) {
 	}
 	assert.Equal(t, version.TMCoreSemVer+"-celestia-app.10.6.0", nodeSoftwareVersion("v10.6.0"))
 	assert.Equal(t, version.TMCoreSemVer+"-celestia-app.10.6.0-mocha+abc", nodeSoftwareVersion("10.6.0-mocha+abc"))
+}
+
+func TestNodeStateSyncAdvertisesSoftwareVersion(t *testing.T) {
+	config := test.ResetTestRoot("node_statesync_software_version_test")
+	defer os.RemoveAll(config.RootDir)
+	testFreeConfig(t, config)
+	config.StateSync.Enable = true
+	// A key outside the genesis validator set, so the node does not skip
+	// state sync as the only validator.
+	privval.GenFilePV(config.PrivValidatorKeyFile(), config.PrivValidatorStateFile()).Save()
+
+	n, err := DefaultNewNode(config, log.TestingLogger())
+	require.NoError(t, err)
+	require.True(t, n.stateSync)
+
+	// The default config uses the kvstore app, which reports ABCIVersion.
+	assert.Equal(t, version.TMCoreSemVer+"-celestia-app."+version.ABCIVersion,
+		n.nodeInfo.(p2p.DefaultNodeInfo).Version)
+}
+
+// stuckInfoApp never answers Info until released.
+type stuckInfoApp struct {
+	*kvstore.Application
+	release chan struct{}
+}
+
+func (a stuckInfoApp) Info(ctx context.Context, req *abcitypes.RequestInfo) (*abcitypes.ResponseInfo, error) {
+	<-a.release
+	return a.Application.Info(ctx, req)
+}
+
+func TestNodeStateSyncStartsWhenAppInfoHangs(t *testing.T) {
+	config := test.ResetTestRoot("node_statesync_info_hangs_test")
+	defer os.RemoveAll(config.RootDir)
+	testFreeConfig(t, config)
+	config.StateSync.Enable = true
+	pv := privval.GenFilePV(config.PrivValidatorKeyFile(), config.PrivValidatorStateFile())
+	pv.Save()
+	nodeKey, err := p2p.LoadOrGenNodeKey(config.NodeKeyFile())
+	require.NoError(t, err)
+
+	app := stuckInfoApp{kvstore.NewInMemoryApplication(), make(chan struct{})}
+	defer close(app.release)
+
+	start := time.Now()
+	n, err := NewNode(config, pv, nodeKey, proxy.NewLocalClientCreator(app),
+		DefaultGenesisDocProviderFunc(config), cfg.DefaultDBProvider,
+		DefaultMetricsProvider(config.Instrumentation), log.TestingLogger())
+	require.NoError(t, err)
+	require.True(t, n.stateSync)
+	assert.Less(t, time.Since(start), 5*time.Second)
+	assert.Equal(t, version.TMCoreSemVer, n.nodeInfo.(p2p.DefaultNodeInfo).Version)
 }
 
 func TestNodeInfoAdvertisesAllReactorChannels(t *testing.T) {

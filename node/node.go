@@ -28,6 +28,7 @@ import (
 	"github.com/cometbft/cometbft/light"
 	"github.com/cometbft/cometbft/mempool/cat"
 
+	abci "github.com/cometbft/cometbft/abci/types"
 	"github.com/cometbft/cometbft/libs/log"
 	cmtpubsub "github.com/cometbft/cometbft/libs/pubsub"
 	"github.com/cometbft/cometbft/libs/service"
@@ -402,7 +403,6 @@ func NewNodeWithContext(ctx context.Context,
 
 	// Create the handshaker, which calls RequestInfo, sets the AppVersion on the state,
 	// and replays any blocks as necessary to sync CometBFT with the app.
-	// Initial state sync leaves the software version empty until the next startup.
 	consensusLogger := logger.With("module", "consensus")
 	var softwareVersion string
 	if !stateSync {
@@ -418,6 +418,9 @@ func NewNodeWithContext(ctx context.Context,
 		if err != nil {
 			return nil, fmt.Errorf("cannot load state: %w", err)
 		}
+	} else {
+		// State sync skips replay, but the app can still report its release.
+		softwareVersion = appSoftwareVersion(ctx, proxyApp.Query(), consensusLogger)
 	}
 
 	// Determine whether we should do block sync. This must happen after the handshake, since the
@@ -1143,6 +1146,34 @@ func (n *Node) IsListening() bool {
 // NodeInfo returns the Node's Info from the Switch.
 func (n *Node) NodeInfo() p2p.NodeInfo {
 	return n.nodeInfo
+}
+
+// appSoftwareVersion asks the app for its release, waiting at most one
+// second. Some ABCI clients ignore the context, so the call runs in its own
+// goroutine and an app that does not answer in time is not waited for.
+func appSoftwareVersion(ctx context.Context, app proxy.AppConnQuery, logger log.Logger) string {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	type result struct {
+		info *abci.ResponseInfo
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		info, err := app.Info(ctx, proxy.RequestInfo)
+		done <- result{info, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			logger.Debug("Could not read application software version", "err", r.err)
+			return ""
+		}
+		return r.info.Version
+	case <-ctx.Done():
+		logger.Debug("Could not read application software version", "err", ctx.Err())
+		return ""
+	}
 }
 
 // nodeSoftwareVersion advertises the ABCI software release in the existing
