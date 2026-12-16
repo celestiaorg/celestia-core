@@ -414,8 +414,12 @@ func (txmp *TxPool) removeTxByKey(txKey types.TxKey) {
 }
 
 // Flush purges the contents of the mempool and the cache, leaving both empty.
-// The current height is not modified by this operation.
+// The current height is not modified by this operation. It takes the pool
+// lock so it cannot empty the pool while Update is running.
 func (txmp *TxPool) Flush() {
+	txmp.mtx.Lock()
+	defer txmp.mtx.Unlock()
+
 	// Remove all the transactions in the list explicitly, so that the sizes
 	// and indexes get updated properly.
 	size := txmp.Size()
