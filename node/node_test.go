@@ -151,6 +151,24 @@ func TestNodeSoftwareVersion(t *testing.T) {
 	assert.Equal(t, version.TMCoreSemVer+"-celestia-app.10.6.0-mocha+abc", nodeSoftwareVersion("10.6.0-mocha+abc"))
 }
 
+func TestNodeStateSyncAdvertisesSoftwareVersion(t *testing.T) {
+	config := test.ResetTestRoot("node_statesync_software_version_test")
+	defer os.RemoveAll(config.RootDir)
+	testFreeConfig(t, config)
+	config.StateSync.Enable = true
+	// A key outside the genesis validator set, so the node does not skip
+	// state sync as the only validator.
+	privval.GenFilePV(config.PrivValidatorKeyFile(), config.PrivValidatorStateFile()).Save()
+
+	n, err := DefaultNewNode(config, log.TestingLogger())
+	require.NoError(t, err)
+	require.True(t, n.stateSync)
+
+	// The default config uses the kvstore app, which reports ABCIVersion.
+	assert.Equal(t, version.TMCoreSemVer+"-celestia-app."+version.ABCIVersion,
+		n.nodeInfo.(p2p.DefaultNodeInfo).Version)
+}
+
 func TestNodeInfoAdvertisesAllReactorChannels(t *testing.T) {
 	config := test.ResetTestRoot("node_nodeinfo_channels_test")
 	defer os.RemoveAll(config.RootDir)
