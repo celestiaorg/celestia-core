@@ -11,6 +11,9 @@ import (
 	cmtjson "github.com/cometbft/cometbft/libs/json"
 )
 
+// jsonrpcVersion is the JSON-RPC protocol version used in requests and responses.
+const jsonrpcVersion = "2.0"
+
 // a wrapper to emulate a sum type: jsonrpcid = string | int
 // TODO: refactor when Go 2.0 arrives https://github.com/golang/go/issues/19412
 type jsonrpcid interface {
@@ -87,7 +90,7 @@ func (req *RPCRequest) UnmarshalJSON(data []byte) error {
 
 func NewRPCRequest(id jsonrpcid, method string, params json.RawMessage) RPCRequest {
 	return RPCRequest{
-		JSONRPC: "2.0",
+		JSONRPC: jsonrpcVersion,
 		ID:      id,
 		Method:  method,
 		Params:  params,
@@ -196,12 +199,12 @@ func NewRPCSuccessResponse(id jsonrpcid, res interface{}) RPCResponse {
 		rawMsg = json.RawMessage(js)
 	}
 
-	return RPCResponse{JSONRPC: "2.0", ID: id, Result: rawMsg}
+	return RPCResponse{JSONRPC: jsonrpcVersion, ID: id, Result: rawMsg}
 }
 
 func NewRPCErrorResponse(id jsonrpcid, code int, msg string, data string) RPCResponse {
 	return RPCResponse{
-		JSONRPC: "2.0",
+		JSONRPC: jsonrpcVersion,
 		ID:      id,
 		Error:   &RPCError{Code: code, Message: msg, Data: data},
 	}

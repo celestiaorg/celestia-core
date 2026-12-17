@@ -46,10 +46,10 @@ func main() {
 		configFile = os.Args[1]
 	}
 
-	if err := run(configFile); err != nil {
-		logger.Error(err.Error())
-		os.Exit(1)
-	}
+	// run only returns on failure.
+	err := run(configFile)
+	logger.Error(err.Error())
+	os.Exit(1)
 }
 
 // run runs the application - basically like main() with error handling.

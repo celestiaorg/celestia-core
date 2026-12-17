@@ -283,7 +283,8 @@ func TestBlockPoolTimeoutDoesNotHoldLock(t *testing.T) {
 
 	// Drain the pending error so onTimeout can return and the pool can stop.
 	select {
-	case <-errorsCh:
+	case err := <-errorsCh:
+		require.Error(t, err)
 	case <-time.After(time.Second):
 	}
 }
@@ -773,9 +774,9 @@ func TestAddBlockDoesNotDeadlockOnSendError(t *testing.T) {
 
 	select {
 	case <-heightDone:
-		<-errorsCh
+		require.Error(t, <-errorsCh)
 	case <-time.After(500 * time.Millisecond):
-		<-errorsCh
+		require.Error(t, <-errorsCh)
 		<-heightDone
 		t.Fatal("deadlock: AddBlock held pool.mtx while blocked in sendError")
 	}

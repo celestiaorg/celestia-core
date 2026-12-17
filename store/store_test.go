@@ -1080,8 +1080,8 @@ func TestAsyncCompaction(t *testing.T) {
 		closeDone <- bs.Close()
 	}()
 	select {
-	case <-closeDone:
-		t.Fatal("Close returned before in-flight compaction completed")
+	case err := <-closeDone:
+		t.Fatalf("Close returned before in-flight compaction completed: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
 

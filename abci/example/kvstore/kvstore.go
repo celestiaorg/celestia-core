@@ -30,6 +30,14 @@ const (
 	AppVersion      uint64 = 1
 )
 
+// Values of the example events emitted by FinalizeBlock.
+const (
+	indexedEventValue = "index is working"
+	blockEventType    = "begin_event"
+	blockEventKeyFoo  = "foo"
+	blockEventKeyBar  = "bar"
+)
+
 var _ types.Application = (*Application)(nil)
 
 // Application is the kvstore state machine. It complies with the abci.Application interface.
@@ -259,8 +267,8 @@ func (app *Application) FinalizeBlock(_ context.Context, req *types.RequestFinal
 					Attributes: []types.EventAttribute{
 						{Key: "creator", Value: "Cosmoshi Netowoko", Index: true},
 						{Key: "key", Value: key, Index: true},
-						{Key: "index_key", Value: "index is working", Index: true},
-						{Key: "noindex_key", Value: "index is working", Index: false},
+						{Key: "index_key", Value: indexedEventValue, Index: true},
+						{Key: "noindex_key", Value: indexedEventValue, Index: false},
 					},
 				},
 				{
@@ -268,8 +276,8 @@ func (app *Application) FinalizeBlock(_ context.Context, req *types.RequestFinal
 					Attributes: []types.EventAttribute{
 						{Key: "creator", Value: "Cosmoshi", Index: true},
 						{Key: "key", Value: value, Index: true},
-						{Key: "index_key", Value: "index is working", Index: true},
-						{Key: "noindex_key", Value: "index is working", Index: false},
+						{Key: "index_key", Value: indexedEventValue, Index: true},
+						{Key: "noindex_key", Value: indexedEventValue, Index: false},
 					},
 				},
 			},
@@ -292,30 +300,30 @@ func (app *Application) FinalizeBlock(_ context.Context, req *types.RequestFinal
 	if app.state.Height%2 == 0 {
 		response.Events = []types.Event{
 			{
-				Type: "begin_event",
+				Type: blockEventType,
 				Attributes: []types.EventAttribute{
 					{
-						Key:   "foo",
+						Key:   blockEventKeyFoo,
 						Value: "100",
 						Index: true,
 					},
 					{
-						Key:   "bar",
+						Key:   blockEventKeyBar,
 						Value: "200",
 						Index: true,
 					},
 				},
 			},
 			{
-				Type: "begin_event",
+				Type: blockEventType,
 				Attributes: []types.EventAttribute{
 					{
-						Key:   "foo",
+						Key:   blockEventKeyFoo,
 						Value: "200",
 						Index: true,
 					},
 					{
-						Key:   "bar",
+						Key:   blockEventKeyBar,
 						Value: "300",
 						Index: true,
 					},
@@ -325,15 +333,15 @@ func (app *Application) FinalizeBlock(_ context.Context, req *types.RequestFinal
 	} else {
 		response.Events = []types.Event{
 			{
-				Type: "begin_event",
+				Type: blockEventType,
 				Attributes: []types.EventAttribute{
 					{
-						Key:   "foo",
+						Key:   blockEventKeyFoo,
 						Value: "400",
 						Index: true,
 					},
 					{
-						Key:   "bar",
+						Key:   blockEventKeyBar,
 						Value: "300",
 						Index: true,
 					},

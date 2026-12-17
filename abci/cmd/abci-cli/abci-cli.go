@@ -184,12 +184,12 @@ This command opens an interactive console for running any of the other commands
 without opening a new connection each time
 `,
 	Args:      cobra.ExactArgs(0),
-	ValidArgs: []string{"echo", "info", "finalize_block", "check_tx", "prepare_proposal", "process_proposal", "commit", "query"},
+	ValidArgs: []string{cmdNameEcho, cmdNameInfo, cmdNameFinalizeBlock, cmdNameCheckTx, cmdNamePrepareProposal, cmdNameProcessProposal, cmdNameCommit, cmdNameQuery},
 	RunE:      cmdConsole,
 }
 
 var echoCmd = &cobra.Command{
-	Use:   "echo",
+	Use:   cmdNameEcho,
 	Short: "have the application echo a message",
 	Long:  "have the application echo a message",
 	Args:  cobra.ExactArgs(1),
@@ -197,7 +197,7 @@ var echoCmd = &cobra.Command{
 }
 
 var infoCmd = &cobra.Command{
-	Use:   "info",
+	Use:   cmdNameInfo,
 	Short: "get some info about the application",
 	Long:  "get some info about the application",
 	Args:  cobra.ExactArgs(0),
@@ -205,7 +205,7 @@ var infoCmd = &cobra.Command{
 }
 
 var finalizeBlockCmd = &cobra.Command{
-	Use:   "finalize_block",
+	Use:   cmdNameFinalizeBlock,
 	Short: "deliver a block of transactions to the application",
 	Long:  "deliver a block of transactions to the application",
 	Args:  cobra.MinimumNArgs(1),
@@ -213,7 +213,7 @@ var finalizeBlockCmd = &cobra.Command{
 }
 
 var checkTxCmd = &cobra.Command{
-	Use:   "check_tx",
+	Use:   cmdNameCheckTx,
 	Short: "validate a transaction",
 	Long:  "validate a transaction",
 	Args:  cobra.ExactArgs(1),
@@ -221,7 +221,7 @@ var checkTxCmd = &cobra.Command{
 }
 
 var commitCmd = &cobra.Command{
-	Use:   "commit",
+	Use:   cmdNameCommit,
 	Short: "commit the application state and return the Merkle root hash",
 	Long:  "commit the application state and return the Merkle root hash",
 	Args:  cobra.ExactArgs(0),
@@ -240,7 +240,7 @@ var versionCmd = &cobra.Command{
 }
 
 var prepareProposalCmd = &cobra.Command{
-	Use:   "prepare_proposal",
+	Use:   cmdNamePrepareProposal,
 	Short: "prepare proposal",
 	Long:  "prepare proposal",
 	Args:  cobra.MinimumNArgs(0),
@@ -248,7 +248,7 @@ var prepareProposalCmd = &cobra.Command{
 }
 
 var processProposalCmd = &cobra.Command{
-	Use:   "process_proposal",
+	Use:   cmdNameProcessProposal,
 	Short: "process proposal",
 	Long:  "process proposal",
 	Args:  cobra.MinimumNArgs(0),
@@ -256,7 +256,7 @@ var processProposalCmd = &cobra.Command{
 }
 
 var queryCmd = &cobra.Command{
-	Use:   "query",
+	Use:   cmdNameQuery,
 	Short: "query the application state",
 	Long:  "query the application state",
 	Args:  cobra.ExactArgs(1),
@@ -445,21 +445,21 @@ func muxOnCommands(cmd *cobra.Command, pArgs []string) error {
 	cmd.Use = subCommand // for later print statements ...
 
 	switch strings.ToLower(subCommand) {
-	case "check_tx":
+	case cmdNameCheckTx:
 		return cmdCheckTx(cmd, actualArgs)
-	case "commit":
+	case cmdNameCommit:
 		return cmdCommit(cmd, actualArgs)
-	case "finalize_block":
+	case cmdNameFinalizeBlock:
 		return cmdFinalizeBlock(cmd, actualArgs)
-	case "echo":
+	case cmdNameEcho:
 		return cmdEcho(cmd, actualArgs)
-	case "info":
+	case cmdNameInfo:
 		return cmdInfo(cmd, actualArgs)
-	case "query":
+	case cmdNameQuery:
 		return cmdQuery(cmd, actualArgs)
-	case "prepare_proposal":
+	case cmdNamePrepareProposal:
 		return cmdPrepareProposal(cmd, actualArgs)
-	case "process_proposal":
+	case cmdNameProcessProposal:
 		return cmdProcessProposal(cmd, actualArgs)
 	default:
 		return cmdUnimplemented(cmd, pArgs)
@@ -527,6 +527,18 @@ func cmdInfo(cmd *cobra.Command, args []string) error {
 }
 
 const codeBad uint32 = 10
+
+// Names of the ABCI subcommands.
+const (
+	cmdNameEcho            = "echo"
+	cmdNameInfo            = "info"
+	cmdNameFinalizeBlock   = "finalize_block"
+	cmdNameCheckTx         = "check_tx"
+	cmdNamePrepareProposal = "prepare_proposal"
+	cmdNameProcessProposal = "process_proposal"
+	cmdNameCommit          = "commit"
+	cmdNameQuery           = "query"
+)
 
 // Append new txs to application
 func cmdFinalizeBlock(cmd *cobra.Command, args []string) error {
@@ -748,7 +760,7 @@ func printResponse(cmd *cobra.Command, args []string, rsps ...response) {
 		if len(rsp.Data) != 0 {
 			// Do no print this line when using the finalize_block command
 			// because the string comes out as gibberish
-			if cmd.Use != "finalize_block" {
+			if cmd.Use != cmdNameFinalizeBlock {
 				fmt.Printf("-> data: %s\n", rsp.Data)
 			}
 			fmt.Printf("-> data.hex: 0x%X\n", rsp.Data)
@@ -756,7 +768,7 @@ func printResponse(cmd *cobra.Command, args []string, rsps ...response) {
 		if rsp.Log != "" {
 			fmt.Printf("-> log: %s\n", rsp.Log)
 		}
-		if cmd.Use == "process_proposal" {
+		if cmd.Use == cmdNameProcessProposal {
 			fmt.Printf("-> status: %s\n", types.ResponseProcessProposal_ProposalStatus_name[rsp.Status])
 		}
 

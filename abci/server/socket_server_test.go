@@ -27,7 +27,10 @@ func TestHandleRequestsPanicBeforeLock(t *testing.T) {
 	}()
 
 	select {
-	case <-closeConn:
+	case err := <-closeConn:
+		if err == nil {
+			t.Fatal("expected an error on closeConn")
+		}
 	case <-time.After(time.Second):
 		t.Fatal("closeConn not signaled")
 	}

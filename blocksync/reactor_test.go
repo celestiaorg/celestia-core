@@ -684,8 +684,8 @@ func (bcR *ByzantineReactor) Receive(e p2p.Envelope) {
 func makeRandomBlockID() types.BlockID {
 	blockHash := make([]byte, tmhash.Size)
 	partSetHash := make([]byte, tmhash.Size)
-	rand.Read(blockHash)   //nolint: errcheck
-	rand.Read(partSetHash) //nolint: errcheck
+	rand.Read(blockHash)
+	rand.Read(partSetHash)
 	return types.BlockID{Hash: blockHash, PartSetHeader: types.PartSetHeader{Total: 123, Hash: partSetHash}}
 }
 

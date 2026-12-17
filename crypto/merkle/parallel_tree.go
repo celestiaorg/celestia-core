@@ -228,7 +228,7 @@ func trailsFromLeafHashesParallel(leafHashes [][]byte, maxWorkers int) (trails [
 	default:
 		k := getSplitPoint(int64(len(leafHashes)))
 
-		var lefts, rights []*ProofNode
+		var lefts, rights []*ProofNode //nolint:prealloc // assigned from recursive calls, never appended to.
 		var leftRoot, rightRoot *ProofNode
 
 		// Parallelize subtree construction for larger trees

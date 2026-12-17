@@ -17,11 +17,16 @@ import (
 	"github.com/cometbft/cometbft/version"
 )
 
+const (
+	topologyLarge  = "large"
+	abciDelayLarge = "large"
+)
+
 var (
 	// testnetCombinations defines global testnet options, where we generate a
 	// separate testnet for each combination (Cartesian product) of options.
 	testnetCombinations = map[string][]interface{}{
-		"topology":      {"single", "quad", "large"},
+		"topology":      {"single", "quad", topologyLarge},
 		"initialHeight": {0, 1000},
 		"initialState": {
 			map[string]string{},
@@ -49,7 +54,7 @@ var (
 		4 * int(e2e.EvidenceAgeHeight),
 	}
 	evidence          = uniformChoice{0, 1, 10, 20, 200}
-	abciDelays        = uniformChoice{"none", "small", "large"}
+	abciDelays        = uniformChoice{"none", "small", abciDelayLarge}
 	nodePerturbations = probSetChoice{
 		"disconnect": 0.1,
 		"pause":      0.1,
@@ -145,7 +150,7 @@ func generateTestnet(r *rand.Rand, opt map[string]interface{}, upgradeVersion st
 		manifest.ProcessProposalDelay = 100 * time.Millisecond
 		manifest.VoteExtensionDelay = 20 * time.Millisecond
 		manifest.FinalizeBlockDelay = 200 * time.Millisecond
-	case "large":
+	case abciDelayLarge:
 		manifest.PrepareProposalDelay = 200 * time.Millisecond
 		manifest.ProcessProposalDelay = 200 * time.Millisecond
 		manifest.CheckTxDelay = 20 * time.Millisecond
@@ -167,7 +172,7 @@ func generateTestnet(r *rand.Rand, opt map[string]interface{}, upgradeVersion st
 		numValidators = 1
 	case "quad":
 		numValidators = 4
-	case "large":
+	case topologyLarge:
 		// FIXME Networks are kept small since large ones use too much CPU.
 		numSeeds = r.Intn(2)
 		numLightClients = r.Intn(3)

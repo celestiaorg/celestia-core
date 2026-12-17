@@ -451,7 +451,7 @@ func DefaultHTTPClient(remoteAddr string) (*http.Client, error) {
 		Transport: &http.Transport{
 			// Set to true to prevent GZIP-bomb DoS attacks
 			DisableCompression: true,
-			Dial:               dialFn,
+			Dial:               dialFn, //nolint:staticcheck // SA1019: kept for upstream parity; DialContext would change dial cancellation.
 			Proxy:              http.ProxyFromEnvironment,
 		},
 	}

@@ -127,25 +127,24 @@ services:
 	return buf.Bytes(), nil
 }
 
+// composeArgs returns the command line of a Docker Compose command for a testnet.
+func composeArgs(dir string, args []string) []string {
+	return append([]string{"docker", "compose", "-f", filepath.Join(dir, "docker-compose.yml")}, args...)
+}
+
 // ExecCompose runs a Docker Compose command for a testnet.
 func ExecCompose(ctx context.Context, dir string, args ...string) error {
-	return exec.Command(ctx, append(
-		[]string{"docker", "compose", "-f", filepath.Join(dir, "docker-compose.yml")},
-		args...)...)
+	return exec.Command(ctx, composeArgs(dir, args)...)
 }
 
 // ExecCompose runs a Docker Compose command for a testnet and returns the command's output.
 func ExecComposeOutput(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	return exec.CommandOutput(ctx, append(
-		[]string{"docker", "compose", "-f", filepath.Join(dir, "docker-compose.yml")},
-		args...)...)
+	return exec.CommandOutput(ctx, composeArgs(dir, args)...)
 }
 
 // ExecComposeVerbose runs a Docker Compose command for a testnet and displays its output.
 func ExecComposeVerbose(ctx context.Context, dir string, args ...string) error {
-	return exec.CommandVerbose(ctx, append(
-		[]string{"docker", "compose", "-f", filepath.Join(dir, "docker-compose.yml")},
-		args...)...)
+	return exec.CommandVerbose(ctx, composeArgs(dir, args)...)
 }
 
 // Exec runs a Docker command.

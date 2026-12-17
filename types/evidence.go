@@ -484,7 +484,7 @@ func (evl EvidenceList) Has(evidence Evidence) bool {
 // ToABCI converts the evidence list to a slice of the ABCI protobuf messages
 // for use when communicating the evidence to an application.
 func (evl EvidenceList) ToABCI() []abci.Misbehavior {
-	var el []abci.Misbehavior //nolint:prealloc
+	var el []abci.Misbehavior
 	for _, e := range evl {
 		el = append(el, e.ABCI()...)
 	}

@@ -3,6 +3,7 @@ package secp256k1
 import (
 	"bytes"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -18,7 +19,7 @@ func Test_genPrivKey(t *testing.T) {
 	copy(onePadded[32-len(oneB):32], oneB)
 	t.Logf("one padded: %v, len=%v", onePadded, len(onePadded))
 
-	validOne := append(empty, onePadded...)
+	validOne := slices.Concat(empty, onePadded)
 	tests := []struct {
 		name        string
 		notSoRand   []byte
