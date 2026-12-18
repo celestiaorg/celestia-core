@@ -8,6 +8,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 
 	proptypes "github.com/cometbft/cometbft/consensus/propagation/types"
+	"github.com/cometbft/cometbft/crypto"
 	"github.com/cometbft/cometbft/crypto/merkle"
 	"github.com/cometbft/cometbft/libs/bits"
 	"github.com/cometbft/cometbft/libs/trace/schema"
@@ -258,14 +259,27 @@ func (blockProp *Reactor) handleCompactBlock(cb *proptypes.CompactBlock, peer p2
 		return
 	}
 
+	// A copy of the compact block already accepted at the current height and
+	// round is handled as the accepted one, without verifying it again.
+	if accepted := blockProp.acceptedCompactBlock(cb); accepted != nil {
+		blockProp.processValidatedCompactBlock(accepted, peer, proposer)
+		return
+	}
+
 	// Try to validate the compact block
 	err := blockProp.validateCompactBlock(cb)
+	if errors.Is(err, errInvalidCompactBlock) {
+		// It can never become valid, so it is not cached.
+		blockProp.Logger.Debug("dropped invalid compact block", "height", cb.Proposal.Height,
+			"round", cb.Proposal.Round, "err", err, "peer", peer)
+		return
+	}
 	if err != nil {
 		// Validation failed - cache for later if it's for current or future height.
 		// We cache because:
 		// 1. Future height: we don't know the proposer key yet
 		// 2. Current height, wrong round: we may advance to that round later
-		// 3. Wrong proposer: proposer key may not be set yet (catchup scenario)
+		// 3. No proposer: proposer key may not be set yet (catchup scenario)
 		blockProp.pmtx.Lock()
 		currentHeight := blockProp.height
 		blockProp.pmtx.Unlock()
@@ -538,6 +552,11 @@ func chunkIndexes(totalSize, chunkSize int) [][2]int {
 	return chunks
 }
 
+// errInvalidCompactBlock marks a compact block that fails validation for the
+// current height and round, with the proposer known: it can never become
+// valid.
+var errInvalidCompactBlock = errors.New("invalid compact block for the current height and round")
+
 // validateCompactBlock stateful validation of the compact block.
 //
 // It does not check PartsHashes, and from app version 12 the signature does
@@ -561,6 +580,15 @@ func (blockProp *Reactor) validateCompactBlock(cb *proptypes.CompactBlock) error
 		return fmt.Errorf("proposal height %v round %v does not match state height %v round %v", cb.Proposal.Height, cb.Proposal.Round, currentHeight, currentRound)
 	}
 
+	if err := blockProp.verifyCompactBlock(cb, proposer, maxBytes, appVersion); err != nil {
+		return fmt.Errorf("%w: %w", errInvalidCompactBlock, err)
+	}
+	return nil
+}
+
+// verifyCompactBlock checks cb against the proposer, block size limit and app
+// version of the height and round it is for.
+func (blockProp *Reactor) verifyCompactBlock(cb *proptypes.CompactBlock, proposer crypto.PubKey, maxBytes int64, appVersion uint64) error {
 	// the last part is never empty, and decoding rejects a zero length.
 	if cb.LastLen == 0 {
 		return errors.New("invalid last length 0")
