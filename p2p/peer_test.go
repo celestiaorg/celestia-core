@@ -151,7 +151,7 @@ func TestPeerTrySendDoesNotEncodeWithoutRoom(t *testing.T) {
 	server, client := net.Pipe() // the server never reads
 	t.Cleanup(func() { server.Close(); client.Close() })
 
-	chDescs := []*cmtconn.ChannelDescriptor{{ID: testCh, Priority: 1, SendQueueCapacityBytes: 15_000}}
+	chDescs := []*cmtconn.ChannelDescriptor{{ID: testCh, Priority: 1, SendQueueCapacityBytes: 300 << 10}}
 	reactorsByCh := map[byte]Reactor{testCh: NewTestReactor("TestReactor", chDescs, true)}
 	nodeInfo := testNodeInfo(PubKeyToID(ed25519.GenPrivKey().PubKey()), "remote")
 	p := newPeer(newPeerConn(true, false, client, nil), cmtconn.DefaultMConnConfig(), nodeInfo, reactorsByCh, nil,
@@ -161,9 +161,10 @@ func TestPeerTrySendDoesNotEncodeWithoutRoom(t *testing.T) {
 	t.Cleanup(func() { _ = p.Stop() })
 
 	marshals := 0
-	msg := &marshalCountingMsg{size: 10_000, marshals: &marshals}
+	// Larger than the connection's write buffer, so with nothing reading it
+	// cannot be fully written, and its bytes stay counted.
+	msg := &marshalCountingMsg{size: 200 << 10, marshals: &marshals}
 	require.True(t, p.TrySend(Envelope{ChannelID: testCh, Message: msg}))
-	// The first message is queued or stuck mid-write, and stays counted either way.
 	require.False(t, p.CanSend(testCh, msg.size))
 	require.False(t, p.TrySend(Envelope{ChannelID: testCh, Message: msg}))
 	require.Equal(t, 1, marshals, "a TrySend without room must not encode the message")
