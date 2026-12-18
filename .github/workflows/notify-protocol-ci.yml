@@ -68,6 +68,8 @@ jobs:
                     | select(.event == \"push\" or .event == \"schedule\")
                     | {id, created_at, updated_at, status, conclusion, run_attempt}]")
           # A run that ended in success or failure before this run finished.
+          # $u is a jq variable, so it stays in single quotes.
+          # shellcheck disable=SC2016
           done_before='.status == "completed" and (.conclusion == "success" or .conclusion == "failure") and .updated_at <= $u'
           # A newer run finished first, so it already reported main's state; this
           # run is stale and stays quiet (runs on main can overlap).
