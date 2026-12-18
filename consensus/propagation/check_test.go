@@ -83,6 +83,20 @@ func TestCheckDataBytesRejectsWhatValidateBasicRejects(t *testing.T) {
 	}
 }
 
+// Every channel decodes a Message, so every channel must check it first.
+func TestEveryChannelChecksBeforeDecoding(t *testing.T) {
+	cb := honestCompactBlock(t)
+	cb.Blobs = make([]*propproto.TxMetaData, 1000)
+	for i := range cb.Blobs {
+		cb.Blobs[i] = &propproto.TxMetaData{}
+	}
+	b := compactBlockBytes(t, cb)
+	for _, ch := range (&Reactor{}).GetChannels() {
+		require.NotNil(t, ch.RecvMessagePrecheck, "channel %#x", ch.ID)
+		require.Error(t, ch.RecvMessagePrecheck(b), "channel %#x", ch.ID)
+	}
+}
+
 func decodeAndValidate(b []byte) error {
 	var m propproto.Message
 	if err := proto.Unmarshal(b, &m); err != nil {

@@ -14,3 +14,28 @@ message EvidenceListCheck {
     (gogoproto.nullable)   = false
   ];
 }
+
+// EvidenceItemCheck mirrors Evidence for EvidenceCheck. Only the light client
+// attack case is modelled: its validator lists are checked entry by entry.
+message EvidenceItemCheck {
+  LightClientAttackEvidenceCheck light_client_attack_evidence = 2;
+}
+
+message LightClientAttackEvidenceCheck {
+  LightBlockCheck conflicting_block    = 1;
+  repeated bytes  byzantine_validators = 3 [
+    (gogoproto.customtype) = "ValidatorCheck",
+    (gogoproto.nullable)   = false
+  ];
+}
+
+message LightBlockCheck {
+  ValidatorSetCheck validator_set = 2;
+}
+
+message ValidatorSetCheck {
+  repeated bytes validators = 1 [
+    (gogoproto.customtype) = "ValidatorCheck",
+    (gogoproto.nullable)   = false
+  ];
+}

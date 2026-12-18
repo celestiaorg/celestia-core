@@ -89,12 +89,25 @@ func TestCheckEvidenceBytesRejectsWhatValidateBasicRejects(t *testing.T) {
 	}}
 	sameBlockIDs := smallestDuplicateVote()
 	sameBlockIDs.GetDuplicateVoteEvidence().VoteB.BlockID = cmtproto.BlockID{}
+	lunatic, _, _ := makeLunaticEvidence(t, 100, 90, 10, 5, 5, defaultEvidenceTime, defaultEvidenceTime.Add(time.Hour))
+	emptyByzantine := toProto(t, lunatic)
+	lca := emptyByzantine.GetLightClientAttackEvidence()
+	for i := 0; i < 1000; i++ {
+		lca.ByzantineValidators = append(lca.ByzantineValidators, &cmtproto.Validator{})
+	}
+	emptyInSet := toProto(t, lunatic)
+	vals := emptyInSet.GetLightClientAttackEvidence().ConflictingBlock.ValidatorSet
+	for i := 0; i < 1000; i++ {
+		vals.Validators = append(vals.Validators, &cmtproto.Validator{})
+	}
 
 	for name, evs := range map[string][]cmtproto.Evidence{
 		"empty items":                   repeat(cmtproto.Evidence{}, 1000),
 		"duplicate votes with no votes": repeat(emptyVotes, 1000),
 		"a small item after valid ones": append(repeat(toProto(t, dve), 3), cmtproto.Evidence{}),
 		"votes for the same block ID":   {sameBlockIDs},
+		"empty byzantine validators":    {emptyByzantine},
+		"empty validators in the set":   {emptyInSet},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := evidenceListBytes(t, evs...)
