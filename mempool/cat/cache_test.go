@@ -1,6 +1,7 @@
 package cat
 
 import (
+	"math/rand"
 	"sync"
 	"testing"
 	"time"
@@ -818,4 +819,158 @@ func pendingTxInfo(s *SeenTracker, txKey types.TxKey) (signer []byte, sequence u
 	}
 	claim := entry.claims[0]
 	return append([]byte(nil), claim.signer...), claim.sequence, true
+}
+
+func signerQueueKeys(tracker *SeenTracker, signer []byte) []types.TxKey {
+	return seenTrackerKeys(tracker.PendingTxsForSigner(signer))
+}
+
+// TestSeenTrackerOnePeerCannotFlushSignerQueue checks that one peer filling a
+// signer's queue with claims at the lowest sequence does not push out another
+// peer's claims, including the one at that same sequence.
+func TestSeenTrackerOnePeerCannotFlushSignerQueue(t *testing.T) {
+	const honest, flooder uint16 = 1, 2
+	signer := []byte("signer")
+	tracker := NewSeenTracker()
+	tracker.perSignerLimit = 10
+
+	honestKeys := testKeys("honest", 3)
+	for i, key := range honestKeys {
+		require.True(t, tracker.AddPendingTx(key, honest, signer, uint64(5+i)))
+	}
+	for _, key := range testKeys("flood", 2*tracker.perSignerLimit) {
+		require.True(t, tracker.AddPendingTx(key, flooder, signer, 5))
+	}
+
+	queued := signerQueueKeys(tracker, signer)
+	require.Len(t, queued, tracker.perSignerLimit)
+	for _, key := range honestKeys {
+		require.Contains(t, queued, key)
+	}
+	requireClaimCounts(t, tracker)
+}
+
+// TestSeenTrackerCoAnnouncingFloodKeepsHonestClaims checks that a flooder
+// that also announces the honest claims cannot make them its own to evict.
+func TestSeenTrackerCoAnnouncingFloodKeepsHonestClaims(t *testing.T) {
+	const honest, flooder uint16 = 1, 2
+	signer := []byte("signer")
+	tracker := NewSeenTracker()
+	tracker.perSignerLimit = 10
+
+	honestKeys := testKeys("honest", 3)
+	for i, key := range honestKeys {
+		require.True(t, tracker.AddPendingTx(key, honest, signer, uint64(5+i)))
+		require.True(t, tracker.AddPendingTx(key, flooder, signer, uint64(5+i)))
+	}
+	for _, key := range testKeys("flood", 2*tracker.perSignerLimit) {
+		require.True(t, tracker.AddPendingTx(key, flooder, signer, 5))
+	}
+
+	queued := signerQueueKeys(tracker, signer)
+	for _, key := range honestKeys {
+		require.Contains(t, queued, key)
+	}
+	requireClaimCounts(t, tracker)
+}
+
+// TestSeenTrackerFullQueueTakesALighterPeersClaim checks that a claim from a
+// peer backing fewer claims replaces one of the heaviest peer's, even at a
+// higher sequence.
+func TestSeenTrackerFullQueueTakesALighterPeersClaim(t *testing.T) {
+	const honest, flooder uint16 = 1, 2
+	signer := []byte("signer")
+	tracker := NewSeenTracker()
+	tracker.perSignerLimit = 10
+
+	for _, key := range testKeys("flood", tracker.perSignerLimit) {
+		require.True(t, tracker.AddPendingTx(key, flooder, signer, 5))
+	}
+	key := types.Tx("honest").Key()
+	require.True(t, tracker.AddPendingTx(key, honest, signer, 6))
+
+	queued := signerQueueKeys(tracker, signer)
+	require.Len(t, queued, tracker.perSignerLimit)
+	require.Contains(t, queued, key)
+	requireClaimCounts(t, tracker)
+}
+
+// TestSeenTrackerEqualSequencesQueueInOrder checks that claims at the same
+// sequence keep their arrival order, and that with one peer a full queue
+// keeps the earliest.
+func TestSeenTrackerEqualSequencesQueueInOrder(t *testing.T) {
+	const peer uint16 = 1
+	signer := []byte("signer")
+	tracker := NewSeenTracker()
+	tracker.perSignerLimit = 3
+
+	keys := testKeys("same", 5)
+	for _, key := range keys {
+		require.True(t, tracker.AddPendingTx(key, peer, signer, 5))
+	}
+	require.Equal(t, keys[:3], signerQueueKeys(tracker, signer))
+}
+
+// requireClaimCounts checks claimsBySignerPeer against the queues.
+func requireClaimCounts(t *testing.T, tracker *SeenTracker) {
+	t.Helper()
+	want := map[string]map[uint16]int{}
+	for signer, queue := range tracker.pendingTxsBySigner {
+		for _, claim := range queue {
+			for peer := range claim.announcers {
+				if want[signer] == nil {
+					want[signer] = map[uint16]int{}
+				}
+				want[signer][peer]++
+			}
+		}
+	}
+	require.Equal(t, want, tracker.claimsBySignerPeer)
+}
+
+// TestSeenTrackerClaimCountsFollowEveryChange runs random operations that
+// change claims and checks the per-peer claim counts after each.
+func TestSeenTrackerClaimCountsFollowEveryChange(t *testing.T) {
+	tracker, mockClock := newClockTracker(time.Now())
+	tracker.perSignerLimit = 8
+	tracker.perPeerLimit = 20
+	rng := rand.New(rand.NewSource(1))
+	keys := testKeys("k", 30)
+	signers := [][]byte{[]byte("a"), []byte("b")}
+	key := func() types.TxKey { return keys[rng.Intn(len(keys))] }
+	peer := func() uint16 { return uint16(1 + rng.Intn(4)) }
+	signer := func() []byte { return signers[rng.Intn(len(signers))] }
+	for i := 0; i < 20000; i++ {
+		switch rng.Intn(10) {
+		case 0, 1, 2, 3:
+			tracker.AddPendingTx(key(), peer(), signer(), uint64(rng.Intn(6)))
+		case 4:
+			tracker.RecordPendingTxAnnouncement(key(), peer(), signer(), uint64(rng.Intn(6)))
+		case 5:
+			tracker.ClearPendingClaimFrom(key(), peer())
+		case 6:
+			tracker.ClearPendingClaim(key(), signer(), uint64(rng.Intn(6)))
+		case 7:
+			tracker.RemovePeerFromTx(key(), peer())
+		case 8:
+			switch rng.Intn(4) {
+			case 0:
+				tracker.RemovePeer(peer())
+			case 1:
+				tracker.ClearPendingTx(key())
+			case 2:
+				tracker.RemoveKey(key())
+			case 3:
+				mockClock.Add(seenEntryTTL / 4)
+				tracker.PrunePending(mockClock.Now().Add(-seenEntryTTL / 2))
+			}
+		case 9:
+			mockClock.Add(seenEntryTTL / 8)
+			tracker.PruneExpired()
+		}
+		requireClaimCounts(t, tracker)
+		for _, queue := range tracker.pendingTxsBySigner {
+			require.LessOrEqual(t, len(queue), tracker.perSignerLimit)
+		}
+	}
 }
