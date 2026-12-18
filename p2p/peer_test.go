@@ -176,6 +176,44 @@ func TestPeerReportsSendQueueBytesUntilStopped(t *testing.T) {
 		"a stopped peer takes its bytes out of the gauge")
 }
 
+type testHistogram struct {
+	mtx sync.Mutex
+	obs []float64
+}
+
+func (h *testHistogram) With(...string) metrics.Histogram { return h }
+func (h *testHistogram) Observe(v float64)                { h.mtx.Lock(); h.obs = append(h.obs, v); h.mtx.Unlock() }
+func (h *testHistogram) observations() []float64 {
+	h.mtx.Lock()
+	defer h.mtx.Unlock()
+	return append([]float64(nil), h.obs...)
+}
+
+func TestPeerReportsSendQueuePeakWhenStopped(t *testing.T) {
+	server, client := net.Pipe() // the server never reads
+	t.Cleanup(func() { server.Close(); client.Close() })
+
+	chDescs := []*cmtconn.ChannelDescriptor{{ID: testCh, Priority: 1}}
+	reactorsByCh := map[byte]Reactor{testCh: NewTestReactor("TestReactor", chDescs, true)}
+	nodeInfo := testNodeInfo(PubKeyToID(ed25519.GenPrivKey().PubKey()), "remote")
+	p := newPeer(newPeerConn(true, false, client, nil), cmtconn.DefaultMConnConfig(), nodeInfo, reactorsByCh, nil,
+		chDescs, func(Peer, interface{}, string) {}, newMetricsLabelCache())
+	p.SetLogger(log.TestingLogger())
+	peaks := &testHistogram{}
+	p.metrics = NopMetrics()
+	p.metrics.SendQueuePeakBytes = peaks
+	p.metricsTicker.Stop()
+	p.metricsTicker = time.NewTicker(time.Hour) // never ticks during the test
+	require.NoError(t, p.Start())
+
+	msg := &gogotypes.BytesValue{Value: make([]byte, 200<<10)}
+	require.True(t, p.TrySend(Envelope{ChannelID: testCh, Message: msg}))
+	require.NoError(t, p.Stop())
+	require.Eventually(t, func() bool { return len(peaks.observations()) == 1 }, time.Second, time.Millisecond,
+		"a peer stopped before its first tick reports its last period")
+	require.Equal(t, float64(proto.Size(msg)), peaks.observations()[0])
+}
+
 func createOutboundPeerAndPerformHandshake(
 	addr *NetAddress,
 	config *config.P2PConfig,

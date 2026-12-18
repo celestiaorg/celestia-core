@@ -451,17 +451,23 @@ func PeerMetrics(metrics *Metrics) PeerOption {
 
 func (p *peer) metricsReporter() {
 	var sendQueueBytes int64 // this peer's share of SendQueueBytes
-	defer func() { p.metrics.SendQueueBytes.Add(-float64(sendQueueBytes)) }()
+	observe := func(stats cmtconn.SendQueueStats) {
+		p.metrics.SendQueuePeakBytes.Observe(float64(stats.PeakBytes))
+		for _, w := range stats.Waits {
+			p.metrics.SendQueueWaitSeconds.With("chID", fmt.Sprintf("%#x", w.ID)).Observe(w.Wait.Seconds())
+		}
+	}
+	defer func() {
+		observe(p.mconn.TakeSendQueueStats())
+		p.metrics.SendQueueBytes.Add(-float64(sendQueueBytes))
+	}()
 	for {
 		select {
 		case <-p.metricsTicker.C:
 			stats := p.mconn.TakeSendQueueStats()
 			p.metrics.SendQueueBytes.Add(float64(stats.Bytes - sendQueueBytes))
 			sendQueueBytes = stats.Bytes
-			p.metrics.SendQueuePeakBytes.Observe(float64(stats.PeakBytes))
-			for _, w := range stats.Waits {
-				p.metrics.SendQueueWaitSeconds.With("chID", fmt.Sprintf("%#x", w.ID)).Observe(w.Wait.Seconds())
-			}
+			observe(stats)
 
 			queues := make(map[byte]int, len(p.mconn.Status().Channels))
 			status := p.mconn.Status()

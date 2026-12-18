@@ -843,7 +843,7 @@ type ChannelWait struct {
 func (c *MConnection) TakeSendQueueStats() SendQueueStats {
 	stats := SendQueueStats{Bytes: c.sendQueueBytes.Load()}
 	stats.PeakBytes = max(c.sendQueuePeakBytes.Swap(stats.Bytes), stats.Bytes)
-	now := time.Now().UnixNano()
+	now := monoNow()
 	for _, ch := range c.channels {
 		wait := ch.longestWait.Swap(0)
 		if since := ch.sendingSince.Load(); since != 0 {
@@ -855,6 +855,12 @@ func (c *MConnection) TakeSendQueueStats() SendQueueStats {
 	}
 	return stats
 }
+
+// monoStart anchors monoNow, which reads only the monotonic clock: a wall
+// clock change while a message waits must not change its wait.
+var monoStart = time.Now()
+
+func monoNow() int64 { return int64(time.Since(monoStart)) }
 
 func (c *MConnection) addSendQueueBytes(size int64) {
 	total := c.sendQueueBytes.Add(size)
@@ -926,7 +932,7 @@ func (chDesc ChannelDescriptor) FillDefaults() (filled ChannelDescriptor) {
 type queuedMsg struct {
 	bytes      []byte
 	lazy       bool
-	enqueuedAt time.Time
+	enqueuedAt int64 // monoNow
 }
 
 // TODO: lowercase.
@@ -949,9 +955,8 @@ type Channel struct {
 	sendingLazy  bool  // sending never arms the FlushLowLatency timer
 	recentlySent int64 // exponential moving average
 
-	sendingEnqueuedAt time.Time
-	// sendingSince is sendingEnqueuedAt in Unix nanoseconds, 0 when nothing is
-	// being sent, for readers outside the send routine.
+	// sendingSince is when the message being sent was enqueued, in monoNow,
+	// 0 when nothing is being sent.
 	sendingSince atomic.Int64
 	// longestWait is the longest queued-to-last-packet time, in nanoseconds,
 	// since the last TakeSendQueueStats.
@@ -992,7 +997,7 @@ func (ch *Channel) sendBytes(bytes []byte, lazy bool) bool {
 		return false
 	}
 	select {
-	case ch.sendQueue <- queuedMsg{bytes, lazy, time.Now()}:
+	case ch.sendQueue <- queuedMsg{bytes, lazy, monoNow()}:
 		atomic.AddInt32(&ch.sendQueueSize, 1)
 		return true
 	case <-timeout.C:
@@ -1014,7 +1019,7 @@ func (ch *Channel) trySendBytes(bytes []byte, lazy bool) bool {
 		return false
 	}
 	select {
-	case ch.sendQueue <- queuedMsg{bytes, lazy, time.Now()}:
+	case ch.sendQueue <- queuedMsg{bytes, lazy, monoNow()}:
 		atomic.AddInt32(&ch.sendQueueSize, 1)
 		return true
 	default:
@@ -1098,8 +1103,7 @@ func (ch *Channel) isSendPending() bool {
 		m := <-ch.sendQueue
 		ch.sending, ch.sendingLazy = m.bytes, m.lazy
 		ch.sendingSize = len(m.bytes)
-		ch.sendingEnqueuedAt = m.enqueuedAt
-		ch.sendingSince.Store(m.enqueuedAt.UnixNano())
+		ch.sendingSince.Store(m.enqueuedAt)
 	}
 	return true
 }
@@ -1116,8 +1120,7 @@ func (ch *Channel) nextPacketMsg() tmp2p.PacketMsg {
 		atomic.AddInt32(&ch.sendQueueSize, -1) // decrement sendQueueSize
 		ch.releaseSendQueueBytes(ch.sendingSize)
 		ch.sendingSize = 0
-		ch.sendingSince.Store(0)
-		wait := int64(time.Since(ch.sendingEnqueuedAt))
+		wait := monoNow() - ch.sendingSince.Swap(0)
 		for longest := ch.longestWait.Load(); wait > longest; longest = ch.longestWait.Load() {
 			if ch.longestWait.CompareAndSwap(longest, wait) {
 				break
