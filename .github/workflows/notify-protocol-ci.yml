@@ -55,13 +55,19 @@ jobs:
           REPO: ${{ github.repository }}
           WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           CREATED_AT: ${{ github.event.workflow_run.created_at }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
         run: |
           set -euo pipefail
-          # Conclusion of the latest earlier push or scheduled run of this
-          # workflow on main, ignoring cancelled and skipped runs.
-          previous=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs?branch=main&status=completed&per_page=100" \
+          # A re-run keeps its run ID, so its previous attempt is the run to
+          # compare with. Otherwise use the latest earlier push or scheduled
+          # run of this workflow on main, ignoring cancelled and skipped runs.
+          previous=none
+          if (( RUN_ATTEMPT > 1 )); then
+            previous=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$((RUN_ATTEMPT - 1))" --jq '.conclusion // "none"')
+          fi
+          [[ "$previous" == success || "$previous" == failure ]] || previous=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs?branch=main&status=completed&per_page=100" \
             --jq "[.workflow_runs[]
                     | select(.id != $RUN_ID and .created_at < \"$CREATED_AT\")
                     | select(.event == \"push\" or .event == \"schedule\")
