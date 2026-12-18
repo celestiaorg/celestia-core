@@ -61,25 +61,39 @@ jobs:
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
         run: |
           set -euo pipefail
-          # Push and scheduled runs of this workflow on main that had finished
-          # (success or failure) when this run finished.
-          runs=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs?branch=main&status=completed&per_page=100" \
+          # Push and scheduled runs of this workflow on main, except this run.
+          runs=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs?branch=main&per_page=100" \
             --jq "[.workflow_runs[]
-                    | select(.id != $RUN_ID and .updated_at <= \"$UPDATED_AT\")
+                    | select(.id != $RUN_ID)
                     | select(.event == \"push\" or .event == \"schedule\")
-                    | select(.conclusion == \"success\" or .conclusion == \"failure\")
-                    | {created_at, conclusion}]")
+                    | {id, created_at, updated_at, status, conclusion, run_attempt}]")
+          # A run that ended in success or failure before this run finished.
+          done_before='.status == "completed" and (.conclusion == "success" or .conclusion == "failure") and .updated_at <= $u'
           # A newer run finished first, so it already reported main's state; this
           # run is stale and stays quiet (runs on main can overlap).
-          newer=$(jq --arg t "$CREATED_AT" '[.[] | select(.created_at > $t)] | length' <<< "$runs")
+          newer=$(jq --arg t "$CREATED_AT" --arg u "$UPDATED_AT" \
+            "[.[] | select(.created_at > \$t) | select($done_before)] | length" <<< "$runs")
           # A re-run keeps its run ID, so its previous attempt is the run to compare
-          # with. Otherwise use the latest earlier run.
+          # with. Otherwise use the latest earlier run. An earlier run that is
+          # being re-run, or was re-run after this run finished, counts with the
+          # result of its previous attempt.
           previous=none
           if (( RUN_ATTEMPT > 1 )); then
             previous=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$((RUN_ATTEMPT - 1))" --jq '.conclusion // "none"')
           fi
-          [[ "$previous" == success || "$previous" == failure ]] ||
-            previous=$(jq -r --arg t "$CREATED_AT" '[.[] | select(.created_at < $t)] | sort_by(.created_at) | last | .conclusion // "none"' <<< "$runs")
+          if [[ "$previous" != success && "$previous" != failure ]]; then
+            last=$(jq -c --arg t "$CREATED_AT" --arg u "$UPDATED_AT" \
+              "[.[] | select(.created_at < \$t) | select(($done_before) or .run_attempt > 1)]
+               | sort_by(.created_at) | last // {}" <<< "$runs")
+            if jq -e --arg u "$UPDATED_AT" "$done_before" <<< "$last" > /dev/null; then
+              previous=$(jq -r '.conclusion' <<< "$last")
+            elif [[ $(jq -r '.run_attempt // 0' <<< "$last") -gt 1 ]]; then
+              previous=$(gh api "repos/$REPO/actions/runs/$(jq -r '.id' <<< "$last")/attempts/$(( $(jq -r '.run_attempt' <<< "$last") - 1 ))" \
+                --jq '.conclusion // "none"')
+            else
+              previous=none
+            fi
+          fi
           case "$newer:$CONCLUSION:$previous" in
             0:failure:failure) state=still-failing ;;
             0:failure:*) state=failed ;;
