@@ -84,17 +84,23 @@ jobs:
             previous=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$((RUN_ATTEMPT - 1))" --jq '.conclusion // "none"')
           fi
           if [[ "$previous" != success && "$previous" != failure ]]; then
-            last=$(jq -c --arg t "$CREATED_AT" --arg u "$UPDATED_AT" \
+            previous=none
+            # Newest first; skip runs whose result is neither success nor
+            # failure (for example a cancelled attempt) and keep looking.
+            while read -r run; do
+              if jq -e --arg u "$UPDATED_AT" "$done_before" <<< "$run" > /dev/null; then
+                result=$(jq -r '.conclusion' <<< "$run")
+              else
+                result=$(gh api "repos/$REPO/actions/runs/$(jq -r '.id' <<< "$run")/attempts/$(( $(jq -r '.run_attempt' <<< "$run") - 1 ))" \
+                  --jq '.conclusion // "none"')
+              fi
+              if [[ "$result" == success || "$result" == failure ]]; then
+                previous=$result
+                break
+              fi
+            done < <(jq -c --arg t "$CREATED_AT" --arg u "$UPDATED_AT" \
               "[.[] | select(.created_at < \$t) | select(($done_before) or .run_attempt > 1)]
-               | sort_by(.created_at) | last // {}" <<< "$runs")
-            if jq -e --arg u "$UPDATED_AT" "$done_before" <<< "$last" > /dev/null; then
-              previous=$(jq -r '.conclusion' <<< "$last")
-            elif [[ $(jq -r '.run_attempt // 0' <<< "$last") -gt 1 ]]; then
-              previous=$(gh api "repos/$REPO/actions/runs/$(jq -r '.id' <<< "$last")/attempts/$(( $(jq -r '.run_attempt' <<< "$last") - 1 ))" \
-                --jq '.conclusion // "none"')
-            else
-              previous=none
-            fi
+               | sort_by(.created_at) | reverse | .[]" <<< "$runs")
           fi
           case "$newer:$CONCLUSION:$previous" in
             0:failure:failure) state=still-failing ;;
