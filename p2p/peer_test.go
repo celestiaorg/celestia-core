@@ -99,7 +99,7 @@ func TestPeerSend(t *testing.T) {
 		}
 	})
 
-	assert.True(p.CanSend(testCh))
+	assert.True(p.CanSend(testCh, 0))
 	assert.True(p.Send(Envelope{ChannelID: testCh, Message: &p2p.Message{}}))
 }
 
@@ -129,6 +129,44 @@ func TestPeerSendLazy(t *testing.T) {
 	require.NoError(t, server.SetReadDeadline(time.Now().Add(time.Second)))
 	_, err = server.Read(make([]byte, 64))
 	require.NoError(t, err)
+}
+
+// marshalCountingMsg is a proto message of a fixed size that counts how often
+// it is encoded.
+type marshalCountingMsg struct {
+	size     int
+	marshals *int
+}
+
+func (m *marshalCountingMsg) Reset()         {}
+func (m *marshalCountingMsg) String() string { return "marshalCountingMsg" }
+func (m *marshalCountingMsg) ProtoMessage()  {}
+func (m *marshalCountingMsg) XXX_Size() int  { return m.size }
+func (m *marshalCountingMsg) XXX_Marshal(b []byte, _ bool) ([]byte, error) {
+	*m.marshals++
+	return append(b, make([]byte, m.size)...), nil
+}
+
+func TestPeerTrySendDoesNotEncodeWithoutRoom(t *testing.T) {
+	server, client := net.Pipe() // the server never reads
+	t.Cleanup(func() { server.Close(); client.Close() })
+
+	chDescs := []*cmtconn.ChannelDescriptor{{ID: testCh, Priority: 1, SendQueueCapacityBytes: 15_000}}
+	reactorsByCh := map[byte]Reactor{testCh: NewTestReactor("TestReactor", chDescs, true)}
+	nodeInfo := testNodeInfo(PubKeyToID(ed25519.GenPrivKey().PubKey()), "remote")
+	p := newPeer(newPeerConn(true, false, client, nil), cmtconn.DefaultMConnConfig(), nodeInfo, reactorsByCh, nil,
+		chDescs, func(Peer, interface{}, string) {}, newMetricsLabelCache())
+	p.SetLogger(log.TestingLogger())
+	require.NoError(t, p.Start())
+	t.Cleanup(func() { _ = p.Stop() })
+
+	marshals := 0
+	msg := &marshalCountingMsg{size: 10_000, marshals: &marshals}
+	require.True(t, p.TrySend(Envelope{ChannelID: testCh, Message: msg}))
+	// The first message is queued or stuck mid-write, and stays counted either way.
+	require.False(t, p.CanSend(testCh, msg.size))
+	require.False(t, p.TrySend(Envelope{ChannelID: testCh, Message: msg}))
+	require.Equal(t, 1, marshals, "a TrySend without room must not encode the message")
 }
 
 func createOutboundPeerAndPerformHandshake(
