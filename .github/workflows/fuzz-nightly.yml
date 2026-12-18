@@ -94,6 +94,8 @@ jobs:
           - {package: consensus/propagation/types, target: TxsToParts_Panic, priority: 1}
           - {package: consensus/propagation/types, target: TxsToPartsSizes, priority: 1}
           - {package: consensus/propagation, target: PropagationReactor, priority: 1}
+          - {package: consensus/propagation, target: CheckDataBytesOnlyRejectsInvalid, priority: 1}
+          - {package: evidence, target: CheckEvidenceBytesOnlyRejectsInvalid, priority: 1}
           - {package: types, target: BlockFromProto, priority: 1}
           - {package: state, target: BlockExecValidateApply, priority: 1}
           - {package: state, target: VerifyVoteExtension, priority: 1}

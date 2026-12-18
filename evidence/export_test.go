@@ -52,3 +52,8 @@ func (evpool *Pool) AddEvidenceUnchecked(ev cmttypes.Evidence) error {
 
 // MaxWaitingMessagesPerPeer exposes maxWaitingMessagesPerPeer to tests.
 const MaxWaitingMessagesPerPeer = maxWaitingMessagesPerPeer
+
+var (
+	CheckEvidenceBytes    = checkEvidenceBytes
+	EvidenceListFromProto = evidenceListFromProto
+)
