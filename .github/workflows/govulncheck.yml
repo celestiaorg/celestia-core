@@ -1,7 +1,9 @@
 name: Check for Go vulnerabilities
 # Runs https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck daily and on every
 # push to main, since new advisories land without any change in this repo.
-# Failures on main are reported to #protocol-ci by notify-protocol-ci.yml.
+# On main and on the schedule a finding does not fail the run, because a new
+# advisory is not a broken commit: it opens or updates one issue labeled
+# `govulncheck`, and the next clean run closes it.
 #
 # Pull requests only run it when dependencies change, so an advisory with no
 # stable fix yet doesn't turn every unrelated PR red.
@@ -33,6 +35,9 @@ jobs:
   govulncheck:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -40,4 +45,41 @@ jobs:
           go-version-file: "go.mod"
           check-latest: true
       - name: govulncheck
-        run: make vulncheck
+        id: scan
+        # Pull requests and manual runs still fail on a finding.
+        continue-on-error: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
+        run: |
+          set -o pipefail
+          make vulncheck 2>&1 | tee "$RUNNER_TEMP/govulncheck.txt"
+      - name: Open, update or close the govulncheck issue
+        if: ${{ always() && (github.event_name == 'push' || github.event_name == 'schedule') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OUTCOME: ${{ steps.scan.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          label=govulncheck
+          open=$(gh issue list --label "$label" --state open --json number --jq '.[0].number // empty')
+          if [ "$OUTCOME" = success ]; then
+            if [ -n "$open" ]; then
+              gh issue close "$open" --comment "govulncheck [run]($RUN_URL) is clean on \`${GITHUB_SHA::9}\`."
+            fi
+            exit 0
+          fi
+          body="$RUNNER_TEMP/body.md"
+          {
+            echo "govulncheck [run]($RUN_URL) found vulnerabilities (or failed) on \`$GITHUB_SHA\` ($(date -u +%F))."
+            echo
+            echo '```'
+            # GitHub caps issue and comment bodies at 65536 characters.
+            head -c 60000 "$RUNNER_TEMP/govulncheck.txt" || echo "(no output)"
+            echo '```'
+          } > "$body"
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body-file "$body"
+          else
+            gh label create "$label" --color B60205 --description "govulncheck found a vulnerability on main" --force
+            gh issue create --title "govulncheck: vulnerabilities found on main" --label "$label" --body-file "$body"
+          fi
