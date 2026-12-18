@@ -57,29 +57,37 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           CREATED_AT: ${{ github.event.workflow_run.created_at }}
+          UPDATED_AT: ${{ github.event.workflow_run.updated_at }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
         run: |
           set -euo pipefail
-          # A re-run keeps its run ID, so its previous attempt is the run to
-          # compare with. Otherwise use the latest earlier push or scheduled
-          # run of this workflow on main, ignoring cancelled and skipped runs.
+          # Push and scheduled runs of this workflow on main that had finished
+          # (success or failure) when this run finished.
+          runs=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs?branch=main&status=completed&per_page=100" \
+            --jq "[.workflow_runs[]
+                    | select(.id != $RUN_ID and .updated_at <= \"$UPDATED_AT\")
+                    | select(.event == \"push\" or .event == \"schedule\")
+                    | select(.conclusion == \"success\" or .conclusion == \"failure\")
+                    | {created_at, conclusion}]")
+          # A newer run finished first, so it already reported main's state; this
+          # run is stale and stays quiet (runs on main can overlap).
+          newer=$(jq --arg t "$CREATED_AT" '[.[] | select(.created_at > $t)] | length' <<< "$runs")
+          # A re-run keeps its run ID, so its previous attempt is the run to compare
+          # with. Otherwise use the latest earlier run.
           previous=none
           if (( RUN_ATTEMPT > 1 )); then
             previous=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$((RUN_ATTEMPT - 1))" --jq '.conclusion // "none"')
           fi
-          [[ "$previous" == success || "$previous" == failure ]] || previous=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs?branch=main&status=completed&per_page=100" \
-            --jq "[.workflow_runs[]
-                    | select(.id != $RUN_ID and .created_at < \"$CREATED_AT\")
-                    | select(.event == \"push\" or .event == \"schedule\")
-                    | select(.conclusion == \"success\" or .conclusion == \"failure\")]
-                  | sort_by(.created_at) | last | .conclusion // \"none\"")
-          case "$CONCLUSION:$previous" in
-            failure:failure) state=still-failing ;;
-            failure:*) state=failed ;;
-            success:failure) state=recovered ;;
-            *) state=unchanged ;;
+          [[ "$previous" == success || "$previous" == failure ]] ||
+            previous=$(jq -r --arg t "$CREATED_AT" '[.[] | select(.created_at < $t)] | sort_by(.created_at) | last | .conclusion // "none"' <<< "$runs")
+          case "$newer:$CONCLUSION:$previous" in
+            0:failure:failure) state=still-failing ;;
+            0:failure:*) state=failed ;;
+            0:success:failure) state=recovered ;;
+            0:*) state=unchanged ;;
+            *) state=stale ;;
           esac
-          echo "Previous run: $previous. This run: $CONCLUSION. State: $state."
+          echo "Previous run: $previous. Newer finished runs: $newer. This run: $CONCLUSION. State: $state."
           echo "state=$state" >> "$GITHUB_OUTPUT"
       - name: Slack Notification (failed)
         if: steps.state.outputs.state == 'failed'
