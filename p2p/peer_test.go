@@ -6,10 +6,13 @@ import (
 	golog "log"
 	"net"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cosmos/gogoproto/proto"
+	gogotypes "github.com/cosmos/gogoproto/types"
+	"github.com/go-kit/kit/metrics"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -129,6 +132,48 @@ func TestPeerSendLazy(t *testing.T) {
 	require.NoError(t, server.SetReadDeadline(time.Now().Add(time.Second)))
 	_, err = server.Read(make([]byte, 64))
 	require.NoError(t, err)
+}
+
+type testGauge struct {
+	mtx sync.Mutex
+	v   float64
+}
+
+func (g *testGauge) With(...string) metrics.Gauge { return g }
+func (g *testGauge) Set(v float64)                { g.mtx.Lock(); g.v = v; g.mtx.Unlock() }
+func (g *testGauge) Add(d float64)                { g.mtx.Lock(); g.v += d; g.mtx.Unlock() }
+func (g *testGauge) value() float64 {
+	g.mtx.Lock()
+	defer g.mtx.Unlock()
+	return g.v
+}
+
+func TestPeerReportsSendQueueBytesUntilStopped(t *testing.T) {
+	server, client := net.Pipe() // the server never reads
+	t.Cleanup(func() { server.Close(); client.Close() })
+
+	chDescs := []*cmtconn.ChannelDescriptor{{ID: testCh, Priority: 1}}
+	reactorsByCh := map[byte]Reactor{testCh: NewTestReactor("TestReactor", chDescs, true)}
+	nodeInfo := testNodeInfo(PubKeyToID(ed25519.GenPrivKey().PubKey()), "remote")
+	p := newPeer(newPeerConn(true, false, client, nil), cmtconn.DefaultMConnConfig(), nodeInfo, reactorsByCh, nil,
+		chDescs, func(Peer, interface{}, string) {}, newMetricsLabelCache())
+	p.SetLogger(log.TestingLogger())
+	gauge := &testGauge{}
+	p.metrics = NopMetrics()
+	p.metrics.SendQueueBytes = gauge
+	p.metricsTicker.Stop()
+	p.metricsTicker = time.NewTicker(time.Millisecond)
+	require.NoError(t, p.Start())
+
+	msg := &gogotypes.BytesValue{Value: make([]byte, 200<<10)} // larger than the write buffer
+	require.True(t, p.TrySend(Envelope{ChannelID: testCh, Message: msg}))
+	size := float64(proto.Size(msg))
+	require.Eventually(t, func() bool { return gauge.value() == size }, time.Second, time.Millisecond,
+		"the message stuck mid-write counts")
+
+	require.NoError(t, p.Stop())
+	require.Eventually(t, func() bool { return gauge.value() == 0 }, time.Second, time.Millisecond,
+		"a stopped peer takes its bytes out of the gauge")
 }
 
 func createOutboundPeerAndPerformHandshake(
