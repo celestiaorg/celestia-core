@@ -24,6 +24,23 @@ type Envelope struct {
 	// Lazy messages sent with Peer.Send never trigger a low-latency flush; they
 	// leave with the next one or with the flush throttle. Local only, not on the wire.
 	Lazy bool
+
+	reservation *RecvMemoryReservation
+}
+
+// TakeReservation hands the inbound message's receive memory reservation to
+// the caller, which must Release it once it no longer holds data decoded from
+// the message. Without this, the reservation is released when Receive
+// returns, so a reactor that queues the message must take it. It must be
+// called from Receive and returns nil when the reactor has no receive memory
+// limit.
+func (e Envelope) TakeReservation() *RecvMemoryReservation {
+	r := e.reservation
+	if r == nil || r.taken {
+		return nil
+	}
+	r.taken = true
+	return r
 }
 
 // Unwrapper is a Protobuf message that can contain a variety of inner messages

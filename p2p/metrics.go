@@ -40,6 +40,18 @@ type Metrics struct {
 	MessageReceiveBytesTotal metrics.Counter `metrics_labels:"message_type,chID,peer_id"`
 	// Number of bytes of each message type sent.
 	MessageSendBytesTotal metrics.Counter `metrics_labels:"message_type,chID,peer_id"`
+	// Estimated decoded bytes of received messages a reactor currently has
+	// reserved under its receive memory limit.
+	RecvMemoryReservedBytes metrics.Gauge `metrics_labels:"reactor"`
+	// Largest value of RecvMemoryReservedBytes since start.
+	RecvMemoryReservedPeakBytes metrics.Gauge `metrics_labels:"reactor"`
+	// Largest receive memory any single peer has had reserved since start.
+	RecvMemoryReservedPeerPeakBytes metrics.Gauge `metrics_labels:"reactor"`
+	// Number of times a received message waited for receive memory.
+	RecvMemoryWaits metrics.Counter `metrics_labels:"reactor"`
+	// Number of received messages dropped, before decoding, because the
+	// receive memory limit was reached.
+	RecvMemoryDrops metrics.Counter `metrics_labels:"reactor"`
 }
 
 type metricsLabelCache struct {
