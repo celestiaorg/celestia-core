@@ -460,6 +460,16 @@ func (c *MConnection) CanSend(chID byte) bool {
 	return channel.canSend()
 }
 
+// SendQueueSize returns how many messages wait in the send queue of the channel
+// with this ID, including one partly written; 0 for an unknown channel.
+func (c *MConnection) SendQueueSize(chID byte) int {
+	channel, ok := c.channelsIdx[chID]
+	if !ok {
+		return 0
+	}
+	return channel.loadSendQueueSize()
+}
+
 // sendRoutine polls for packets to send from channels.
 func (c *MConnection) sendRoutine() {
 	defer c._recover()
