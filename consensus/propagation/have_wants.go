@@ -155,10 +155,11 @@ func (blockProp *Reactor) requestFromPeer(ps *PeerState) {
 			}
 
 			var (
-				wants    *proptypes.WantParts
-				parts    *proptypes.CombinedPartSet
-				fullReqs *bits.BitArray
-				catchup  bool
+				wants     *proptypes.WantParts
+				parts     *proptypes.CombinedPartSet
+				fullReqs  *bits.BitArray
+				catchup   bool
+				handedOff bool
 			)
 		haves:
 			for i := min(canSend, int64(len(ps.receivedHaves))); i > 0; {
@@ -188,7 +189,7 @@ func (blockProp *Reactor) requestFromPeer(ps *PeerState) {
 						blockProp.Logger.Error("couldn't find proposal when filtering requests", "height", have.height, "round", have.round)
 						break
 					}
-					catchup = blockProp.isCatchup(have.height, have.round)
+					_, catchup, handedOff = blockProp.entryAt(have.height, have.round)
 				}
 				// a peer that committed the height serves it from its store, which holds no parity.
 				if have.index >= parts.Original().Total() && ps.consensusPeerState.GetHeight() > have.height {
@@ -223,8 +224,9 @@ func (blockProp *Reactor) requestFromPeer(ps *PeerState) {
 					fullReqs.SetIndex(int(have.index), true)
 					continue
 				}
-				// at a catch-up entry the claim pass alone asks again for a part already asked.
-				if catchup && len(reqs) > 0 {
+				// at a catch-up entry the claim pass alone asks again for a part already asked,
+				// even once its request expired; a handed-off tip asks its announcers again.
+				if catchup && (len(reqs) > 0 || !handedOff && blockProp.everRequested(have.height, have.round, have.index)) {
 					continue
 				}
 
@@ -511,6 +513,9 @@ func (blockProp *Reactor) sendWant(ps *PeerState, want *proptypes.WantParts) {
 		blockProp.Logger.Error("failed to send part state", "peer", ps.peer.ID(), "height", want.Height, "round", want.Round)
 		return
 	}
+	if prop, _, _ := blockProp.entryAt(want.Height, want.Round); prop != nil {
+		prop.firstWant.CompareAndSwap(0, time.Now().UnixNano())
+	}
 
 	schema.WriteBlockPartState(
 		blockProp.traceClient,
@@ -539,6 +544,16 @@ func (blockProp *Reactor) countRequests(height int64, round int32, part int) []p
 		}
 	}
 	return peers
+}
+
+// everRequested reports whether any peer was ever asked for the part.
+func (blockProp *Reactor) everRequested(height int64, round int32, part uint32) bool {
+	for _, peer := range blockProp.getPeers() {
+		if peer.Requested(height, round, part) {
+			return true
+		}
+	}
+	return false
 }
 
 // lastCredits returns when each peer last sent a requested part.
@@ -580,12 +595,14 @@ func (blockProp *Reactor) expireRequests(ps *PeerState, height int64, round int3
 		}
 	}
 	// nobody else waiting at a catch-up entry means the others are idle, not stalled.
-	othersIdle := catchup && !othersHold(credits, ps, height, round)
+	othersHeld := catchup && othersHold(credits, ps, height, round)
+	othersIdle := catchup && !othersHeld
 	if !otherDelivered && !othersIdle && now.Sub(c.clock) < 2*timeout {
 		return
 	}
 	refused := ps.LastCredit().After(c.clock)
-	cleared := ps.ExpireClaim(height, round, c.clock, catchup, refused)
+	// a handed-off tip's claims expire at the tip timeout, too soon to judge the peer.
+	cleared := ps.ExpireClaim(height, round, c.clock, catchup, refused, catchup && !handedOff)
 	if cleared == nil || prop == nil {
 		return
 	}
@@ -593,6 +610,9 @@ func (blockProp *Reactor) expireRequests(ps *PeerState, height int64, round int3
 	// a handed-off tip's announcers were asked through the have path, which counts them.
 	if !catchup || handedOff {
 		ps.DecreaseConcurrentReqs(int64(len(cleared.GetTrueIndices())))
+	}
+	// not while another claimant holds a handed-off entry's parts, so none is asked thrice.
+	if !catchup || handedOff && !othersHeld {
 		blockProp.requeueExpired(ps, height, round, cleared.Sub(prop.block.BitArray()))
 	}
 }
@@ -949,7 +969,7 @@ func (blockProp *Reactor) handleRecoveryPart(peer p2p.ID, part *proptypes.Recove
 	if !added {
 		blockProp.creditCopy(p, cb, parts, part)
 	} else if p != nil {
-		p.ReceivedPart(part.Height, part.Round, part.Index, needed && blockProp.fetching(part.Height, part.Round))
+		blockProp.creditPart(p, part, needed && blockProp.fetching(part.Height, part.Round))
 	}
 
 	// after its request is cleared, so a refill does not count the part as outstanding.
@@ -1060,8 +1080,14 @@ func (blockProp *Reactor) creditCopy(p *PeerState, cb *proptypes.CompactBlock, p
 	}
 	held, ok := parts.GetPart(part.Index)
 	if ok && bytes.Equal(held.Bytes, part.Data) || !ok && provenBy(cb, part) {
-		p.ReceivedPart(part.Height, part.Round, part.Index, false)
+		blockProp.creditPart(p, part, false)
 	}
+}
+
+// creditPart records the part p sent, fresh if we lacked it, see ReceivedPart.
+func (blockProp *Reactor) creditPart(p *PeerState, part *proptypes.RecoveryPart, fresh bool) {
+	from, paused := blockProp.busyFrom()
+	p.ReceivedPart(part.Height, part.Round, part.Index, from, paused, fresh)
 }
 
 // provenBy reports whether cb's proof for the part's index verifies its data.

@@ -167,7 +167,7 @@ func (d *PeerState) ExpireRequests(height int64, round int32, timeout time.Durat
 	if time.Since(clock) < timeout {
 		return nil
 	}
-	return d.ExpireClaim(height, round, clock, false, false)
+	return d.ExpireClaim(height, round, clock, false, false, false)
 }
 
 func TestPeerStateExpireRequests(t *testing.T) {
@@ -197,7 +197,7 @@ func TestExpireRequestsCountsFromLastPart(t *testing.T) {
 	ps.AddRequests(1, 0, createBitArray(4, []int{1, 2}))
 	ps.state[1][0].requestedAt = time.Now().Add(-time.Hour)
 
-	ps.ReceivedPart(1, 0, 1, true)
+	ps.ReceivedPart(1, 0, 1, time.Time{}, false, true)
 	got, has := ps.GetRequests(1, 0)
 	require.True(t, has, "a peer still sending keeps its requests")
 	require.Equal(t, []int{2}, got.GetTrueIndices(), "a received part is not outstanding")
