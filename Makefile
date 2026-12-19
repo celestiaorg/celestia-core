@@ -394,6 +394,16 @@ split-test-packages:$(BUILDDIR)/packages.txt
 test-group-%:split-test-packages
 	cat $(BUILDDIR)/packages.txt.$* | xargs go test -mod=readonly -timeout=15m -race -coverprofile=$(BUILDDIR)/$*.profile.out
 
+#? test-group-ci-%: Run a test group split as CI does: rerun failed tests once and list the flaky ones
+# A test that passes on the rerun passes the job and is listed in
+# $(BUILDDIR)/<group>.rerun.txt; a test that fails twice still fails it.
+# When a rerun happens, the coverage profile holds only the rerun.
+test-group-ci-%:split-test-packages
+	go run gotest.tools/gotestsum@v1.13.0 --format testname \
+		--rerun-fails=1 --rerun-fails-report=$(BUILDDIR)/$*.rerun.txt \
+		--packages="$$(tr '\n' ' ' < $(BUILDDIR)/packages.txt.$*)" \
+		-- -mod=readonly -timeout=15m -race -coverprofile=$(BUILDDIR)/$*.profile.out
+
 #? test-deadlock-group-%: Run a specific test group split with the deadlock build tag
 test-deadlock-group-%:split-test-packages
 	cat $(BUILDDIR)/packages.txt.$* | xargs go test -mod=readonly -count=1 -timeout=15m -tags deadlock

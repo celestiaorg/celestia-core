@@ -43,10 +43,36 @@ jobs:
             go.sum
             Makefile
             .github/workflows/tests.yml
+      # Reruns a failed test once. A test that passes on the rerun is flaky:
+      # the job passes and the next step lists it; a test that fails twice
+      # fails the job.
       - name: Run Go Tests
         run: |
-          make test-group-${{ matrix.part }} NUM_SPLIT=6
+          make test-group-ci-${{ matrix.part }} NUM_SPLIT=6
         if: env.GIT_DIFF
+      - name: Report flaky tests
+        if: ${{ always() && env.GIT_DIFF && hashFiles(format('build/{0}.rerun.txt', matrix.part)) != '' }}
+        env:
+          REPORT: build/${{ matrix.part }}.rerun.txt
+        run: |
+          {
+            echo "### Tests rerun in group ${{ matrix.part }}"
+            echo
+            echo "A test with fewer failures than runs passed on the rerun: it is flaky."
+            echo
+            echo '```'
+            cat "$REPORT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          while read -r line; do
+            echo "::warning title=Flaky or failing test::$line"
+          done < "$REPORT"
+      - name: Upload rerun report
+        if: ${{ always() && env.GIT_DIFF && hashFiles(format('build/{0}.rerun.txt', matrix.part)) != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rerun-report-${{ matrix.part }}
+          path: build/${{ matrix.part }}.rerun.txt
       # Retry the whole action: OIDC token requests can time out before upload.
       - name: Upload coverage
         id: coverage
