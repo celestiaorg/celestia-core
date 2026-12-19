@@ -778,8 +778,9 @@ func TestRecoveryPartReadsNoStore(t *testing.T) {
 
 func testCommit(block *types.Block, ps *types.PartSet) *types.Commit {
 	return &types.Commit{
-		Height:  block.Height,
-		BlockID: types.BlockID{Hash: block.Hash(), PartSetHeader: ps.Header()},
+		Height:     block.Height,
+		BlockID:    types.BlockID{Hash: block.Hash(), PartSetHeader: ps.Header()},
+		Signatures: []types.CommitSig{types.NewCommitSigAbsent()},
 	}
 }
 
