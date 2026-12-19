@@ -94,9 +94,9 @@ func TestReceiveRoutineHandlesOwnMessagesFirst(t *testing.T) {
 			vs.Height, vs.Round = cs.rs.Height, 0
 			vote := signVote(vs, cmtproto.PrevoteType, nil, types.PartSetHeader{}, false)
 			if bytes.Equal(vote.ValidatorAddress, ownAddr) {
-				cs.internalMsgQueue <- msgInfo{&VoteMessage{vote}, ""}
+				cs.internalMsgQueue <- msgInfo{Msg: &VoteMessage{vote}, PeerID: ""}
 			} else {
-				cs.peerMsgQueue <- msgInfo{&VoteMessage{vote}, "peer"}
+				cs.peerMsgQueue <- msgInfo{Msg: &VoteMessage{vote}, PeerID: "peer"}
 			}
 		}
 		cs.receiveRoutine(1)

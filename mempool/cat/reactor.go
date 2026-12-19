@@ -19,6 +19,14 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
+// recvMemoryLimit bounds the decoded bytes of received messages this reactor
+// holds. See PROTOCO-3314 for how the values were chosen.
+var recvMemoryLimit = p2p.RecvMemoryLimit{
+	PerPeer: 64 << 20,
+	Total:   256 << 20,
+	Factor:  2,
+}
+
 const (
 	// default duration to wait before considering a peer non-responsive
 	// and searching for the tx from a new peer
@@ -148,7 +156,7 @@ func NewReactor(mempool *TxPool, opts *ReactorOptions) (*Reactor, error) {
 		traceClient:    traceClient,
 	}
 	memR.BaseReactor = *p2p.NewBaseReactor("CAT", memR,
-		p2p.WithIncomingQueueSize(ReactorIncomingMessageQueueSize),
+		p2p.WithIncomingQueueSize(ReactorIncomingMessageQueueSize), p2p.WithRecvMemoryLimit(recvMemoryLimit),
 		p2p.WithQueueingFunc(memR.TryQueueUnprocessedEnvelope),
 		p2p.WithTraceClient(traceClient),
 	)
