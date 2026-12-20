@@ -173,30 +173,50 @@ func TestParseEventSeqLegacyKeys(t *testing.T) {
 }
 
 func TestParseMalformedKeys(t *testing.T) {
-	good, err := eventKey("transfer.sender", "alice", 10, 3)
-	require.NoError(t, err)
-
-	inputs := [][]byte{
+	// Garbage must fail in every parser.
+	garbage := [][]byte{
 		nil,
 		{},
 		{0x00},
 		{0xff},
 		[]byte("no terminator"),
 	}
-	// Every strict prefix of a valid key that ends inside the eventSeq or
-	// earlier must not parse as a full event key.
-	for i := 0; i < len(good)-1; i++ {
-		inputs = append(inputs, good[:i])
+	for _, in := range garbage {
+		_, err := parseValueFromPrimaryKey(in)
+		require.Error(t, err, "parseValueFromPrimaryKey(%x)", in)
+		_, err = parseValueFromEventKey(in)
+		require.Error(t, err, "parseValueFromEventKey(%x)", in)
+		_, err = parseHeightFromEventKey(in)
+		require.Error(t, err, "parseHeightFromEventKey(%x)", in)
+		_, err = parseEventSeqFromEventKey(in)
+		require.Error(t, err, "parseEventSeqFromEventKey(%x)", in)
 	}
-	for _, in := range inputs {
-		require.NotPanics(t, func() {
-			_, _ = parseValueFromPrimaryKey(in)
-			_, _ = parseValueFromEventKey(in)
-			_, _ = parseHeightFromEventKey(in)
-			_, _ = parseEventSeqFromEventKey(in)
-		}, "input %x", in)
+
+	// Every strict prefix of a height key must fail as a primary key.
+	hk, err := heightKey(1 << 20)
+	require.NoError(t, err)
+	for i := 0; i < len(hk); i++ {
+		_, err := parseValueFromPrimaryKey(hk[:i])
+		require.Error(t, err, "parseValueFromPrimaryKey(%x)", hk[:i])
+	}
+
+	// Event key: "transfer.sender", "alice", height 10 (1 byte), eventSeq 3
+	// (1 byte). A prefix that ends before the height is complete must fail
+	// in the value and height parsers. Every strict prefix must fail in the
+	// eventSeq parser.
+	ek, err := eventKey("transfer.sender", "alice", 10, 3)
+	require.NoError(t, err)
+	withoutSeq := len(ek) - 1
+	for i := 0; i < len(ek); i++ {
+		in := ek[:i]
+		if i < withoutSeq {
+			_, err := parseValueFromEventKey(in)
+			require.Error(t, err, "parseValueFromEventKey(%x)", in)
+			_, err = parseHeightFromEventKey(in)
+			require.Error(t, err, "parseHeightFromEventKey(%x)", in)
+		}
 		_, err := parseEventSeqFromEventKey(in)
-		require.Error(t, err, "input %x", in)
+		require.Error(t, err, "parseEventSeqFromEventKey(%x)", in)
 	}
 }
 
