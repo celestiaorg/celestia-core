@@ -13,8 +13,7 @@ import (
 
 	"github.com/adlio/schema"
 	"github.com/cosmos/gogoproto/proto"
-	"github.com/ory/dockertest"
-	"github.com/ory/dockertest/docker"
+	"github.com/ory/dockertest/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -51,41 +50,31 @@ const (
 func TestMain(m *testing.M) {
 	flag.Parse()
 
-	// Set up docker and start a container running PostgreSQL.
-	pool, err := dockertest.NewPool(os.Getenv("DOCKER_URL"))
+	ctx := context.Background()
+
+	// Set up docker and start a container running PostgreSQL. The Docker
+	// host comes from the DOCKER_HOST environment variable.
+	pool, err := dockertest.NewPool(ctx, "")
 	if err != nil {
 		log.Println("not running psql test due to docker failure:", err)
 		return
 	}
 
-	resource, err := pool.RunWithOptions(&dockertest.RunOptions{
-		Repository: "postgres",
-		Tag:        "13",
-		Env: []string{
+	resource, err := pool.Run(ctx, "postgres",
+		dockertest.WithTag("13"),
+		dockertest.WithEnv([]string{
 			"POSTGRES_USER=" + user,
 			"POSTGRES_PASSWORD=" + password,
 			"POSTGRES_DB=" + dbName,
 			"listen_addresses = '*'",
-		},
-		ExposedPorts: []string{port},
-	}, func(config *docker.HostConfig) {
-		// set AutoRemove to true so that stopped container goes away by itself
-		config.AutoRemove = true
-		config.RestartPolicy = docker.RestartPolicy{
-			Name: "no",
-		}
-	})
+		}),
+		// Start a fresh container for each run. pool.Close removes it.
+		dockertest.WithoutReuse(),
+	)
 	if err != nil {
 		log.Println("not running psql test due to docker failure:", err)
+		_ = pool.Close(ctx)
 		return
-	}
-
-	if *doPauseAtExit {
-		log.Print("Pause at exit is enabled, containers will not expire")
-	} else {
-		const expireSeconds = 60
-		_ = resource.Expire(expireSeconds)
-		log.Printf("Container expiration set to %d seconds", expireSeconds)
 	}
 
 	// Connect to the database, clear any leftover data, and install the
@@ -93,7 +82,7 @@ func TestMain(m *testing.M) {
 	conn := fmt.Sprintf(dsn, user, password, resource.GetPort(port+"/tcp"), dbName)
 	var db *sql.DB
 
-	if err := pool.Retry(func() error {
+	if err := pool.Retry(ctx, time.Minute, func() error {
 		sink, err := NewEventSink(conn, chainID)
 		if err != nil {
 			return err
@@ -102,12 +91,14 @@ func TestMain(m *testing.M) {
 		return db.Ping()
 	}); err != nil {
 		log.Println("not running psql test due to docker failure:", err)
+		_ = pool.Close(ctx)
 		return
 	}
 
 	if err := resetDatabase(db); err != nil {
 		// log.Fatalf("Flushing database: %v", err)
 		log.Println("not running psql test due to docker failure:", err)
+		_ = pool.Close(ctx)
 		return
 	}
 
@@ -115,12 +106,14 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		// log.Fatalf("Reading schema: %v", err)
 		log.Println("not running psql test due to docker failure:", err)
+		_ = pool.Close(ctx)
 		return
 	}
 	migrator := schema.NewMigrator()
 	if err := migrator.Apply(db, sm); err != nil {
 		// log.Fatalf("Applying schema: %v", err)
 		log.Println("not running psql test due to docker failure:", err)
+		_ = pool.Close(ctx)
 		return
 	}
 
@@ -137,8 +130,8 @@ func TestMain(m *testing.M) {
 		log.Print("(resuming)")
 	}
 	log.Print("Shutting down database")
-	if err := pool.Purge(resource); err != nil {
-		log.Printf("WARNING: Purging pool failed: %v", err)
+	if err := pool.Close(ctx); err != nil {
+		log.Printf("WARNING: Closing pool failed: %v", err)
 	}
 	if err := db.Close(); err != nil {
 		log.Printf("WARNING: Closing database failed: %v", err)
