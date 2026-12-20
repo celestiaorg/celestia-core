@@ -35,7 +35,6 @@ linters:
             - github.com/go-git/go-git/v5
             - github.com/go-kit
             - github.com/go-logfmt/logfmt
-            - github.com/gofrs/uuid
             - github.com/google
             - github.com/gorilla/websocket
             - github.com/informalsystems/tm-load-test/pkg/loadtest
