@@ -435,14 +435,16 @@ func (c *WSClient) writeRoutine() {
 					c.Logger.Error("failed to set write deadline", "err", err)
 				}
 			}
+			// Record the send time before the write, so that the pong handler
+			// never sees a time older than the ping it answers.
+			c.mtx.Lock()
+			c.sentLastPingAt = time.Now()
+			c.mtx.Unlock()
 			if err := c.conn.WriteMessage(websocket.PingMessage, []byte{}); err != nil {
 				c.Logger.Error("failed to write ping", "err", err)
 				c.reconnectAfter <- err
 				return
 			}
-			c.mtx.Lock()
-			c.sentLastPingAt = time.Now()
-			c.mtx.Unlock()
 			c.Logger.Trace("sent ping")
 		case <-c.readRoutineQuit:
 			return
