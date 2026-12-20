@@ -295,7 +295,7 @@ func TestReactorBroadcastEvidenceMemoryLeak(t *testing.T) {
 	p.On("IsRunning").Return(false)
 	// check that we are not leaking any go-routines
 	// i.e. broadcastEvidenceRoutine finishes when peer is stopped
-	defer leakcheck.Check(t, 10*time.Second)()
+	defer leakcheck.CheckFn(t, 10*time.Second)()
 
 	p.On("Send", mock.MatchedBy(func(i interface{}) bool {
 		e, ok := i.(p2p.Envelope)

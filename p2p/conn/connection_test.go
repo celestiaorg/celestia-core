@@ -308,7 +308,7 @@ func TestMConnectionMultiplePings(t *testing.T) {
 
 func TestMConnectionPingPongs(t *testing.T) {
 	// check that we are not leaking any go-routines
-	defer leakcheck.Check(t, 10*time.Second)()
+	defer leakcheck.CheckFn(t, 10*time.Second)()
 
 	server, client := net.Pipe()
 
