@@ -27,6 +27,7 @@ linters:
             - github.com/cometbft
             - google.golang.org/
             - golang.org/x
+            - go.uber.org/goleak
             - go.opentelemetry.io/otel
             - github.com/cloudflare/circl/sign/mldsa/mldsa65
             - github.com/cosmos

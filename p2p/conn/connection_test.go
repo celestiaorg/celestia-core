@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/cosmos/gogoproto/proto"
-	"github.com/fortytw2/leaktest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cometbft/cometbft/internal/leakcheck"
 	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/libs/protoio"
 	"github.com/cometbft/cometbft/libs/timer"
@@ -308,7 +308,7 @@ func TestMConnectionMultiplePings(t *testing.T) {
 
 func TestMConnectionPingPongs(t *testing.T) {
 	// check that we are not leaking any go-routines
-	defer leaktest.CheckTimeout(t, 10*time.Second)()
+	defer leakcheck.Check(t, 10*time.Second)()
 
 	server, client := net.Pipe()
 

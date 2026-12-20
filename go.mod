@@ -19,7 +19,6 @@ require (
 	github.com/cosmos/gogoproto v1.7.2
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.3.0
 	github.com/filecoin-project/go-clock v0.1.0
-	github.com/fortytw2/leaktest v1.3.0
 	github.com/go-git/go-git/v5 v5.19.4
 	github.com/go-kit/kit v0.13.0
 	github.com/go-kit/log v0.2.1
@@ -53,6 +52,7 @@ require (
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/stdout/stdouttrace v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
+	go.uber.org/goleak v1.3.0
 	golang.org/x/crypto v0.60.0
 	golang.org/x/net v0.64.0
 	golang.org/x/sync v0.25.0
