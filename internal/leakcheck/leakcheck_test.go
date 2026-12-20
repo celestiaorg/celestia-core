@@ -22,7 +22,7 @@ func (r *recordingTB) Errorf(format string, args ...any) {
 
 func TestCheckPassesWithoutLeak(t *testing.T) {
 	tb := &recordingTB{}
-	check := leakcheck.Check(tb, time.Second)
+	check := leakcheck.CheckFn(tb, time.Second)
 	done := make(chan struct{})
 	go func() { close(done) }()
 	<-done
@@ -32,7 +32,7 @@ func TestCheckPassesWithoutLeak(t *testing.T) {
 
 func TestCheckWaitsForGoroutinesToExit(t *testing.T) {
 	tb := &recordingTB{}
-	check := leakcheck.Check(tb, 5*time.Second)
+	check := leakcheck.CheckFn(tb, 5*time.Second)
 	go func() { time.Sleep(300 * time.Millisecond) }()
 	check()
 	require.Empty(t, tb.errors)
@@ -43,7 +43,7 @@ func TestCheckReportsLeak(t *testing.T) {
 	defer close(stop)
 
 	tb := &recordingTB{}
-	check := leakcheck.Check(tb, 200*time.Millisecond)
+	check := leakcheck.CheckFn(tb, 200*time.Millisecond)
 	go func() { <-stop }()
 	check()
 	require.Len(t, tb.errors, 1)
@@ -56,7 +56,7 @@ func TestCheckIgnoresGoroutinesStartedBefore(t *testing.T) {
 	go func() { <-stop }()
 
 	tb := &recordingTB{}
-	check := leakcheck.Check(tb, 200*time.Millisecond)
+	check := leakcheck.CheckFn(tb, 200*time.Millisecond)
 	check()
 	require.Empty(t, tb.errors)
 }

@@ -149,7 +149,7 @@ func TestRequestSchedulerNonResponsivePeer(t *testing.T) {
 }
 
 func TestRequestSchedulerConcurrencyAddsAndReads(t *testing.T) {
-	defer leakcheck.Check(t, time.Second)()
+	defer leakcheck.CheckFn(t, time.Second)()
 	requests := newRequestScheduler(10*time.Millisecond, time.Millisecond)
 	defer requests.Close()
 

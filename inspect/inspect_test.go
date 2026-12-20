@@ -28,7 +28,7 @@ import (
 
 func TestInspectConstructor(t *testing.T) {
 	cfg := test.ResetTestRoot("test")
-	t.Cleanup(leakcheck.Check(t, 5*time.Second))
+	t.Cleanup(leakcheck.CheckFn(t, 5*time.Second))
 	defer func() { _ = os.RemoveAll(cfg.RootDir) }()
 	t.Run("from config", func(t *testing.T) {
 		d, err := inspect.NewFromConfig(cfg)
@@ -39,7 +39,7 @@ func TestInspectConstructor(t *testing.T) {
 
 func TestInspectRun(t *testing.T) {
 	cfg := test.ResetTestRoot("test")
-	t.Cleanup(leakcheck.Check(t, 5*time.Second))
+	t.Cleanup(leakcheck.CheckFn(t, 5*time.Second))
 	defer func() { _ = os.RemoveAll(cfg.RootDir) }()
 	t.Run("from config", func(t *testing.T) {
 		d, err := inspect.NewFromConfig(cfg)
