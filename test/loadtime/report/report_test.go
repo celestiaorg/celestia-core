@@ -123,3 +123,40 @@ func TestGenerateReport(t *testing.T) {
 		t.Fatalf("StdDev did not match expected. Expected %s but contained %s", expectedStdDev, r.StdDev)
 	}
 }
+
+// TestReportIDMatchesPayloadID pins that a report is keyed by the 16 payload
+// ID bytes and that the ID prints in the canonical 8-4-4-4-12 UUID form.
+func TestReportIDMatchesPayloadID(t *testing.T) {
+	id := [16]byte{
+		0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1,
+		0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
+	}
+	b, err := payload.NewBytes(&payload.Payload{
+		Id:   id[:],
+		Time: timestamppb.New(time.Unix(0, 0)),
+		Size: 1024,
+	})
+	if err != nil {
+		t.Fatalf("generating payload %s", err)
+	}
+	s := &mockBlockStore{
+		blocks: []*types.Block{
+			{Data: types.Data{Txs: []types.Tx{b}}},
+			{Header: types.Header{Time: time.Unix(1, 0)}},
+		},
+	}
+	rs, err := report.GenerateFromBlockStore(s)
+	if err != nil {
+		t.Fatalf("generating report %s", err)
+	}
+	rl := rs.List()
+	if len(rl) != 1 {
+		t.Fatalf("expected 1 report, got %d", len(rl))
+	}
+	if got := [16]byte(rl[0].ID); got != id {
+		t.Fatalf("report ID bytes: expected %x, got %x", id, got)
+	}
+	if got, want := rl[0].ID.String(), "6ba7b810-9dad-11d1-80b4-00c04fd430c8"; got != want {
+		t.Fatalf("report ID string: expected %s, got %s", want, got)
+	}
+}
