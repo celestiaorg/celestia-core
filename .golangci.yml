@@ -47,7 +47,6 @@ linters:
             - github.com/oasisprotocol/curve25519-voi
             - github.com/pkg/errors
             - github.com/prometheus
-            - github.com/rcrowley/go-metrics
             - github.com/rs/cors
             - github.com/snikch/goodman
             - github.com/spf13
