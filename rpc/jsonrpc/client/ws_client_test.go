@@ -231,3 +231,61 @@ func callWgDoneOnResult(t *testing.T, c *WSClient, wg *sync.WaitGroup) {
 		}
 	}
 }
+
+// pongLogger records the keyvals of "got pong" trace messages.
+type pongLogger struct {
+	log.Logger
+	mtx   sync.Mutex
+	pongs [][]interface{}
+}
+
+func (l *pongLogger) Trace(msg string, keyvals ...interface{}) {
+	if msg != "got pong" {
+		return
+	}
+	l.mtx.Lock()
+	defer l.mtx.Unlock()
+	l.pongs = append(l.pongs, keyvals)
+}
+
+func (l *pongLogger) With(...interface{}) log.Logger { return l }
+
+func (l *pongLogger) lastPong() ([]interface{}, bool) {
+	l.mtx.Lock()
+	defer l.mtx.Unlock()
+	if len(l.pongs) == 0 {
+		return nil, false
+	}
+	return l.pongs[len(l.pongs)-1], true
+}
+
+func TestWSClientPingPong(t *testing.T) {
+	s := httptest.NewServer(&myHandler{})
+	defer s.Close()
+
+	c, err := NewWS("//"+s.Listener.Addr().String(), "/websocket", PingPeriod(10*time.Millisecond))
+	require.NoError(t, err)
+	logger := &pongLogger{Logger: log.NewNopLogger()}
+	c.SetLogger(logger)
+	require.NoError(t, c.Start())
+	defer c.Stop() //nolint:errcheck // ignore for tests
+
+	// The server answers pings while it waits for a request. Do not send a
+	// request here: nothing reads ResponsesCh, so the read routine would block.
+	var keyvals []interface{}
+	require.Eventually(t, func() bool {
+		var ok bool
+		keyvals, ok = logger.lastPong()
+		return ok
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.Len(t, keyvals, 2)
+	require.Equal(t, "latency", keyvals[0])
+	latency, ok := keyvals[1].(time.Duration)
+	require.True(t, ok, "latency must be a time.Duration, got %T", keyvals[1])
+	require.GreaterOrEqual(t, latency, time.Duration(0))
+	require.Less(t, latency, 5*time.Second)
+
+	// The deprecated timer must keep recording pongs until it is removed.
+	require.Positive(t, c.PingPongLatencyTimer.Count())
+}
