@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fortytw2/leaktest"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	abcitypes "github.com/cometbft/cometbft/abci/types"
 	"github.com/cometbft/cometbft/config"
 	"github.com/cometbft/cometbft/inspect"
+	"github.com/cometbft/cometbft/internal/leakcheck"
 	"github.com/cometbft/cometbft/internal/test"
 	"github.com/cometbft/cometbft/libs/pubsub/query"
 	httpclient "github.com/cometbft/cometbft/rpc/client/http"
@@ -28,7 +28,7 @@ import (
 
 func TestInspectConstructor(t *testing.T) {
 	cfg := test.ResetTestRoot("test")
-	t.Cleanup(leaktest.Check(t))
+	t.Cleanup(leakcheck.CheckFn(t, 5*time.Second))
 	defer func() { _ = os.RemoveAll(cfg.RootDir) }()
 	t.Run("from config", func(t *testing.T) {
 		d, err := inspect.NewFromConfig(cfg)
@@ -39,7 +39,7 @@ func TestInspectConstructor(t *testing.T) {
 
 func TestInspectRun(t *testing.T) {
 	cfg := test.ResetTestRoot("test")
-	t.Cleanup(leaktest.Check(t))
+	t.Cleanup(leakcheck.CheckFn(t, 5*time.Second))
 	defer func() { _ = os.RemoveAll(cfg.RootDir) }()
 	t.Run("from config", func(t *testing.T) {
 		d, err := inspect.NewFromConfig(cfg)

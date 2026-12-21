@@ -81,6 +81,10 @@ type WSClient struct {
 
 	// Time between sending a ping and receiving a pong. See
 	// https://godoc.org/github.com/rcrowley/go-metrics#Timer.
+	//
+	// Deprecated: rcrowley/go-metrics is unmaintained, and this field will be
+	// removed in a future release. The pong latency is also logged at trace
+	// level as "latency" on the "got pong" message.
 	PingPongLatencyTimer metrics.Timer
 }
 
@@ -441,14 +445,16 @@ func (c *WSClient) writeRoutine() {
 					c.Logger.Error("failed to set write deadline", "err", err)
 				}
 			}
+			// Record the send time before the write, so that the pong handler
+			// never sees a time older than the ping it answers.
+			c.mtx.Lock()
+			c.sentLastPingAt = time.Now()
+			c.mtx.Unlock()
 			if err := c.conn.WriteMessage(websocket.PingMessage, []byte{}); err != nil {
 				c.Logger.Error("failed to write ping", "err", err)
 				c.reconnectAfter <- err
 				return
 			}
-			c.mtx.Lock()
-			c.sentLastPingAt = time.Now()
-			c.mtx.Unlock()
 			c.Logger.Trace("sent ping")
 		case <-c.readRoutineQuit:
 			return
@@ -478,13 +484,13 @@ func (c *WSClient) readRoutine() {
 	}()
 
 	c.conn.SetPongHandler(func(string) error {
-		// gather latency stats
 		c.mtx.RLock()
 		t := c.sentLastPingAt
 		c.mtx.RUnlock()
-		c.PingPongLatencyTimer.UpdateSince(t)
+		latency := time.Since(t)
+		c.PingPongLatencyTimer.Update(latency)
 
-		c.Logger.Trace("got pong")
+		c.Logger.Trace("got pong", "latency", latency)
 		return nil
 	})
 

@@ -1,10 +1,12 @@
 name: Notify protocol-ci on failure
 
-# Posts a message to the #protocol-ci Slack channel when a CI workflow fails on
-# main (post-merge). A single workflow_run-triggered file watches several
-# workflows so we don't have to add a notify job to each one. The repo name is
-# included in the message so #protocol-ci can aggregate failures from
-# celestia-app, celestia-core, and celestia-node.
+# Posts to the #protocol-ci Slack channel when a watched workflow on main
+# (push or schedule) goes from passing to failing, and once more when it
+# passes again. While it stays red, later failures post nothing, so one
+# breakage gives one alert. A single workflow_run-triggered file watches
+# several workflows so we don't have to add a notify job to each one. The repo
+# name is included in the message so #protocol-ci can aggregate failures
+# across Protocol repos.
 on:
   workflow_run:
     workflows:
@@ -24,8 +26,8 @@ on:
     branches:
       - main
 
-# The notifier only calls an external Slack webhook; it needs no GITHUB_TOKEN
-# scopes.
+# No scopes by default. The notify job reads earlier runs of the watched
+# workflow, so it asks for actions: read on its own.
 permissions: {}
 
 jobs:
@@ -33,14 +35,99 @@ jobs:
     name: Notify Slack
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    if: ${{ github.event.workflow_run.conclusion == 'failure' }}
+    # Filter on event so a fork PR whose branch shares the default branch's
+    # name does not trigger a notification.
+    if: >-
+      ${{ (github.event.workflow_run.event == 'push' ||
+           github.event.workflow_run.event == 'schedule') &&
+          (github.event.workflow_run.conclusion == 'failure' ||
+           github.event.workflow_run.conclusion == 'success') }}
+    permissions:
+      actions: read
     steps:
-      - name: Slack Notification
+      # Alert once when a workflow goes from green to red, stay quiet while
+      # it stays red, and say so once when it is green again. One breakage
+      # then gives one alert, not one per merge or per night.
+      - name: Compare with the previous run
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          CREATED_AT: ${{ github.event.workflow_run.created_at }}
+          UPDATED_AT: ${{ github.event.workflow_run.updated_at }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          set -euo pipefail
+          # Push and scheduled runs of this workflow on main, except this run.
+          runs=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs?branch=main&per_page=100" \
+            --jq "[.workflow_runs[]
+                    | select(.id != $RUN_ID)
+                    | select(.event == \"push\" or .event == \"schedule\")
+                    | {id, created_at, updated_at, status, conclusion, run_attempt}]")
+          # A run that ended in success or failure before this run finished.
+          # $u is a jq variable, so it stays in single quotes.
+          # shellcheck disable=SC2016
+          done_before='.status == "completed" and (.conclusion == "success" or .conclusion == "failure") and .updated_at <= $u'
+          # A newer run finished first, so it already reported main's state; this
+          # run is stale and stays quiet (runs on main can overlap).
+          newer=$(jq --arg t "$CREATED_AT" --arg u "$UPDATED_AT" \
+            "[.[] | select(.created_at > \$t) | select($done_before)] | length" <<< "$runs")
+          # A re-run keeps its run ID, so its previous attempt is the run to compare
+          # with. Otherwise use the latest earlier run. An earlier run that is
+          # being re-run, or was re-run after this run finished, counts with the
+          # result of its previous attempt.
+          previous=none
+          if (( RUN_ATTEMPT > 1 )); then
+            previous=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$((RUN_ATTEMPT - 1))" --jq '.conclusion // "none"')
+          fi
+          if [[ "$previous" != success && "$previous" != failure ]]; then
+            previous=none
+            # Newest first; skip runs whose result is neither success nor
+            # failure (for example a cancelled attempt) and keep looking.
+            while read -r run; do
+              if jq -e --arg u "$UPDATED_AT" "$done_before" <<< "$run" > /dev/null; then
+                result=$(jq -r '.conclusion' <<< "$run")
+              else
+                result=$(gh api "repos/$REPO/actions/runs/$(jq -r '.id' <<< "$run")/attempts/$(( $(jq -r '.run_attempt' <<< "$run") - 1 ))" \
+                  --jq '.conclusion // "none"')
+              fi
+              if [[ "$result" == success || "$result" == failure ]]; then
+                previous=$result
+                break
+              fi
+            done < <(jq -c --arg t "$CREATED_AT" --arg u "$UPDATED_AT" \
+              "[.[] | select(.created_at < \$t) | select(($done_before) or .run_attempt > 1)]
+               | sort_by(.created_at) | reverse | .[]" <<< "$runs")
+          fi
+          case "$newer:$CONCLUSION:$previous" in
+            0:failure:failure) state=still-failing ;;
+            0:failure:*) state=failed ;;
+            0:success:failure) state=recovered ;;
+            0:*) state=unchanged ;;
+            *) state=stale ;;
+          esac
+          echo "Previous run: $previous. Newer finished runs: $newer. This run: $CONCLUSION. State: $state."
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+      - name: Slack Notification (failed)
+        if: steps.state.outputs.state == 'failed'
         uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           webhook: ${{ secrets.PROTOCOL_CI_SLACK_WEBHOOK_URL }}
           webhook-type: incoming-webhook
           payload: |
             {
-              "text": "${{ github.repository }} | ${{ github.event.workflow_run.name }} failed on ${{ github.event.workflow_run.head_branch }}: ${{ github.event.workflow_run.html_url }}"
+              "text": ${{ toJSON(format(':red_circle: {0} | {1} failed on {2}: {3} (no more alerts for this workflow until it passes again)', github.repository, github.event.workflow_run.name, github.event.workflow_run.head_branch, github.event.workflow_run.html_url)) }}
+            }
+      - name: Slack Notification (recovered)
+        if: steps.state.outputs.state == 'recovered'
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
+        with:
+          webhook: ${{ secrets.PROTOCOL_CI_SLACK_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: |
+            {
+              "text": ${{ toJSON(format(':large_green_circle: {0} | {1} passes again on {2}: {3}', github.repository, github.event.workflow_run.name, github.event.workflow_run.head_branch, github.event.workflow_run.html_url)) }}
             }

@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fortytw2/leaktest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cometbft/cometbft/internal/leakcheck"
 	"github.com/cometbft/cometbft/types"
 )
 
@@ -149,7 +149,7 @@ func TestRequestSchedulerNonResponsivePeer(t *testing.T) {
 }
 
 func TestRequestSchedulerConcurrencyAddsAndReads(t *testing.T) {
-	leaktest.CheckTimeout(t, time.Second)()
+	defer leakcheck.CheckFn(t, time.Second)()
 	requests := newRequestScheduler(10*time.Millisecond, time.Millisecond)
 	defer requests.Close()
 
