@@ -20,7 +20,7 @@ celestia-core is a fork of [cometbft/cometbft](https://github.com/cometbft/comet
 | App-version gates | Some upstream consensus fixes (WeightedMedian, MedianTime skips nil votes) and Celestia rules only start at a set app version, so that old blocks replay the same way. | Consensus |
 | Crypto | ML-DSA-65 validator keys, backported from upstream v0.40, with commit size limits for larger signatures. | Consensus |
 | RPC and gRPC | `tx_status` and `tx_status_batch`. gRPC `BlockAPI` and `BlobstreamAPI`. gRPC privval with TLS. | No |
-| Storage and sync | PebbleDB only. Compaction. Roll back to a height. Changes to blocksync and statesync. | No |
+| Storage and sync | PebbleDB is the default backend; GoLevelDB is still supported. Compaction. Roll back to a height. Changes to blocksync and statesync. | No |
 | Observability | Tracing in `libs/trace`. | No |
 
 To see every change: `git log --no-merges v0.38.17..main`.
