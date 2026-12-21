@@ -285,4 +285,7 @@ func TestWSClientPingPong(t *testing.T) {
 	require.True(t, ok, "latency must be a time.Duration, got %T", keyvals[1])
 	require.GreaterOrEqual(t, latency, time.Duration(0))
 	require.Less(t, latency, 5*time.Second)
+
+	// The deprecated timer must keep recording pongs until it is removed.
+	require.Positive(t, c.PingPongLatencyTimer.Count()) //nolint:staticcheck // deprecated field kept for compatibility
 }

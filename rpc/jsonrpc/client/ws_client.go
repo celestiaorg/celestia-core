@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	metrics "github.com/rcrowley/go-metrics"
 
 	"github.com/cometbft/cometbft/libs/log"
 	cmtrand "github.com/cometbft/cometbft/libs/rand"
@@ -77,6 +78,14 @@ type WSClient struct {
 	pingPeriod time.Duration
 
 	service.BaseService
+
+	// Time between sending a ping and receiving a pong. See
+	// https://godoc.org/github.com/rcrowley/go-metrics#Timer.
+	//
+	// Deprecated: rcrowley/go-metrics is unmaintained, and this field will be
+	// removed in a future release. The pong latency is also logged at trace
+	// level as "latency" on the "got pong" message.
+	PingPongLatencyTimer metrics.Timer
 }
 
 // NewWS returns a new client. See the commentary on the func(*WSClient)
@@ -184,6 +193,7 @@ func (c *WSClient) OnStart() error {
 	}
 
 	c.ResponsesCh = make(chan types.RPCResponse)
+	c.PingPongLatencyTimer = metrics.NewTimer()
 
 	c.send = make(chan types.RPCRequest)
 	// 1 additional error may come from the read/write
@@ -469,6 +479,7 @@ func (c *WSClient) readRoutine() {
 		// ignore error; it will trigger in tests
 		// likely because it's closing an already closed connection
 		// }
+		c.PingPongLatencyTimer.Stop()
 		c.wg.Done()
 	}()
 
@@ -476,6 +487,7 @@ func (c *WSClient) readRoutine() {
 		c.mtx.RLock()
 		t := c.sentLastPingAt
 		c.mtx.RUnlock()
+		c.PingPongLatencyTimer.UpdateSince(t)
 
 		c.Logger.Trace("got pong", "latency", time.Since(t))
 		return nil

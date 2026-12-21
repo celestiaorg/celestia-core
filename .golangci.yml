@@ -27,6 +27,7 @@ linters:
             - github.com/cometbft
             - google.golang.org/
             - golang.org/x
+            - go.uber.org/goleak
             - go.opentelemetry.io/otel
             - github.com/cloudflare/circl/sign/mldsa/mldsa65
             - github.com/cosmos
@@ -35,7 +36,6 @@ linters:
             - github.com/go-git/go-git/v5
             - github.com/go-kit
             - github.com/go-logfmt/logfmt
-            - github.com/gofrs/uuid
             - github.com/google
             - github.com/gorilla/websocket
             - github.com/informalsystems/tm-load-test/pkg/loadtest
@@ -47,6 +47,7 @@ linters:
             - github.com/oasisprotocol/curve25519-voi
             - github.com/pkg/errors
             - github.com/prometheus
+            - github.com/rcrowley/go-metrics
             - github.com/rs/cors
             - github.com/snikch/goodman
             - github.com/spf13
@@ -81,7 +82,6 @@ linters:
             - github.com/cometbft
             - github.com/adlio/schema
             - github.com/btcsuite/btcd
-            - github.com/fortytw2/leaktest
             - github.com/go-kit
             - github.com/google/uuid
             - github.com/gorilla/websocket
