@@ -487,9 +487,10 @@ func (c *WSClient) readRoutine() {
 		c.mtx.RLock()
 		t := c.sentLastPingAt
 		c.mtx.RUnlock()
-		c.PingPongLatencyTimer.UpdateSince(t)
+		latency := time.Since(t)
+		c.PingPongLatencyTimer.Update(latency)
 
-		c.Logger.Trace("got pong", "latency", time.Since(t))
+		c.Logger.Trace("got pong", "latency", latency)
 		return nil
 	})
 
