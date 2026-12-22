@@ -631,3 +631,19 @@ func TestBitArraySize(t *testing.T) {
 		}
 	})
 }
+
+func TestBitArrayNegativeIndex(t *testing.T) {
+	bA := NewBitArray(64)
+	if bA.GetIndex(-1) {
+		t.Fatal("GetIndex(-1) should return false")
+	}
+	if bA.GetIndex(-65) {
+		t.Fatal("GetIndex(-65) should return false")
+	}
+	if bA.SetIndex(-1, true) {
+		t.Fatal("SetIndex(-1, true) should return false")
+	}
+	if bA.SetIndex(-65, true) {
+		t.Fatal("SetIndex(-65, true) should return false")
+	}
+}

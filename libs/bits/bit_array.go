@@ -83,7 +83,7 @@ func (bA *BitArray) Fill() {
 }
 
 func (bA *BitArray) getIndex(i int) bool {
-	if i >= bA.Bits {
+	if i < 0 || i >= bA.Bits || i/64 >= len(bA.Elems) {
 		return false
 	}
 	return bA.Elems[i/64]&(uint64(1)<<uint(i%64)) > 0
@@ -101,7 +101,7 @@ func (bA *BitArray) SetIndex(i int, v bool) bool {
 }
 
 func (bA *BitArray) setIndex(i int, v bool) bool {
-	if i >= bA.Bits || i/64 >= len(bA.Elems) {
+	if i < 0 || i >= bA.Bits || i/64 >= len(bA.Elems) {
 		return false
 	}
 	if v {
