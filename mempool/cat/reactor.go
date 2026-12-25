@@ -10,6 +10,7 @@ import (
 	abci "github.com/cometbft/cometbft/abci/types"
 	cfg "github.com/cometbft/cometbft/config"
 	"github.com/cometbft/cometbft/crypto/tmhash"
+	"github.com/cometbft/cometbft/internal/replies"
 	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/libs/trace"
 	"github.com/cometbft/cometbft/libs/trace/schema"
@@ -78,6 +79,7 @@ type Reactor struct {
 	mempool        *TxPool
 	ids            *mempoolIDs
 	requests       *requestScheduler
+	replies        *replies.Queue[types.TxKey]
 	receivedBuffer *receivedTxBuffer // buffer for out-of-order tx arrivals
 	traceClient    trace.Tracer
 	// stickySalt stores []byte rendezvous salt for sticky peer selection; nil/empty keeps default ordering.
@@ -151,6 +153,9 @@ func NewReactor(mempool *TxPool, opts *ReactorOptions) (*Reactor, error) {
 		receivedBuffer: newReceivedTxBuffer(mempool.config.MaxTxsBytes, int64(mempool.config.MaxTxBytes)),
 		traceClient:    traceClient,
 	}
+	// MaxGossipDelay governs our outbound requests. Keep inbound replies
+	// available for the default window even if we request faster failover.
+	memR.replies = replies.New(MempoolDataChannel, maxRequestsPerPeer, DefaultGossipDelay, memR.respondToPeer)
 	memR.BaseReactor = *p2p.NewBaseReactor("CAT", memR,
 		p2p.WithIncomingQueueSize(ReactorIncomingMessageQueueSize),
 		p2p.WithQueueingFunc(memR.TryQueueUnprocessedEnvelope),
@@ -209,6 +214,7 @@ func (memR *Reactor) OnStart() error {
 		memR.Logger.Info("Tx broadcasting is disabled")
 	}
 
+	memR.replies.Start()
 	go memR.heightSignalLoop()
 
 	return nil
@@ -216,6 +222,7 @@ func (memR *Reactor) OnStart() error {
 
 // OnStop implements Service
 func (memR *Reactor) OnStop() {
+	memR.replies.Stop()
 	// stop all the timers tracking outbound requests
 	memR.requests.Close()
 }
@@ -279,6 +286,7 @@ func (memR *Reactor) InitPeer(peer p2p.Peer) (p2p.Peer, error) {
 // RemovePeer implements Reactor. For all current outbound requests to this
 // peer it will find a new peer to rerequest the same transactions.
 func (memR *Reactor) RemovePeer(peer p2p.Peer, reason interface{}) {
+	memR.replies.RemovePeer(peer.ID())
 	peerID := memR.ids.Reclaim(peer.ID())
 	// Clear all memory of seen txs by that peer
 	memR.mempool.seenTracker.RemovePeer(peerID)
@@ -373,6 +381,24 @@ func (memR *Reactor) processNowOrBuffer(cachedTx *types.CachedTx, key types.TxKe
 		}
 	}
 	return false
+}
+
+// respondToPeer looks up the transaction again on each retry. Evicted
+// transactions can be released even while a peer's send queue is full.
+func (memR *Reactor) respondToPeer(peer p2p.Peer, key types.TxKey) int {
+	defer memR.ProtectPanic(peer) // Retries run outside the receive loop.
+	tx, has := memR.mempool.GetTxByKey(key)
+	if !has {
+		return 0
+	}
+	peerID := memR.ids.GetIDForPeer(peer.ID())
+	memR.Logger.Trace("sending a tx in response to a want msg", "peer", peerID)
+	if needed := replies.TrySend(peer, MempoolDataChannel, &protomem.Txs{Txs: [][]byte{tx.Tx}}); needed != 0 {
+		return needed
+	}
+	memR.mempool.PeerHasTx(peerID, key)
+	schema.WriteMempoolTx(memR.traceClient, string(peer.ID()), key[:], len(tx.Tx), schema.Upload)
+	return 0
 }
 
 // Receive implements Reactor.
@@ -507,23 +533,8 @@ func (memR *Reactor) Receive(e p2p.Envelope) {
 			txKey[:],
 			schema.Download,
 		)
-		tx, has := memR.mempool.GetTxByKey(txKey)
-		if has && !memR.opts.ListenOnly {
-			peerID := memR.ids.GetIDForPeer(e.Src.ID())
-			memR.Logger.Trace("sending a tx in response to a want msg", "peer", peerID)
-			if e.Src.TrySend(p2p.Envelope{
-				ChannelID: MempoolDataChannel,
-				Message:   &protomem.Txs{Txs: [][]byte{tx.Tx}},
-			}) {
-				memR.mempool.PeerHasTx(peerID, txKey)
-				schema.WriteMempoolTx(
-					memR.traceClient,
-					string(e.Src.ID()),
-					txKey[:],
-					len(tx.Tx),
-					schema.Upload,
-				)
-			}
+		if !memR.opts.ListenOnly {
+			memR.replies.Submit(e.Src, txKey)
 		}
 
 	default:
