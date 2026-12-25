@@ -153,9 +153,14 @@ func NewReactor(mempool *TxPool, opts *ReactorOptions) (*Reactor, error) {
 		receivedBuffer: newReceivedTxBuffer(mempool.config.MaxTxsBytes, int64(mempool.config.MaxTxBytes)),
 		traceClient:    traceClient,
 	}
-	// MaxGossipDelay governs our outbound requests. Keep inbound replies
-	// available for the default window even if we request faster failover.
-	memR.replies = replies.New(MempoolDataChannel, maxRequestsPerPeer, DefaultGossipDelay, memR.respondToPeer)
+	// The requester can still accept late replies after opening a new
+	// request window. Cover both sets of keys while the connection drains.
+	// Our local MaxGossipDelay only governs our own outbound requests.
+	memR.replies = replies.New(MempoolDataChannel,
+		maxRequestsPerPeer+maxLateRequestsPerPeer,
+		DefaultGossipDelay+defaultLateResponseWindow,
+		memR.respondToPeer,
+	)
 	memR.BaseReactor = *p2p.NewBaseReactor("CAT", memR,
 		p2p.WithIncomingQueueSize(ReactorIncomingMessageQueueSize),
 		p2p.WithQueueingFunc(memR.TryQueueUnprocessedEnvelope),
