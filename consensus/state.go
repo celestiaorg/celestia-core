@@ -2851,7 +2851,7 @@ func (cs *State) signVote(
 		ValidatorIndex:   valIdx,
 		Height:           cs.rs.Height,
 		Round:            cs.rs.Round,
-		Timestamp:        cs.voteTime(),
+		Timestamp:        cs.voteTime(hash),
 		Type:             msgType,
 		BlockID:          types.BlockID{Hash: hash, PartSetHeader: header},
 	}
@@ -2877,7 +2877,9 @@ func (cs *State) signVote(
 	return vote, err
 }
 
-func (cs *State) voteTime() time.Time {
+// voteTime returns the time of a vote for the block with the given hash, which
+// is empty for a nil vote.
+func (cs *State) voteTime(hash []byte) time.Time {
 	now := cmttime.Now()
 	minVoteTime := now
 	// Minimum time increment between blocks
@@ -2893,6 +2895,11 @@ func (cs *State) voteTime() time.Time {
 	}
 
 	if now.After(minVoteTime) {
+		return now
+	}
+	// ValidateBlock rejects a block with a time this far ahead, so only a nil
+	// vote can see one. It does not have to follow that time.
+	if len(hash) == 0 && minVoteTime.Sub(now) > sm.MaxBlockTimeTolerance {
 		return now
 	}
 	return minVoteTime
