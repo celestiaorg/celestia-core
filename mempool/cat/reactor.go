@@ -30,6 +30,10 @@ const (
 	// MempoolWantsChannel channel for wantTx messages.
 	MempoolWantsChannel = byte(0x32)
 
+	// Both transaction channels have room for two 8 MiB transactions per
+	// peer, including protobuf framing, with space left for announcements.
+	txSendQueueBytes = 17 * 1024 * 1024
+
 	// peerHeightDiff signifies the tolerance in difference in height between the peer and the height
 	// the node received the tx
 	peerHeightDiff = 10
@@ -239,20 +243,22 @@ func (memR *Reactor) GetChannels() []*p2p.ChannelDescriptor {
 	// empty entries and amplify it into a much larger heap allocation.
 	return []*p2p.ChannelDescriptor{
 		{
-			ID:                  mempool.MempoolChannel,
-			Priority:            1,
-			SendQueueCapacity:   10,
-			RecvMessageCapacity: txMsg.Size(),
-			MessageType:         &protomem.Message{},
-			RecvMessagePrecheck: validateMempoolBytes,
+			ID:                     mempool.MempoolChannel,
+			Priority:               1,
+			SendQueueCapacity:      10,
+			SendQueueCapacityBytes: txSendQueueBytes,
+			RecvMessageCapacity:    txMsg.Size(),
+			MessageType:            &protomem.Message{},
+			RecvMessagePrecheck:    validateMempoolBytes,
 		},
 		{
-			ID:                  MempoolDataChannel,
-			Priority:            3,
-			SendQueueCapacity:   1000,
-			RecvMessageCapacity: txMsg.Size(),
-			MessageType:         &protomem.Message{},
-			RecvMessagePrecheck: validateMempoolBytes,
+			ID:                     MempoolDataChannel,
+			Priority:               3,
+			SendQueueCapacity:      1000,
+			SendQueueCapacityBytes: txSendQueueBytes,
+			RecvMessageCapacity:    txMsg.Size(),
+			MessageType:            &protomem.Message{},
+			RecvMessagePrecheck:    validateMempoolBytes,
 		},
 		{
 			ID:                  MempoolWantsChannel,

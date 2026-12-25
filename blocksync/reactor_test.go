@@ -1035,3 +1035,10 @@ func TestBlockSyncVerifiesVoteExtensionSignatures(t *testing.T) {
 	require.Less(t, receiver.reactor.store.Height(), tamperedHeight,
 		"block sync must not persist an extended commit with an invalid vote extension signature")
 }
+
+func TestBlocksyncSendQueueByteLimit(t *testing.T) {
+	channels := (&Reactor{}).GetChannels()
+	require.Len(t, channels, 1)
+	require.Equal(t, BlocksyncChannel, channels[0].ID)
+	require.Equal(t, 80*1024*1024, channels[0].SendQueueCapacityBytes)
+}

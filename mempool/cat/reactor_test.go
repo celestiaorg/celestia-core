@@ -2442,3 +2442,19 @@ func TestBroadcastSeenTxDeterministicPersistentSelection(t *testing.T) {
 
 // matchDataChannel matches any envelope sent on the mempool data channel.
 var matchDataChannel = mock.MatchedBy(func(e p2p.Envelope) bool { return e.ChannelID == MempoolDataChannel })
+
+func TestTransactionSendQueueByteLimits(t *testing.T) {
+	reactor := &Reactor{opts: &ReactorOptions{MaxTxSize: 8 * 1024 * 1024}}
+	channels := make(map[byte]*p2p.ChannelDescriptor)
+	for _, channel := range reactor.GetChannels() {
+		channels[channel.ID] = channel
+	}
+	for _, id := range []byte{mempool.MempoolChannel, MempoolDataChannel} {
+		require.Contains(t, channels, id)
+		channel := channels[id]
+		require.Equal(t, 17*1024*1024, channel.SendQueueCapacityBytes)
+		require.GreaterOrEqual(t, channel.SendQueueCapacityBytes, 2*channel.RecvMessageCapacity)
+	}
+	require.Contains(t, channels, MempoolWantsChannel)
+	require.Zero(t, channels[MempoolWantsChannel].SendQueueCapacityBytes)
+}

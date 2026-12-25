@@ -29,6 +29,10 @@ const (
 	// BlocksyncChannel is a channel for blocks and status updates (`BlockStore` height)
 	BlocksyncChannel = byte(0x40)
 
+	// The large-block request window holds two blocks per peer. Allow two
+	// 32 MiB celestia-app blocks plus room for commits and control messages.
+	blockSendQueueBytes = 80 * 1024 * 1024
+
 	trySyncIntervalMS = 10
 
 	// stop syncing when last block's time is
@@ -216,13 +220,14 @@ func (bcR *Reactor) OnStop() {
 func (bcR *Reactor) GetChannels() []*p2p.ChannelDescriptor {
 	return []*p2p.ChannelDescriptor{
 		{
-			ID:                  BlocksyncChannel,
-			Priority:            30,
-			SendQueueCapacity:   1000,
-			RecvBufferCapacity:  50 * 4096,
-			RecvMessageCapacity: MaxMsgSize,
-			MessageType:         &bcproto.Message{},
-			RecvMessagePrecheck: bcR.validateBlockSyncBytes,
+			ID:                     BlocksyncChannel,
+			Priority:               30,
+			SendQueueCapacity:      1000,
+			RecvBufferCapacity:     50 * 4096,
+			SendQueueCapacityBytes: blockSendQueueBytes,
+			RecvMessageCapacity:    MaxMsgSize,
+			MessageType:            &bcproto.Message{},
+			RecvMessagePrecheck:    bcR.validateBlockSyncBytes,
 			// Only a peer we are waiting on for a block may send one.
 			PeerRecvMessageCapacity: func(peerID string) int {
 				if bcR.pool.awaitsBlockFrom(p2p.ID(peerID)) {
