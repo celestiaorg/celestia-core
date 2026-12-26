@@ -263,11 +263,13 @@ func (conR *Reactor) RemovePeer(peer p2p.Peer, _ interface{}) {
 	}
 	cs := conR.conS
 	cs.rsMtx.RLock()
-	votes := cs.rs.Votes
+	votes, lastCommit := cs.rs.Votes, cs.rs.LastCommit
 	cs.rsMtx.RUnlock()
 	if votes != nil {
 		votes.RemovePeerMaj23(peer.ID())
 	}
+	// The last commit is a vote set of the previous height that is still in use.
+	lastCommit.RemovePeerMaj23(types.P2PID(peer.ID()))
 }
 
 // Receive implements Reactor

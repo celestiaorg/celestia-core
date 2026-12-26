@@ -1512,7 +1512,7 @@ func TestReactorDropsMaj23ClaimsOfRemovedPeers(t *testing.T) {
 	defer func() { require.NoError(t, reactor.Stop()) }()
 	rs := css[0].GetRoundState()
 
-	claim := func(peer *p2pmock.Peer) types.BlockID {
+	claim := func(peer *p2pmock.Peer, voteType cmtproto.SignedMsgType) types.BlockID {
 		_, err := reactor.InitPeer(peer)
 		require.NoError(t, err)
 		blockID := types.BlockID{
@@ -1523,7 +1523,7 @@ func TestReactorDropsMaj23ClaimsOfRemovedPeers(t *testing.T) {
 			ChannelID: StateChannel,
 			Src:       peer,
 			Message: &cmtcons.VoteSetMaj23{
-				Height: rs.Height, Round: rs.Round, Type: cmtproto.PrevoteType, BlockID: blockID.ToProto(),
+				Height: rs.Height, Round: rs.Round, Type: voteType, BlockID: blockID.ToProto(),
 			},
 		}))
 		return blockID
@@ -1533,12 +1533,25 @@ func TestReactorDropsMaj23ClaimsOfRemovedPeers(t *testing.T) {
 	}
 
 	peer := p2pmock.NewPeer(nil)
-	blockID := claim(peer)
+	blockID := claim(peer, cmtproto.PrevoteType)
 	require.True(t, tracked(blockID))
 	require.NoError(t, peer.Stop())
 	reactor.RemovePeer(peer, nil)
 	require.False(t, tracked(blockID))
 
 	// a claim that is handled after the removal of the peer is not kept
-	require.False(t, tracked(claim(peer)))
+	require.False(t, tracked(claim(peer, cmtproto.PrevoteType)))
+
+	// the precommits of a finished height stay in use as the last commit
+	peer = p2pmock.NewPeer(nil)
+	blockID = claim(peer, cmtproto.PrecommitType)
+	lastCommit := rs.Votes.Precommits(rs.Round)
+	css[0].rsMtx.Lock()
+	css[0].rs.LastCommit = lastCommit
+	css[0].rs.Votes = cstypes.NewHeightVoteSet(css[0].state.ChainID, rs.Height+1, rs.Validators)
+	css[0].rsMtx.Unlock()
+	require.NotNil(t, lastCommit.BitArrayByBlockID(blockID))
+	require.NoError(t, peer.Stop())
+	reactor.RemovePeer(peer, nil)
+	require.Nil(t, lastCommit.BitArrayByBlockID(blockID))
 }
