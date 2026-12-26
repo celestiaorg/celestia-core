@@ -22,9 +22,9 @@ const seenPerSignerLimit = 1000
 // seenEntryTTL is short because useful out-of-order gossip should resolve quickly.
 const seenEntryTTL = 2 * time.Minute
 
-// maxRejectedRetries bounds how many times a tx is requested again after a
-// delivery of it was rejected, so a tx that is invalid for this node is not
-// fetched from every peer that announced it.
+// maxRejectedRetries bounds how many times rejected deliveries of a tx cause a
+// request to another peer. It does not limit requests that start from an
+// announcement or a queued claim.
 const maxRejectedRetries = 3
 
 // SeenTracker tracks peers by tx key and future txs by signer/sequence.
