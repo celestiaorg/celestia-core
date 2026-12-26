@@ -3,6 +3,7 @@ package evidence_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -1404,4 +1405,59 @@ func TestUpdateCommitsPendingEvidence(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, restarted.Size())
 	assert.Nil(t, restarted.EvidenceFront())
+}
+
+// TestExpiredPendingEvidence checks that evidence that expired while it was
+// pending is not proposed and, from app version 12, is not accepted in a block,
+// as on a node that never had it pending.
+func TestExpiredPendingEvidence(t *testing.T) {
+	const maxAge = int64(20) // MaxAgeNumBlocks and, in minutes, MaxAgeDuration of the test state
+
+	for _, tc := range []struct {
+		appVersion uint64
+		wantErr    string
+	}{
+		{appVersion: 11},
+		{appVersion: 12, wantErr: "too old"},
+		{appVersion: 13, wantErr: "too old"},
+	} {
+		t.Run(fmt.Sprintf("app version %d", tc.appVersion), func(t *testing.T) {
+			pool, val := defaultTestPool(t, 2)
+			evs := make([]types.Evidence, 2)
+			for i := range evs {
+				height := int64(i + 1)
+				ev, err := types.NewMockDuplicateVoteEvidenceWithValidator(height, defaultEvidenceTime.Add(time.Duration(height)*time.Minute), val, evidenceChainID)
+				require.NoError(t, err)
+				require.NoError(t, pool.AddEvidence(ev))
+				evs[i] = ev
+			}
+			advance := func(height int64) {
+				state := pool.State()
+				state.Version.Consensus.App = tc.appVersion
+				state.LastBlockHeight = height
+				state.LastBlockTime = defaultEvidenceTime.Add(time.Duration(height) * time.Minute)
+				pool.Update(state, nil)
+			}
+
+			advance(maxAge + 1)
+			pending, _ := pool.PendingEvidence(defaultEvidenceMaxBytes)
+			require.Equal(t, evs, pending)
+			require.NoError(t, pool.CheckEvidence(evs))
+
+			advance(maxAge + 2)
+			pending, size := pool.PendingEvidence(defaultEvidenceMaxBytes)
+			require.Equal(t, evs[1:], pending)
+			require.NoError(t, pool.CheckEvidence(evs[1:]))
+			err := pool.CheckEvidence(evs[:1])
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+
+			// Expired evidence does not use up the size limit.
+			pending, _ = pool.PendingEvidence(size)
+			require.Equal(t, evs[1:], pending)
+		})
+	}
 }
