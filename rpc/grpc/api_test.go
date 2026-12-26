@@ -2,18 +2,25 @@ package coregrpc
 
 import (
 	"context"
+	"net"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	abci "github.com/cometbft/cometbft/abci/types"
+	"github.com/cometbft/cometbft/config"
 	"github.com/cometbft/cometbft/libs/log"
+	"github.com/cometbft/cometbft/mempool/mocks"
 	"github.com/cometbft/cometbft/rpc/core"
+	"github.com/cometbft/cometbft/types"
 )
 
 // newTestBlockAPI returns a BlockAPI suitable for unit-testing the
@@ -330,4 +337,46 @@ func TestSubscribeNewHeights_RespectsListenerCap(t *testing.T) {
 func TestNewBlockAPI_DefaultListenerCap(t *testing.T) {
 	api := newTestBlockAPI(t)
 	require.Equal(t, MaxHeightListeners, api.maxHeightListeners)
+}
+
+// TestBroadcastTxSubscriptionsPerConnection checks that the subscription limit
+// for one client applies to each connection.
+func TestBroadcastTxSubscriptionsPerConnection(t *testing.T) {
+	eventBus := types.NewEventBus()
+	require.NoError(t, eventBus.Start())
+	defer func() { require.NoError(t, eventBus.Stop()) }()
+
+	// the transactions pass CheckTx and are never committed
+	mempool := &mocks.Mempool{}
+	mempool.On("CheckTx", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		args.Get(1).(func(*abci.ResponseCheckTx))(&abci.ResponseCheckTx{})
+	}).Return(nil)
+	rpcConfig := config.DefaultRPCConfig()
+	rpcConfig.TimeoutBroadcastTxCommit = 5 * time.Second
+	rpcConfig.MaxSubscriptionsPerClient = 2
+	env := &core.Environment{EventBus: eventBus, Mempool: mempool, Config: *rpcConfig, Logger: log.NewNopLogger()}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	RegisterBroadcastAPIServer(server, &broadcastAPI{env: env})
+	go server.Serve(listener) //nolint:errcheck
+	defer server.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	numTxs := 0
+	broadcast := func(client BroadcastAPIClient) {
+		numTxs++
+		tx := []byte(strconv.Itoa(numTxs))
+		go client.BroadcastTx(ctx, &RequestBroadcastTx{Tx: tx}) //nolint:errcheck
+	}
+	first, second := StartGRPCClient(listener.Addr().String()), StartGRPCClient(listener.Addr().String())
+	for range rpcConfig.MaxSubscriptionsPerClient {
+		broadcast(first)
+	}
+	require.Eventually(t, func() bool { return eventBus.NumClients() == 1 }, 5*time.Second, 10*time.Millisecond)
+	broadcast(second)
+	require.Eventually(t, func() bool { return eventBus.NumClients() == 2 }, 5*time.Second, 10*time.Millisecond,
+		"another connection has its own limit")
 }
