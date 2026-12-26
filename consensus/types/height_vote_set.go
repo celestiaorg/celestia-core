@@ -198,9 +198,8 @@ func (hvs *HeightVoteSet) getVoteSet(round int32, voteType cmtproto.SignedMsgTyp
 }
 
 // If a peer claims that it has 2/3 majority for given blockKey, call this.
-// NOTE: if there are too many peers, or too much peer churn,
-// this can cause memory issues.
-// TODO: implement ability to remove peers too
+// Call RemovePeerMaj23 when the peer disconnects, so that the number of claims
+// is bounded by the number of connected peers.
 func (hvs *HeightVoteSet) SetPeerMaj23(
 	round int32,
 	voteType cmtproto.SignedMsgType,
@@ -216,6 +215,16 @@ func (hvs *HeightVoteSet) SetPeerMaj23(
 		return nil // something we don't know about yet
 	}
 	return voteSet.SetPeerMaj23(types.P2PID(peerID), blockID)
+}
+
+// RemovePeerMaj23 drops all claims that SetPeerMaj23 recorded for the peer.
+func (hvs *HeightVoteSet) RemovePeerMaj23(peerID p2p.ID) {
+	hvs.mtx.Lock()
+	defer hvs.mtx.Unlock()
+	for _, rvs := range hvs.roundVoteSets {
+		rvs.Prevotes.RemovePeerMaj23(types.P2PID(peerID))
+		rvs.Precommits.RemovePeerMaj23(types.P2PID(peerID))
+	}
 }
 
 //---------------------------------------------------------
