@@ -2,6 +2,7 @@ package cat
 
 import (
 	"maps"
+	"math/rand"
 	"slices"
 	"sort"
 	"time"
@@ -20,6 +21,11 @@ const seenPerSignerLimit = 1000
 
 // seenEntryTTL is short because useful out-of-order gossip should resolve quickly.
 const seenEntryTTL = 2 * time.Minute
+
+// maxRejectedRetries bounds how many times a tx is requested again after a
+// delivery of it was rejected, so a tx that is invalid for this node is not
+// fetched from every peer that announced it.
+const maxRejectedRetries = 3
 
 // SeenTracker tracks peers by tx key and future txs by signer/sequence.
 type SeenTracker struct {
@@ -43,6 +49,17 @@ type SeenEntry struct {
 	peers   map[uint16]struct{}
 	addedAt time.Time
 
+	// requestedAt is when the tx was last requested from a peer. It keeps the
+	// other sources known while the request is open.
+	requestedAt time.Time
+
+	// rejectedFrom are the peers whose delivery of the tx was rejected. They
+	// are asked for it again only if no other peer can fill a sequence gap.
+	rejectedFrom map[uint16]struct{}
+	// rejections counts the rejected deliveries, including those of peers
+	// that have disconnected since.
+	rejections int
+
 	// claims are the distinct signer/sequence pairs that peers announced for
 	// the tx while it waits for gap-fill. Each claim is queued under its own
 	// signer, so a bogus claim cannot hide an honest one. Each peer backs at
@@ -61,6 +78,10 @@ func (e *SeenEntry) clone() *SeenEntry {
 		txKey:   e.txKey,
 		peers:   maps.Clone(e.peers),
 		addedAt: e.addedAt,
+
+		requestedAt:  e.requestedAt,
+		rejectedFrom: maps.Clone(e.rejectedFrom),
+		rejections:   e.rejections,
 	}
 	for _, claim := range e.claims {
 		cp.claims = append(cp.claims, claim.clone())
@@ -91,9 +112,15 @@ func (e *SeenEntry) claimFrom(peer uint16) *PendingTxInfo {
 	return nil
 }
 
+// wasRejectedFrom reports whether peer's delivery of the tx was rejected.
+func (e *SeenEntry) wasRejectedFrom(peer uint16) bool {
+	_, rejected := e.rejectedFrom[peer]
+	return rejected
+}
+
 // peerIDs returns candidate peers for the request path. Peers that announced
 // a claim come first, so a tx requested for gap-fill is delivered by a peer
-// whose metadata applies to it.
+// whose metadata applies to it. Peers whose delivery was rejected come last.
 func (e *SeenEntry) peerIDs() []uint16 {
 	if len(e.peers) == 0 {
 		return nil
@@ -101,12 +128,17 @@ func (e *SeenEntry) peerIDs() []uint16 {
 
 	out := make([]uint16, 0, len(e.peers))
 	for peer := range e.peers {
-		if e.announcedBy(peer) {
+		if e.announcedBy(peer) && !e.wasRejectedFrom(peer) {
 			out = append(out, peer)
 		}
 	}
 	for peer := range e.peers {
-		if !e.announcedBy(peer) {
+		if !e.announcedBy(peer) && !e.wasRejectedFrom(peer) {
+			out = append(out, peer)
+		}
+	}
+	for peer := range e.peers {
+		if e.wasRejectedFrom(peer) {
 			out = append(out, peer)
 		}
 	}
@@ -446,6 +478,8 @@ func (s *SeenTracker) RemovePeer(peer uint16) {
 			delete(entry.peers, peer)
 			s.decrementPeerTxCountLocked(peer)
 		}
+		// Peer IDs are reused, so a later peer must not inherit the mark.
+		delete(entry.rejectedFrom, peer)
 		if len(entry.peers) == 0 {
 			s.removeEntryLocked(entry)
 			continue
@@ -455,14 +489,15 @@ func (s *SeenTracker) RemovePeer(peer uint16) {
 	delete(s.txCountByPeer, peer)
 }
 
-// PruneExpired removes entries added more than seenEntryTTL ago.
+// PruneExpired removes entries added and last requested more than
+// seenEntryTTL ago.
 func (s *SeenTracker) PruneExpired() {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 
 	cutoff := s.clock.Now().Add(-seenEntryTTL)
 	for _, entry := range s.txByKey {
-		if entry.addedAt.Before(cutoff) {
+		if entry.addedAt.Before(cutoff) && entry.requestedAt.Before(cutoff) {
 			s.removeEntryLocked(entry)
 		}
 	}
@@ -546,8 +581,50 @@ func (s *SeenTracker) PeersForTx(txKey types.TxKey) map[uint16]struct{} {
 	return out
 }
 
-// RequestCandidates returns the peers known to have txKey, with peers that
-// announced a claim for it first.
+// MarkRequested records that txKey is being requested, so its sources are kept
+// for another seenEntryTTL.
+func (s *SeenTracker) MarkRequested(txKey types.TxKey) {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+
+	if entry, ok := s.txByKey[txKey]; ok {
+		entry.requestedAt = s.clock.Now()
+	}
+}
+
+// MarkRejectedFrom records that peer's delivery of txKey was rejected. It
+// returns whether the tx may be requested from another peer.
+func (s *SeenTracker) MarkRejectedFrom(txKey types.TxKey, peer uint16) bool {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+
+	entry, ok := s.txByKey[txKey]
+	if !ok {
+		return false
+	}
+	if entry.rejectedFrom == nil {
+		entry.rejectedFrom = make(map[uint16]struct{}, 1)
+	}
+	entry.rejectedFrom[peer] = struct{}{}
+	entry.rejections++
+	return entry.rejections <= maxRejectedRetries
+}
+
+// WasRejectedFrom reports whether peer's delivery of txKey was rejected.
+func (s *SeenTracker) WasRejectedFrom(txKey types.TxKey, peer uint16) bool {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+
+	entry, ok := s.txByKey[txKey]
+	if !ok {
+		return false
+	}
+	return entry.wasRejectedFrom(peer)
+}
+
+// RequestCandidates returns the peers known to have txKey in random order,
+// without those whose delivery of it was rejected. Claims are unverified, so
+// they do not decide which peer is asked first.
 func (s *SeenTracker) RequestCandidates(txKey types.TxKey) []uint16 {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
@@ -556,7 +633,14 @@ func (s *SeenTracker) RequestCandidates(txKey types.TxKey) []uint16 {
 	if !ok {
 		return nil
 	}
-	return entry.peerIDs()
+	peers := make([]uint16, 0, len(entry.peers))
+	for peer := range entry.peers {
+		if !entry.wasRejectedFrom(peer) {
+			peers = append(peers, peer)
+		}
+	}
+	rand.Shuffle(len(peers), func(i, j int) { peers[i], peers[j] = peers[j], peers[i] })
+	return peers
 }
 
 // Len returns the number of unique tx keys being tracked.
@@ -598,6 +682,7 @@ func (s *SeenTracker) PendingTxsForSigner(signer []byte) []*SeenEntry {
 			txKey:         claim.entry.txKey,
 			peers:         maps.Clone(claim.entry.peers),
 			addedAt:       claim.entry.addedAt,
+			rejectedFrom:  maps.Clone(claim.entry.rejectedFrom),
 			pendingTxInfo: claim.clone(),
 		}
 	}
