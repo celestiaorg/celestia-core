@@ -32,6 +32,10 @@ const (
 	baseKeyCommittedDuplicateVote = byte(0x02)
 )
 
+// pendingExpiryAppVersion is the first app version at which a block with expired
+// evidence is invalid also on nodes that have that evidence pending.
+const pendingExpiryAppVersion uint64 = 12
+
 // Pool maintains a pool of valid evidence to be broadcasted and committed
 type Pool struct {
 	logger log.Logger
@@ -136,7 +140,8 @@ func NewPool(evidenceDB dbm.DB, stateDB sm.Store, blockStore BlockStore) (*Pool,
 	return pool, nil
 }
 
-// PendingEvidence is used primarily as part of block proposal and returns up to maxNum of uncommitted evidence.
+// PendingEvidence is used primarily as part of block proposal and returns up to maxNum of uncommitted evidence
+// that has not expired.
 func (evpool *Pool) PendingEvidence(maxBytes int64) ([]types.Evidence, int64) {
 	if evpool.Size() == 0 {
 		return []types.Evidence{}, 0
@@ -278,8 +283,9 @@ func (evpool *Pool) CheckEvidence(evList types.EvidenceList) error {
 		_, isLightEv := ev.(*types.LightClientAttackEvidence)
 
 		// We must verify light client attack evidence regardless because there could be a
-		// different conflicting block with the same hash.
-		if isLightEv || !evpool.isPending(ev) {
+		// different conflicting block with the same hash. Pending evidence that has expired
+		// must fail verification, as on a node that does not have it pending.
+		if isLightEv || !evpool.isPending(ev) || evpool.isExpiredInBlock(ev) {
 			// check that the evidence isn't already committed
 			if evpool.isCommitted(ev) {
 				return &types.ErrInvalidEvidence{Evidence: ev, Reason: errors.New("evidence was already committed")}
@@ -363,6 +369,12 @@ func (evpool *Pool) isExpired(height int64, time time.Time) bool {
 	)
 	return ageNumBlocks > params.MaxAgeNumBlocks &&
 		ageDuration > params.MaxAgeDuration
+}
+
+// isExpiredInBlock returns true if ev has expired and the app version of the
+// next block requires pending evidence to be checked for expiry.
+func (evpool *Pool) isExpiredInBlock(ev types.Evidence) bool {
+	return evpool.State().Version.Consensus.App >= pendingExpiryAppVersion && evpool.isExpired(ev.Height(), ev.Time())
 }
 
 // IsCommitted returns true if we have already seen this exact evidence and it is already marked as committed.
@@ -623,6 +635,7 @@ func (evpool *Pool) commitEvidence(ev types.Evidence) []types.Evidence {
 }
 
 // listEvidence retrieves lists evidence from oldest to newest within maxBytes.
+// It skips expired evidence, which the pool can hold until the next pruning.
 // If maxBytes is -1, there's no cap on the size of returned evidence.
 func (evpool *Pool) listEvidence(prefixKey byte, maxBytes int64) ([]types.Evidence, int64, error) {
 	var (
@@ -643,6 +656,15 @@ func (evpool *Pool) listEvidence(prefixKey byte, maxBytes int64) ([]types.Eviden
 		if err != nil {
 			return evidence, totalSize, err
 		}
+
+		ev, err := types.EvidenceFromProto(&evpb)
+		if err != nil {
+			return nil, totalSize, err
+		}
+		if evpool.isExpired(ev.Height(), ev.Time()) {
+			continue
+		}
+
 		evList.Evidence = append(evList.Evidence, evpb)
 		evSize = int64(evList.Size())
 		if maxBytes != -1 && evSize > maxBytes {
@@ -650,11 +672,6 @@ func (evpool *Pool) listEvidence(prefixKey byte, maxBytes int64) ([]types.Eviden
 				return evidence, totalSize, err
 			}
 			return evidence, totalSize, nil
-		}
-
-		ev, err := types.EvidenceFromProto(&evpb)
-		if err != nil {
-			return nil, totalSize, err
 		}
 
 		totalSize = evSize
