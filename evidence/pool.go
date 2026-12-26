@@ -83,7 +83,8 @@ func NewPool(evidenceDB dbm.DB, stateDB sm.Store, blockStore BlockStore) (*Pool,
 	return pool, nil
 }
 
-// PendingEvidence is used primarily as part of block proposal and returns up to maxNum of uncommitted evidence.
+// PendingEvidence is used primarily as part of block proposal and returns up to maxNum of uncommitted evidence
+// that has not expired.
 func (evpool *Pool) PendingEvidence(maxBytes int64) ([]types.Evidence, int64) {
 	if evpool.Size() == 0 {
 		return []types.Evidence{}, 0
@@ -356,6 +357,7 @@ func (evpool *Pool) markEvidenceAsCommitted(evidence types.EvidenceList) {
 }
 
 // listEvidence retrieves lists evidence from oldest to newest within maxBytes.
+// It skips expired evidence, which the pool can hold until the next pruning.
 // If maxBytes is -1, there's no cap on the size of returned evidence.
 func (evpool *Pool) listEvidence(prefixKey byte, maxBytes int64) ([]types.Evidence, int64, error) {
 	var (
@@ -376,6 +378,15 @@ func (evpool *Pool) listEvidence(prefixKey byte, maxBytes int64) ([]types.Eviden
 		if err != nil {
 			return evidence, totalSize, err
 		}
+
+		ev, err := types.EvidenceFromProto(&evpb)
+		if err != nil {
+			return nil, totalSize, err
+		}
+		if evpool.isExpired(ev.Height(), ev.Time()) {
+			continue
+		}
+
 		evList.Evidence = append(evList.Evidence, evpb)
 		evSize = int64(evList.Size())
 		if maxBytes != -1 && evSize > maxBytes {
@@ -383,11 +394,6 @@ func (evpool *Pool) listEvidence(prefixKey byte, maxBytes int64) ([]types.Eviden
 				return evidence, totalSize, err
 			}
 			return evidence, totalSize, nil
-		}
-
-		ev, err := types.EvidenceFromProto(&evpb)
-		if err != nil {
-			return nil, totalSize, err
 		}
 
 		totalSize = evSize
