@@ -2899,7 +2899,7 @@ func (cs *State) voteTime(hash []byte) time.Time {
 	}
 	// ValidateBlock rejects a block with a time this far ahead, so only a nil
 	// vote can see one. It does not have to follow that time.
-	if len(hash) == 0 && minVoteTime.Sub(now) > sm.MaxBlockTimeTolerance {
+	if len(hash) == 0 && minVoteTime.Sub(now) >= sm.MaxBlockTimeTolerance+timeIota {
 		return now
 	}
 	return minVoteTime
