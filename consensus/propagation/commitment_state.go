@@ -2,6 +2,7 @@ package propagation
 
 import (
 	"sync/atomic"
+	"time"
 
 	proptypes "github.com/cometbft/cometbft/consensus/propagation/types"
 	"github.com/cometbft/cometbft/libs/bits"
@@ -18,6 +19,31 @@ type proposalData struct {
 	// forwarded is set once this entry's proposal has been handed to
 	// consensus, so each proposal is forwarded at most once.
 	forwarded bool
+	// partCount is the part count the scan last saw and lastProgress when it changed or
+	// the entry was created; the scan reads and writes them under claimMtx.
+	partCount    uint32
+	lastProgress time.Time
+	// created is when the entry was added; behind marks a tip entry the claim pass also
+	// fetches because peers report the network moved past it.
+	created time.Time
+	behind  bool
+	// handedOff marks a tip entry the claim pass took over because it was idle, not behind.
+	handedOff bool
+	// committed marks the entry MarkCommitted named as the height's committed block.
+	committed bool
+}
+
+// newProposalData returns an entry for cb whose parts are tracked in block.
+func newProposalData(cb *proptypes.CompactBlock, block *proptypes.CombinedPartSet) *proposalData {
+	now := time.Now()
+	return &proposalData{
+		compactBlock: cb,
+		block:        block,
+		maxRequests:  bits.NewBitArray(int(block.Total())),
+		partCount:    block.Count(),
+		lastProgress: now,
+		created:      now,
+	}
 }
 
 type ProposalCache struct {
@@ -78,11 +104,7 @@ func (p *ProposalCache) AddProposal(cb *proptypes.CompactBlock) (added bool) {
 	p.round = cb.Proposal.Round
 
 	block := proptypes.NewCombinedSetFromCompactBlock(cb)
-	p.proposals[cb.Proposal.Height][cb.Proposal.Round] = &proposalData{
-		compactBlock: cb,
-		block:        block,
-		maxRequests:  bits.NewBitArray(int(block.Total())),
-	}
+	p.proposals[cb.Proposal.Height][cb.Proposal.Round] = newProposalData(cb, block)
 
 	p.setCurrentProposalPartsCount(int64(block.Total()))
 	return true
@@ -125,21 +147,22 @@ func (p *ProposalCache) GetProposal(height int64, round int32) (*types.Proposal,
 
 func (p *ProposalCache) unfinishedHeights() []*proposalData {
 	p.pmtx.Lock()
-	defer p.pmtx.Unlock()
 
 	// We only consider heights strictly higher than the committed height as
 	// "in flight". Heights that are already committed are ignored even if they
 	// remain cached.
 	committedHeight := p.store.Height()
-	data := make([]*proposalData, 0)
+	data, check := make([]*proposalData, 0), make([]*proposalData, 0)
 	for height, heightData := range p.proposals {
 		if height <= committedHeight {
 			continue
 		}
 
+		// a committed entry is the only one that matters at its height.
 		var prop *proposalData
 		for _, pd := range heightData {
-			if prop == nil || pd.compactBlock.Proposal.Round > prop.compactBlock.Proposal.Round {
+			if prop == nil || pd.committed && !prop.committed ||
+				pd.committed == prop.committed && pd.compactBlock.Proposal.Round > prop.compactBlock.Proposal.Round {
 				prop = pd
 			}
 		}
@@ -149,15 +172,27 @@ func (p *ProposalCache) unfinishedHeights() []*proposalData {
 
 		// Treat catchup proposals as "unfinished" even if all parts are present.
 		// This lets the consensus layer know it should skip delayed precommit when
-		// replaying cached proposals to catch up.
-		if prop.catchup || !prop.block.IsComplete() {
+		// replaying cached proposals to catch up. A tip fetched as catch-up is not one.
+		if prop.catchup && !prop.behind && !prop.handedOff {
 			data = append(data, prop)
+		} else {
+			check = append(check, prop)
+		}
+		if prop.committed {
+			continue
 		}
 		// a commit can be for an older round than the newest proposal we hold.
 		for _, pd := range heightData {
-			if pd != prop && pd.catchup && !pd.block.IsComplete() {
-				data = append(data, pd)
+			if pd != prop && pd.catchup {
+				check = append(check, pd)
 			}
+		}
+	}
+	p.pmtx.Unlock()
+	// a decode holds the part set's lock, so completeness is checked without pmtx.
+	for _, prop := range check {
+		if !prop.block.IsComplete() {
+			data = append(data, prop)
 		}
 	}
 	return data
@@ -178,11 +213,52 @@ func (p *ProposalCache) relevant(height int64, round int32) bool {
 	return true
 }
 
+// fetching reports whether the scan still fetches the entry at height and round, as
+// unfinishedHeights selects it: its height is not stored, and it is the height's committed
+// entry, or none is committed and it is a catch-up entry or the height's latest round.
+func (p *ProposalCache) fetching(height int64, round int32) bool {
+	if height <= p.store.Height() {
+		return false
+	}
+	p.pmtx.Lock()
+	defer p.pmtx.Unlock()
+	prop := p.proposals[height][round]
+	if prop == nil || prop.committed {
+		return prop != nil
+	}
+	latest := true
+	for r, pd := range p.proposals[height] {
+		if pd.committed {
+			return false
+		}
+		latest = latest && r <= round
+	}
+	return latest || prop.catchup
+}
+
 // safeRelevant determines if a have message is relevant in a thread safe way.
 func (p *ProposalCache) safeRelevant(height int64, round int32) bool {
 	p.pmtx.Lock()
 	defer p.pmtx.Unlock()
 	return p.relevant(height, round)
+}
+
+// isCatchup reports whether the entry at height and round is a catch-up entry.
+func (p *ProposalCache) isCatchup(height int64, round int32) bool {
+	_, catchup, _ := p.entryAt(height, round)
+	return catchup
+}
+
+// entryAt returns the entry at height and round, or nil, and whether it is a catch-up
+// entry and a handed-off tip.
+func (p *ProposalCache) entryAt(height int64, round int32) (prop *proposalData, catchup, handedOff bool) {
+	p.pmtx.Lock()
+	defer p.pmtx.Unlock()
+	prop = p.proposals[height][round]
+	if prop != nil {
+		catchup, handedOff = prop.catchup, prop.handedOff
+	}
+	return prop, catchup, handedOff
 }
 
 // getAllState returns the cached or stored proposal, parts and max requests at height and round.
