@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -364,7 +365,7 @@ func TestAddrBookHasAddress(t *testing.T) {
 // TestAddrBookOwnerCorrectsItsAddress checks that the address stored for an ID
 // is replaced by the one its owner reports, and only by that one.
 func TestAddrBookOwnerCorrectsItsAddress(t *testing.T) {
-	for _, state := range []string{"new", "old", "banned"} {
+	for _, state := range []string{"new", "old", "banned", "banned old"} {
 		t.Run(state, func(t *testing.T) {
 			fname := createTempFileName("addrbook_test")
 			defer deleteTempFile(fname)
@@ -378,18 +379,19 @@ func TestAddrBookOwnerCorrectsItsAddress(t *testing.T) {
 			}
 			require.NoError(t, book.AddAddress(reported, other))
 
-			switch state {
-			case "old":
+			banned := strings.HasPrefix(state, "banned")
+			if strings.HasSuffix(state, "old") {
 				book.MarkGood(reported.ID)
 				require.True(t, book.IsGood(reported))
-			case "banned":
+			}
+			if banned {
 				book.MarkBad(reported, 0)
 				require.True(t, book.IsBanned(reported))
 			}
 
 			_ = book.AddAddress(relayed, other)
 			err := book.AddAddress(own, socket)
-			if state == "banned" {
+			if banned {
 				require.IsType(t, ErrAddressBanned{}, err, "the ban is kept")
 				require.Zero(t, book.Size())
 				book.ReinstateBadPeers()
