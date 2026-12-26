@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cometbft/cometbft/crypto"
+	"github.com/cometbft/cometbft/internal/replies"
 	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/libs/trace"
 	"github.com/cometbft/cometbft/libs/trace/schema"
@@ -28,6 +29,10 @@ const (
 const (
 	// BlocksyncChannel is a channel for blocks and status updates (`BlockStore` height)
 	BlocksyncChannel = byte(0x40)
+
+	// The large-block request window holds two blocks per peer. Allow two
+	// 32 MiB celestia-app blocks plus room for commits and control messages.
+	blockSendQueueBytes = 80 * 1024 * 1024
 
 	trySyncIntervalMS = 10
 
@@ -87,6 +92,7 @@ type Reactor struct {
 	verifyData    bool
 	localAddr     crypto.Address
 	poolRoutineWg sync.WaitGroup
+	replies       *replies.Queue[int64]
 
 	requestsCh <-chan BlockRequest
 	errorsCh   <-chan peerError
@@ -149,6 +155,7 @@ func NewReactorWithAddr(state sm.State, blockExec *sm.BlockExecutor, store *stor
 		metrics:      metrics,
 		traceClient:  traceClient,
 	}
+	bcR.replies = replies.New(BlocksyncChannel, maxReqLimit, maxRetrySeconds*time.Second, bcR.respondToPeer)
 	bcR.BaseReactor = *p2p.NewBaseReactor("BlockSync", bcR,
 		p2p.WithIncomingQueueSize(ReactorIncomingMessageQueueSize),
 		p2p.WithUnmarshalConcurrency(1),
@@ -181,6 +188,7 @@ func (bcR *Reactor) OnStart() error {
 			bcR.poolRoutine(false)
 		}()
 	}
+	bcR.replies.Start()
 	return nil
 }
 
@@ -204,6 +212,7 @@ func (bcR *Reactor) SwitchToBlockSync(state sm.State) error {
 
 // OnStop implements service.Service.
 func (bcR *Reactor) OnStop() {
+	bcR.replies.Stop()
 	if bcR.blockSync {
 		if err := bcR.pool.Stop(); err != nil {
 			bcR.Logger.Error("Error stopping pool", "err", err)
@@ -216,13 +225,14 @@ func (bcR *Reactor) OnStop() {
 func (bcR *Reactor) GetChannels() []*p2p.ChannelDescriptor {
 	return []*p2p.ChannelDescriptor{
 		{
-			ID:                  BlocksyncChannel,
-			Priority:            30,
-			SendQueueCapacity:   1000,
-			RecvBufferCapacity:  50 * 4096,
-			RecvMessageCapacity: MaxMsgSize,
-			MessageType:         &bcproto.Message{},
-			RecvMessagePrecheck: bcR.validateBlockSyncBytes,
+			ID:                     BlocksyncChannel,
+			Priority:               30,
+			SendQueueCapacity:      1000,
+			RecvBufferCapacity:     50 * 4096,
+			SendQueueCapacityBytes: blockSendQueueBytes,
+			RecvMessageCapacity:    MaxMsgSize,
+			MessageType:            &bcproto.Message{},
+			RecvMessagePrecheck:    bcR.validateBlockSyncBytes,
 			// Only a peer we are waiting on for a block may send one.
 			PeerRecvMessageCapacity: func(peerID string) int {
 				if bcR.pool.awaitsBlockFrom(p2p.ID(peerID)) {
@@ -274,51 +284,46 @@ func (bcR *Reactor) AddPeer(peer p2p.Peer) {
 
 // RemovePeer implements Reactor by removing peer from the pool.
 func (bcR *Reactor) RemovePeer(peer p2p.Peer, _ interface{}) {
+	bcR.replies.RemovePeer(peer.ID())
 	bcR.pool.RemovePeer(peer.ID())
 }
 
 // respondToPeer loads a block and sends it to the requesting peer,
 // if we have it. Otherwise, we'll respond saying we don't have it.
 //
-// There is no per-peer rate limit here on purpose. The limits were raised to
-// make block sync fast, and serving repeat requests is an accepted cost.
-// See PROTOCO-2762.
-func (bcR *Reactor) respondToPeer(msg *bcproto.BlockRequest, src p2p.Peer) (queued bool) {
-	block := bcR.store.LoadBlock(msg.Height)
+// Keep serving repeat requests (PROTOCO-2762). Only simultaneous
+// requests for the same pending reply are coalesced.
+func (bcR *Reactor) respondToPeer(src p2p.Peer, height int64) int {
+	defer bcR.ProtectPanic(src) // Retries run outside the receive loop.
+	block := bcR.store.LoadBlock(height)
 	if block == nil {
-		bcR.Logger.Info("Peer asking for a block we don't have", "src", src, "height", msg.Height)
-		return src.TrySend(p2p.Envelope{
-			ChannelID: BlocksyncChannel,
-			Message:   &bcproto.NoBlockResponse{Height: msg.Height},
-		})
+		bcR.Logger.Info("Peer asking for a block we don't have", "src", src, "height", height)
+		return replies.TrySend(src, BlocksyncChannel, &bcproto.NoBlockResponse{Height: height})
 	}
 
 	state, err := bcR.blockExec.Store().Load()
 	if err != nil {
 		bcR.Logger.Error("loading state", "err", err)
-		return false
+		return 0
 	}
 	var extCommit *types.ExtendedCommit
-	if state.ConsensusParams.ABCI.VoteExtensionsEnabled(msg.Height) {
-		extCommit = bcR.store.LoadBlockExtendedCommit(msg.Height)
+	if state.ConsensusParams.ABCI.VoteExtensionsEnabled(height) {
+		extCommit = bcR.store.LoadBlockExtendedCommit(height)
 		if extCommit == nil {
 			bcR.Logger.Error("found block in store with no extended commit", "block", block)
-			return false
+			return 0
 		}
 	}
 
 	bl, err := block.ToProto()
 	if err != nil {
 		bcR.Logger.Error("could not convert msg to protobuf", "err", err)
-		return false
+		return 0
 	}
 
-	return src.TrySend(p2p.Envelope{
-		ChannelID: BlocksyncChannel,
-		Message: &bcproto.BlockResponse{
-			Block:     bl,
-			ExtCommit: extCommit.ToProto(),
-		},
+	return replies.TrySend(src, BlocksyncChannel, &bcproto.BlockResponse{
+		Block:     bl,
+		ExtCommit: extCommit.ToProto(),
 	})
 }
 
@@ -334,7 +339,7 @@ func (bcR *Reactor) Receive(e p2p.Envelope) {
 
 	switch msg := e.Message.(type) {
 	case *bcproto.BlockRequest:
-		bcR.respondToPeer(msg, e.Src)
+		bcR.replies.Submit(e.Src, msg.Height)
 	case *bcproto.BlockResponse:
 		bi, err := types.BlockFromProto(msg.Block)
 		if err != nil {

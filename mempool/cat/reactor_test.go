@@ -30,6 +30,7 @@ import (
 	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/mempool"
 	"github.com/cometbft/cometbft/p2p"
+	"github.com/cometbft/cometbft/p2p/conn"
 	"github.com/cometbft/cometbft/p2p/mocks"
 	protomem "github.com/cometbft/cometbft/proto/tendermint/mempool"
 	"github.com/cometbft/cometbft/proxy"
@@ -271,6 +272,8 @@ func TestReactorFailedWantTxReplyDoesNotMarkPeer(t *testing.T) {
 
 	peer := genPeer()
 	peer.On("TrySend", txEnvelope).Return(false).Once()
+	peer.On("IsRunning").Return(true)
+	peer.On("NodeInfo").Return(p2p.DefaultNodeInfo{Channels: []byte{MempoolDataChannel}})
 
 	require.NoError(t, pool.CheckTx(tx, nil, mempool.TxInfo{}))
 	_, err := reactor.InitPeer(peer)
@@ -2442,3 +2445,44 @@ func TestBroadcastSeenTxDeterministicPersistentSelection(t *testing.T) {
 
 // matchDataChannel matches any envelope sent on the mempool data channel.
 var matchDataChannel = mock.MatchedBy(func(e p2p.Envelope) bool { return e.ChannelID == MempoolDataChannel })
+
+func TestTransactionSendQueueByteLimits(t *testing.T) {
+	reactor := &Reactor{opts: &ReactorOptions{MaxTxSize: 8 * 1024 * 1024}}
+	channels := make(map[byte]*p2p.ChannelDescriptor)
+	for _, channel := range reactor.GetChannels() {
+		channels[channel.ID] = channel
+	}
+	for _, id := range []byte{mempool.MempoolChannel, MempoolDataChannel} {
+		require.Contains(t, channels, id)
+		channel := channels[id]
+		require.Equal(t, 17*1024*1024, channel.SendQueueCapacityBytes)
+		require.GreaterOrEqual(t, channel.SendQueueCapacityBytes, 2*channel.RecvMessageCapacity)
+	}
+	require.Contains(t, channels, MempoolWantsChannel)
+	require.Zero(t, channels[MempoolWantsChannel].SendQueueCapacityBytes)
+}
+
+func TestReactorRetriesWantTxReply(t *testing.T) {
+	reactor, pool := setupReactor(t)
+	tx := newDefaultTx("hello")
+	key := tx.Key()
+	require.NoError(t, pool.CheckTx(tx, nil, mempool.TxInfo{}))
+	peer := genPeer()
+	_, err := reactor.InitPeer(peer)
+	require.NoError(t, err)
+	peer.On("IsRunning").Return(true)
+	peer.On("NodeInfo").Return(p2p.DefaultNodeInfo{Channels: []byte{MempoolDataChannel}})
+	peer.On("Status").Return(conn.ConnectionStatus{Channels: []conn.ChannelStatus{
+		{ID: MempoolDataChannel, SendQueueCapacity: 1000, SendQueueCapacityBytes: txSendQueueBytes},
+	}})
+	reply := p2p.Envelope{ChannelID: MempoolDataChannel, Message: &protomem.Txs{Txs: [][]byte{tx}}}
+	peer.On("TrySend", reply).Return(false).Once()
+	peer.On("TrySend", reply).Return(true).Once()
+	peerID := reactor.ids.GetIDForPeer(peer.ID())
+	reactor.Receive(p2p.Envelope{Src: peer, ChannelID: MempoolWantsChannel, Message: &protomem.WantTx{TxKey: key[:]}})
+	require.False(t, pool.seenTracker.Has(key, peerID))
+	reactor.replies.Start()
+	defer reactor.replies.Stop()
+	require.Eventually(t, func() bool { return pool.seenTracker.Has(key, peerID) }, 2*time.Second, 10*time.Millisecond)
+	peer.AssertExpectations(t)
+}

@@ -26,6 +26,8 @@ import (
 	"github.com/cometbft/cometbft/libs/log"
 	mpmocks "github.com/cometbft/cometbft/mempool/mocks"
 	"github.com/cometbft/cometbft/p2p"
+	"github.com/cometbft/cometbft/p2p/conn"
+	"github.com/cometbft/cometbft/p2p/mocks"
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	"github.com/cometbft/cometbft/proxy"
 	sm "github.com/cometbft/cometbft/state"
@@ -1034,4 +1036,49 @@ func TestBlockSyncVerifiesVoteExtensionSignatures(t *testing.T) {
 
 	require.Less(t, receiver.reactor.store.Height(), tamperedHeight,
 		"block sync must not persist an extended commit with an invalid vote extension signature")
+}
+
+func TestBlocksyncSendQueueByteLimit(t *testing.T) {
+	channels := (&Reactor{}).GetChannels()
+	require.Len(t, channels, 1)
+	require.Equal(t, BlocksyncChannel, channels[0].ID)
+	require.Equal(t, 80*1024*1024, channels[0].SendQueueCapacityBytes)
+}
+
+func TestBlockRepliesResumeInOrder(t *testing.T) {
+	genDoc, privVals := randGenesisDoc(1, false, 30)
+	const window = maxReqLimit / 2
+	pair := newReactor(t, log.NewNopLogger(), genDoc, privVals, window)
+	defer func() { require.NoError(t, pair.app.Stop()) }()
+	r := pair.reactor.Reactor
+	r.blockSync = false
+
+	peer := &mocks.Peer{}
+	peer.On("ID").Return(p2p.ID("requester"))
+	peer.On("IsRunning").Return(true)
+	peer.On("NodeInfo").Return(p2p.DefaultNodeInfo{Channels: []byte{BlocksyncChannel}})
+	peer.On("Status").Return(conn.ConnectionStatus{Channels: []conn.ChannelStatus{
+		{ID: BlocksyncChannel, SendQueueCapacity: 1000, SendQueueCapacityBytes: blockSendQueueBytes},
+	}})
+	peer.On("TrySend", mock.Anything).Return(false).Once()
+	sent := make(chan int64, window)
+	peer.On("TrySend", mock.Anything).Run(func(args mock.Arguments) {
+		response := args.Get(0).(p2p.Envelope).Message.(*bcproto.BlockResponse)
+		sent <- response.Block.Header.Height
+	}).Return(true)
+
+	for height := int64(1); height <= window; height++ {
+		r.Receive(p2p.Envelope{Src: peer, ChannelID: BlocksyncChannel, Message: &bcproto.BlockRequest{Height: height}})
+	}
+	peer.AssertNumberOfCalls(t, "TrySend", 1)
+	require.NoError(t, r.Start())
+	defer func() { require.NoError(t, r.Stop()) }()
+	for height := int64(1); height <= window; height++ {
+		select {
+		case got := <-sent:
+			require.Equal(t, height, got)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("missing block %d", height)
+		}
+	}
 }
