@@ -28,6 +28,7 @@ import (
 	sm "github.com/cometbft/cometbft/state"
 	smmocks "github.com/cometbft/cometbft/state/mocks"
 	"github.com/cometbft/cometbft/types"
+	cmttime "github.com/cometbft/cometbft/types/time"
 )
 
 /*
@@ -187,6 +188,48 @@ func TestStateEnterProposeYesPrivValidator(t *testing.T) {
 
 	// if we're a validator, enterPropose should not timeout
 	ensureNoNewTimeout(timeoutCh, cs.config.TimeoutPropose.Nanoseconds())
+}
+
+// TestNilVoteTime checks that a nil vote follows the time of the block only
+// while a block with that time can be valid. A vote for a block always does.
+func TestNilVoteTime(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ahead    time.Duration
+		locked   bool
+		nilAfter bool // the nil vote time is after the block time
+	}{
+		{name: "proposal block", ahead: 10 * time.Second, nilAfter: true},
+		{name: "locked block", ahead: 10 * time.Second, locked: true, nilAfter: true},
+		{name: "proposal block just inside the limit", ahead: sm.MaxBlockTimeTolerance - 1, nilAfter: true},
+		{name: "proposal block too far ahead", ahead: time.Hour},
+		{name: "locked block too far ahead", ahead: time.Hour, locked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs, _ := randState(1)
+			block, _, err := cs.createProposalBlock(context.Background())
+			require.NoError(t, err)
+			blockTime := cmttime.Now().Add(tc.ahead)
+			block.Time = blockTime
+			parts, err := block.MakePartSet(types.BlockPartSizeBytes)
+			require.NoError(t, err)
+			blockID := types.BlockID{Hash: block.Hash(), PartSetHeader: parts.Header()}
+			cs.rs.ProposalBlock = block
+			if tc.locked {
+				cs.rs.LockedBlock = block
+			}
+
+			for _, voteType := range []cmtproto.SignedMsgType{cmtproto.PrevoteType, cmtproto.PrecommitType} {
+				vote, err := cs.signVote(voteType, nil, types.PartSetHeader{}, nil)
+				require.NoError(t, err)
+				require.Equal(t, tc.nilAfter, vote.Timestamp.After(blockTime), "nil %v at %v", voteType, vote.Timestamp)
+
+				vote, err = cs.signVote(voteType, blockID.Hash, blockID.PartSetHeader, block)
+				require.NoError(t, err)
+				require.True(t, vote.Timestamp.After(blockTime), "block %v", voteType)
+			}
+		})
+	}
 }
 
 func TestStateBadProposal(t *testing.T) {
