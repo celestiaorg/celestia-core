@@ -208,3 +208,25 @@ func TestMConnectionStatusReportsSendQueueBytes(t *testing.T) {
 	require.Equal(t, int64(500), status.SendQueueBytes)
 	require.Equal(t, 2, status.SendQueueSize)
 }
+
+func TestCanSendMatchesTrySend(t *testing.T) {
+	channel := newByteLimitedChannel(t, 2, 1000)
+	require.True(t, channel.canSend(5000), "an empty queue takes a message over the byte limit")
+
+	require.True(t, channel.trySendBytes(make([]byte, 400), false))
+	require.True(t, channel.canSend(600))
+	require.False(t, channel.canSend(601))
+
+	require.True(t, channel.trySendBytes(make([]byte, 400), false))
+	require.False(t, channel.canSend(0), "the queue holds its two messages")
+
+	sendNextMessage(t, channel)
+	require.True(t, channel.canSend(600))
+	require.False(t, channel.canSend(601))
+
+	unlimited := newByteLimitedChannel(t, 1, 0)
+	require.True(t, unlimited.trySendBytes(make([]byte, 400), false))
+	require.False(t, unlimited.canSend(0), "only the message count limits a channel without a byte limit")
+	sendNextMessage(t, unlimited)
+	require.True(t, unlimited.canSend(1<<30))
+}

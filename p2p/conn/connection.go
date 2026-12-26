@@ -445,9 +445,9 @@ func (c *MConnection) TrySend(chID byte, msgBytes []byte) bool {
 	return ok
 }
 
-// CanSend returns true if you can send more data onto the chID, false
-// otherwise. Use only as a heuristic.
-func (c *MConnection) CanSend(chID byte) bool {
+// CanSend reports whether TrySend of a message of size bytes on chID would
+// find room now. Another sender can take the room before the TrySend.
+func (c *MConnection) CanSend(chID byte, size int) bool {
 	if !c.IsRunning() {
 		return false
 	}
@@ -457,7 +457,7 @@ func (c *MConnection) CanSend(chID byte) bool {
 		c.Logger.Error(fmt.Sprintf("Unknown channel %X", chID))
 		return false
 	}
-	return channel.canSend()
+	return channel.canSend(size)
 }
 
 // sendRoutine polls for packets to send from channels.
@@ -1019,10 +1019,15 @@ func (ch *Channel) loadSendQueueSize() (size int) {
 	return int(atomic.LoadInt32(&ch.sendQueueSize))
 }
 
+// canSend applies trySendBytes' checks without reserving anything.
 // Goroutine-safe
-// Use only as a heuristic.
-func (ch *Channel) canSend() bool {
-	return ch.loadSendQueueSize() < defaultSendQueueCapacity
+func (ch *Channel) canSend(size int) bool {
+	if len(ch.sendQueue) == cap(ch.sendQueue) {
+		return false
+	}
+	limit := int64(ch.desc.SendQueueCapacityBytes)
+	queuedBytes := atomic.LoadInt64(&ch.sendQueueBytes)
+	return limit == 0 || queuedBytes == 0 || queuedBytes+int64(size) <= limit
 }
 
 // Returns true if any PacketMsgs are pending to be sent.
