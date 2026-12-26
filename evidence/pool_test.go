@@ -1,7 +1,9 @@
 package evidence_test
 
 import (
+	"bytes"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -565,4 +567,138 @@ func createState(height int64, valSet *types.ValidatorSet) sm.State {
 		Validators:      valSet,
 		ConsensusParams: *types.DefaultConsensusParams(),
 	}
+}
+
+// lightAttackPool returns a pool that can verify lunatic evidence, the evidence,
+// and a variant of it for the same conflicting header whose commit lacks the
+// signature of one of the byzantine validators.
+func lightAttackPool(t *testing.T) (pool *evidence.Pool, state sm.State, full, partial *types.LightClientAttackEvidence) {
+	var (
+		height       int64 = 100
+		commonHeight int64 = 90
+	)
+	full, trusted, common := makeLunaticEvidence(t, height, commonHeight,
+		10, 5, 5, defaultEvidenceTime, defaultEvidenceTime.Add(1*time.Hour))
+
+	state = sm.State{
+		LastBlockTime:   defaultEvidenceTime.Add(2 * time.Hour),
+		LastBlockHeight: 110,
+		ConsensusParams: *types.DefaultConsensusParams(),
+	}
+	stateStore := &smmocks.Store{}
+	stateStore.On("LoadValidators", height).Return(trusted.ValidatorSet, nil)
+	stateStore.On("LoadValidators", commonHeight).Return(common.ValidatorSet, nil)
+	stateStore.On("Load").Return(state, nil)
+	blockStore := &mocks.BlockStore{}
+	blockStore.On("LoadBlockMeta", height).Return(&types.BlockMeta{Header: *trusted.Header})
+	blockStore.On("LoadBlockMeta", commonHeight).Return(&types.BlockMeta{Header: *common.Header})
+	blockStore.On("LoadBlockCommit", height).Return(trusted.Commit)
+	blockStore.On("LoadBlockCommit", commonHeight).Return(common.Commit)
+
+	pool, err := evidence.NewPool(dbm.NewMemDB(), stateStore, blockStore)
+	require.NoError(t, err)
+
+	missing := full.ByzantineValidators[0]
+	commit := *full.ConflictingBlock.Commit
+	commit.Signatures = append([]types.CommitSig(nil), commit.Signatures...)
+	for i, sig := range commit.Signatures {
+		if bytes.Equal(sig.ValidatorAddress, missing.Address) {
+			commit.Signatures[i] = types.NewCommitSigAbsent()
+		}
+	}
+	partial = &types.LightClientAttackEvidence{
+		ConflictingBlock: &types.LightBlock{
+			SignedHeader: &types.SignedHeader{Header: full.ConflictingBlock.Header, Commit: &commit},
+			ValidatorSet: full.ConflictingBlock.ValidatorSet,
+		},
+		CommonHeight:        full.CommonHeight,
+		ByzantineValidators: full.ByzantineValidators[1:],
+		TotalVotingPower:    full.TotalVotingPower,
+		Timestamp:           full.Timestamp,
+	}
+	require.Equal(t, full.Hash(), partial.Hash())
+	return pool, state, full, partial
+}
+
+// requireOnlyLightAttack checks that the pool proposes and gossips one piece of
+// evidence, which names the same validators as want.
+func requireOnlyLightAttack(t *testing.T, pool *evidence.Pool, want *types.LightClientAttackEvidence) {
+	t.Helper()
+	pending, _ := pool.PendingEvidence(-1)
+	require.Len(t, pending, 1)
+	require.Len(t, pending[0].ABCI(), len(want.ByzantineValidators))
+	require.EqualValues(t, 1, pool.Size())
+
+	front := pool.EvidenceFront()
+	require.NotNil(t, front)
+	require.Len(t, front.Value.(types.Evidence).ABCI(), len(want.ByzantineValidators))
+	require.Nil(t, front.Next())
+}
+
+func TestPendingLightClientAttackKeepsMostValidators(t *testing.T) {
+	t.Run("fuller evidence replaces pending evidence", func(t *testing.T) {
+		pool, state, full, partial := lightAttackPool(t)
+		require.NoError(t, pool.AddEvidence(partial))
+		requireOnlyLightAttack(t, pool, partial)
+		require.NoError(t, pool.AddEvidence(full))
+		requireOnlyLightAttack(t, pool, full)
+
+		// Committing either variant clears the pending one.
+		state.LastBlockHeight++
+		state.LastBlockTime = state.LastBlockTime.Add(time.Minute)
+		pool.Update(state, types.EvidenceList{partial})
+		require.Zero(t, pool.Size())
+		require.Nil(t, pool.EvidenceFront())
+		require.NoError(t, pool.AddEvidence(full))
+		require.Zero(t, pool.Size())
+		require.Error(t, pool.CheckEvidence(types.EvidenceList{full}))
+	})
+
+	t.Run("narrower evidence does not replace pending evidence", func(t *testing.T) {
+		pool, _, full, partial := lightAttackPool(t)
+		require.NoError(t, pool.AddEvidence(full))
+		require.NoError(t, pool.AddEvidence(partial))
+		requireOnlyLightAttack(t, pool, full)
+	})
+
+	t.Run("a proposed narrower variant stays valid and changes nothing", func(t *testing.T) {
+		pool, _, full, partial := lightAttackPool(t)
+		require.NoError(t, pool.AddEvidence(full))
+		require.NoError(t, pool.CheckEvidence(types.EvidenceList{partial}))
+		requireOnlyLightAttack(t, pool, full)
+	})
+
+	t.Run("a proposed fuller variant is kept", func(t *testing.T) {
+		pool, _, full, partial := lightAttackPool(t)
+		require.NoError(t, pool.AddEvidence(partial))
+		require.NoError(t, pool.CheckEvidence(types.EvidenceList{full}))
+		requireOnlyLightAttack(t, pool, full)
+	})
+
+	t.Run("a longer validator list must verify", func(t *testing.T) {
+		pool, _, full, partial := lightAttackPool(t)
+		require.NoError(t, pool.AddEvidence(partial))
+		invalid := *partial
+		invalid.ByzantineValidators = full.ByzantineValidators
+		require.Error(t, pool.AddEvidence(&invalid))
+		requireOnlyLightAttack(t, pool, partial)
+	})
+
+	t.Run("concurrent additions", func(t *testing.T) {
+		pool, _, full, partial := lightAttackPool(t)
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			ev := partial
+			if i%2 == 0 {
+				ev = full
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				assert.NoError(t, pool.AddEvidence(ev))
+			}()
+		}
+		wg.Wait()
+		requireOnlyLightAttack(t, pool, full)
+	})
 }
