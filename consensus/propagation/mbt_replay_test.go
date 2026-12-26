@@ -744,7 +744,7 @@ func (d *mbtDriver) applyCached(pre, post *itfState, a itfAction) {
 	ps := d.peerState(pre.Cons.Peer)
 	var applied bool
 	d.call("SetConsensusState (apply cached)", func() {
-		if d.r.handleCachedCompactBlock(cb) {
+		if d.r.handleCachedCompactBlock(cb, ps.peer.ID()) {
 			d.r.grantPushToCachedSenders(d.r.getPeers(), cb)
 			ps.DeleteUnverifiedProposal(mbtHeight)
 			applied = true
