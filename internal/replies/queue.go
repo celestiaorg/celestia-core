@@ -10,8 +10,8 @@ import (
 )
 
 // Queue preserves request order per peer. Only the reactor's Receive loop
-// submits keys. A single worker retries one key per peer per round, so the
-// number of payloads being rebuilt concurrently is independent of peer count.
+// submits keys. A single worker retries one key at a time, so the number of
+// payloads being rebuilt concurrently is independent of peer count.
 type Queue[K comparable] struct {
 	channel  byte
 	limit    int
@@ -120,32 +120,58 @@ func (q *Queue[K]) Stop() {
 	q.pending = nil
 }
 
+// retry sends deferred replies until each peer's backlog or room runs out.
+// Peers take turns, so one peer's backlog does not delay the others.
 func (q *Queue[K]) retry() {
 	q.mu.Lock()
-	heads := make([]*request[K], 0, len(q.pending))
-	for _, requests := range q.pending {
-		heads = append(heads, requests[0])
+	peers := make([]p2p.ID, 0, len(q.pending))
+	for id := range q.pending {
+		peers = append(peers, id)
 	}
 	q.mu.Unlock()
 
-	for _, req := range heads {
-		select {
-		case <-q.quit:
-			return
-		default:
-		}
-		if req.peer.IsRunning() && time.Now().Before(req.expires) {
-			if !hasRoom(req.peer, q.channel, req.needed) {
-				continue
+	// New requests can extend a backlog during the round. Bound the turns so
+	// that a peer which drains as fast as it asks cannot prolong the round.
+	for turn := 0; turn < q.limit && len(peers) > 0; turn++ {
+		ready := peers[:0]
+		for _, id := range peers {
+			select {
+			case <-q.quit:
+				return
+			default:
 			}
-			req.needed = q.send(req.peer, req.key)
-			if req.needed > 0 {
-				continue
+			if q.retryHead(id) {
+				ready = append(ready, id)
 			}
 		}
-
-		q.pop(req)
+		peers = ready
 	}
+}
+
+// retryHead retries the peer's oldest request and reports whether to
+// continue with its next one.
+func (q *Queue[K]) retryHead(id p2p.ID) bool {
+	q.mu.Lock()
+	requests := q.pending[id]
+	if len(requests) == 0 {
+		q.mu.Unlock()
+		return false
+	}
+	req := requests[0]
+	q.mu.Unlock()
+
+	if req.peer.IsRunning() && time.Now().Before(req.expires) {
+		if !hasRoom(req.peer, q.channel, req.needed) {
+			return false
+		}
+		req.needed = q.send(req.peer, req.key)
+		if req.needed > 0 {
+			return false
+		}
+	}
+
+	q.pop(req)
+	return true
 }
 
 func (q *Queue[K]) pop(req *request[K]) {

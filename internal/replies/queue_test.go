@@ -64,6 +64,38 @@ func TestBoundedRepliesProgressIndependently(t *testing.T) {
 	require.Empty(t, queue.pending)
 }
 
+// A closed-loop requester refills the backlog as replies arrive, so sending
+// one reply per tick would cap its throughput until it stopped asking.
+func TestRetryDrainsBacklogWhileThereIsRoom(t *testing.T) {
+	a, b := newTestPeer(t), newTestPeer(t)
+	full := true
+	var sent []int
+	queue := New(1, 4, time.Minute, func(p p2p.Peer, key int) int {
+		if full {
+			return 1
+		}
+		sent = append(sent, key)
+		if p == p2p.Peer(b) && key == 12 {
+			b.ch.SendQueueSize = b.ch.SendQueueCapacity
+		}
+		return 0
+	})
+	for key := 1; key <= 4; key++ {
+		queue.Submit(a, key)
+		queue.Submit(b, key+10)
+	}
+	full = false
+	queue.retry()
+	require.ElementsMatch(t, []int{1, 11, 2, 12, 3, 4}, sent, "b fills up after two replies")
+	// Peers take turns, so a long backlog cannot delay another peer.
+	require.ElementsMatch(t, []int{1, 11}, sent[:2])
+	require.ElementsMatch(t, []int{2, 12}, sent[2:4])
+	b.ch.SendQueueSize = 0
+	queue.retry()
+	require.Equal(t, []int{13, 14}, sent[6:])
+	require.Empty(t, queue.pending)
+}
+
 func TestDeferredReplyCleanup(t *testing.T) {
 	peer := newTestPeer(t)
 	attempts := 0
