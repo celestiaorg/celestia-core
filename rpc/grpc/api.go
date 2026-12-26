@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	fmt "fmt"
+	"net"
 	"net/http"
 	"sync"
 	time "time"
@@ -33,10 +34,15 @@ func (bapi *broadcastAPI) Ping(context.Context, *RequestPing) (*ResponsePing, er
 }
 
 func (bapi *broadcastAPI) BroadcastTx(ctx context.Context, req *RequestBroadcastTx) (*ResponseBroadcastTx, error) {
-	// BroadcastTxCommit limits the subscriptions of each remote address.
+	// BroadcastTxCommit limits the subscriptions of each remote address. Without
+	// the port, all connections from one IP address share the limit.
 	rpcCtx := &rpctypes.Context{}
 	if client, ok := peer.FromContext(ctx); ok {
-		rpcCtx.HTTPReq = &http.Request{RemoteAddr: client.Addr.String()}
+		addr := client.Addr.String()
+		if host, _, err := net.SplitHostPort(addr); err == nil {
+			addr = host
+		}
+		rpcCtx.HTTPReq = &http.Request{RemoteAddr: addr}
 	}
 	res, err := bapi.env.BroadcastTxCommit(rpcCtx, req.Tx)
 	if err != nil {
