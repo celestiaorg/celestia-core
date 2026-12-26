@@ -1,7 +1,9 @@
 package statesync
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -17,12 +19,16 @@ import (
 	lightdb "github.com/cometbft/cometbft/light/store/db"
 	cmtstate "github.com/cometbft/cometbft/proto/tendermint/state"
 	rpchttp "github.com/cometbft/cometbft/rpc/client/http"
+	ctypes "github.com/cometbft/cometbft/rpc/core/types"
 	sm "github.com/cometbft/cometbft/state"
 	"github.com/cometbft/cometbft/types"
 	"github.com/cometbft/cometbft/version"
 )
 
 //go:generate ../scripts/mockery_generate.sh StateProvider
+
+// witnessParamsTimeout bounds the wait for the witnesses' consensus params.
+const witnessParamsTimeout = 10 * time.Second
 
 // StateProvider is a provider of trusted state data for bootstrapping a node. This refers
 // to the state.State object, not the state machine.
@@ -187,6 +193,10 @@ func (s *lightClientStateProvider) State(ctx context.Context, height uint64) (sm
 	if err != nil {
 		return sm.State{}, fmt.Errorf("unable to create RPC client: %w", err)
 	}
+	witnessClients, err := s.witnessRPCClients()
+	if err != nil {
+		return sm.State{}, err
+	}
 	rpcclient := lightrpc.NewClient(primaryRPC, s.lc)
 	result, err := rpcclient.ConsensusParams(ctx, &currentLightBlock.Height)
 	if err != nil {
@@ -200,10 +210,96 @@ func (s *lightClientStateProvider) State(ctx context.Context, height uint64) (sm
 		return sm.State{}, fmt.Errorf("consensus parameters height %d does not match requested height %d",
 			result.BlockHeight, currentLightBlock.Height)
 	}
+	// The header commits to the block params only, so the other params are
+	// trusted only if a witness confirms them.
+	if err := confirmConsensusParams(ctx, result, witnessClients); err != nil {
+		return sm.State{}, err
+	}
 	state.ConsensusParams = result.ConsensusParams
 	state.LastHeightConsensusParamsChanged = currentLightBlock.Height
 
 	return state, nil
+}
+
+// consensusParamsClient fetches consensus params from a server.
+type consensusParamsClient interface {
+	ConsensusParams(ctx context.Context, height *int64) (*ctypes.ResultConsensusParams, error)
+}
+
+// witnessRPCClients returns an RPC client for each current light client witness.
+func (s *lightClientStateProvider) witnessRPCClients() ([]consensusParamsClient, error) {
+	witnesses := s.lc.Witnesses()
+	clients := make([]consensusParamsClient, 0, len(witnesses))
+	for _, witness := range witnesses {
+		url, ok := s.providers[witness]
+		if !ok || url == "" {
+			return nil, fmt.Errorf("could not find address for witness light client provider %v", witness)
+		}
+		client, err := rpcClient(url)
+		if err != nil {
+			return nil, fmt.Errorf("unable to create RPC client: %w", err)
+		}
+		clients = append(clients, client)
+	}
+	return clients, nil
+}
+
+// confirmConsensusParams checks the primary's consensus params against the ones
+// each witness reports for the same height. At least one witness must answer,
+// and every answer must equal the primary's. Like the light client, this
+// assumes that one of the servers is honest.
+func confirmConsensusParams(ctx context.Context, primary *ctypes.ResultConsensusParams, witnesses []consensusParamsClient) error {
+	want, err := marshalConsensusParams(primary.ConsensusParams)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, witnessParamsTimeout)
+	defer cancel()
+
+	type answer struct {
+		result *ctypes.ResultConsensusParams
+		err    error
+	}
+	answers := make(chan answer, len(witnesses))
+	for _, witness := range witnesses {
+		go func() {
+			height := primary.BlockHeight
+			result, err := witness.ConsensusParams(ctx, &height)
+			answers <- answer{result, err}
+		}()
+	}
+
+	confirmed := false
+	var errs []error
+	for range witnesses {
+		a := <-answers
+		if a.err != nil {
+			errs = append(errs, a.err)
+			continue
+		}
+		if a.result.BlockHeight != primary.BlockHeight {
+			errs = append(errs, fmt.Errorf("witness answered with consensus parameters for height %d", a.result.BlockHeight))
+			continue
+		}
+		got, err := marshalConsensusParams(a.result.ConsensusParams)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(want, got) {
+			return fmt.Errorf("the RPC servers disagree on the consensus parameters for height %d: primary %v, witness %v",
+				primary.BlockHeight, primary.ConsensusParams, a.result.ConsensusParams)
+		}
+		confirmed = true
+	}
+	if !confirmed {
+		return fmt.Errorf("no witness confirmed the consensus parameters for height %d: %w", primary.BlockHeight, errors.Join(errs...))
+	}
+	return nil
+}
+
+func marshalConsensusParams(params types.ConsensusParams) ([]byte, error) {
+	pb := params.ToProto()
+	return pb.Marshal()
 }
 
 // rpcClient sets up a new RPC client
