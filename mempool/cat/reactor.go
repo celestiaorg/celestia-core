@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync/atomic"
 	"time"
 
@@ -429,6 +430,10 @@ func (memR *Reactor) Receive(e p2p.Envelope) {
 		// actually need to hold the entry for gap-fill. This keeps the
 		// per-signer queue scoped to txs we cannot yet request.
 		memR.mempool.PeerHasTx(peerID, txKey)
+		if memR.mempool.seenTracker.WasRejectedFrom(txKey, peerID) {
+			memR.Logger.Debug("ignoring SeenTx from a peer whose delivery was rejected", "txKey", txKey, "peerID", peerID)
+			return
+		}
 		// Keep the queued signer/sequence attributed only to peers whose
 		// latest announcement matches it, including while a request is in
 		// flight, so a retry to this peer is judged by what it announced.
@@ -648,6 +653,7 @@ func (memR *Reactor) requestTx(txKey types.TxKey, peer p2p.Peer) bool {
 		memR.findNewPeerToRequestTx(txKey)
 		return false
 	}
+	memR.mempool.seenTracker.MarkRequested(txKey)
 	memR.mempool.metrics.RequestedTxs.Add(1)
 	schema.WriteMempoolPeerState(memR.traceClient, string(peer.ID()), schema.WantTx, txKey[:], schema.Upload)
 	return true
@@ -657,7 +663,8 @@ func (memR *Reactor) requestTx(txKey types.TxKey, peer p2p.Peer) bool {
 // the result and updates the tx's queued claims. A tx the application rejects
 // may only be early: if a claim that puts it ahead of its signer's expected
 // sequence stays queued, the rejection is not cached, so the tx is requested
-// again when its gap closes.
+// again when its gap closes. Different bytes can share a key, so a rejection
+// also asks another peer that has the tx.
 func (memR *Reactor) tryAddNewTx(cachedTx *types.CachedTx, key types.TxKey, txInfo mempool.TxInfo, peerID string) (*abci.ResponseCheckTx, error) {
 	// Find the claims this CheckTx tests before running it, so a sequence
 	// that advances in between cannot make an untested claim look tested.
@@ -689,6 +696,10 @@ func (memR *Reactor) tryAddNewTx(cachedTx *types.CachedTx, key types.TxKey, txIn
 		if len(memR.mempool.seenTracker.PendingClaims(key)) == 0 {
 			memR.mempool.rejectedTxCache.Push(key, rsp.Code, rsp.Log)
 		}
+		memR.requestAfterRejection(key, txInfo.SenderID)
+	case !errors.Is(err, ErrTxInMempool) && !errors.Is(err, errMempoolFull):
+		memR.mempool.seenTracker.ClearPendingClaimFrom(key, txInfo.SenderID)
+		memR.requestAfterRejection(key, txInfo.SenderID)
 	}
 	if err != nil {
 		signer, sequence := "", uint64(0)
@@ -979,9 +990,31 @@ func (memR *Reactor) querySequenceFromApplication(signer []byte) (uint64, bool) 
 	return resp.Sequence, true
 }
 
-// findNewPeerToSendTx finds a new peer that has already seen the transaction to
+// requestAfterRejection requests a tx from another peer after sender's delivery
+// of it was rejected. Peers whose claim puts the tx ahead of its signer's
+// expected sequence are left for when the gap closes.
+func (memR *Reactor) requestAfterRejection(txKey types.TxKey, sender uint16) {
+	if !memR.mempool.seenTracker.MarkRejectedFrom(txKey, sender) {
+		return
+	}
+	ahead := make(map[uint16]struct{})
+	for _, claim := range memR.mempool.seenTracker.PendingClaims(txKey) {
+		if seq, ok := memR.querySequenceFromApplication(claim.signer); ok && claim.sequence > seq {
+			maps.Copy(ahead, claim.announcers)
+		}
+	}
+	memR.requestFromNewPeer(txKey, ahead)
+}
+
+// findNewPeerToRequestTx finds a new peer that has already seen the transaction to
 // request a transaction from.
 func (memR *Reactor) findNewPeerToRequestTx(txKey types.TxKey) {
+	memR.requestFromNewPeer(txKey, nil)
+}
+
+// requestFromNewPeer requests a tx from a peer that is known to have it and is
+// not in skip.
+func (memR *Reactor) requestFromNewPeer(txKey types.TxKey, skip map[uint16]struct{}) {
 	// ensure that we are connected to peers
 	if memR.ids.Len() == 0 {
 		return
@@ -991,9 +1024,10 @@ func (memR *Reactor) findNewPeerToRequestTx(txKey types.TxKey) {
 		return
 	}
 
-	// Ask peers that announced a claim first, so the delivery is judged by
-	// metadata its sender announced.
 	for _, peerID := range memR.mempool.seenTracker.RequestCandidates(txKey) {
+		if _, skipped := skip[peerID]; skipped {
+			continue
+		}
 		peer := memR.ids.GetPeer(peerID)
 		if peer == nil {
 			continue
