@@ -221,24 +221,31 @@ func TestLightClientStateProviderConfirmsConsensusParams(t *testing.T) {
 		name      string
 		primary   *types.ConsensusParams
 		witnesses []*types.ConsensusParams
-		wantErr   string
+		// witnessAhead is added to the height that the first witness answers for.
+		witnessAhead int64
+		wantErr      string
 	}{
-		{"all agree", params, []*types.ConsensusParams{params, params}, ""},
-		{"one witness is down", params, []*types.ConsensusParams{nil, params}, ""},
-		{"all witnesses are down", params, []*types.ConsensusParams{nil, nil}, "no witness confirmed"},
-		{"primary differs in vote extensions", &voteExtensions, []*types.ConsensusParams{params, params}, "disagree"},
-		{"primary differs in evidence params", &evidence, []*types.ConsensusParams{nil, params}, "disagree"},
-		{"one witness agrees with a differing primary", &voteExtensions, []*types.ConsensusParams{&voteExtensions, params}, "disagree"},
+		{"all agree", params, []*types.ConsensusParams{params, params}, 0, ""},
+		{"one witness is down", params, []*types.ConsensusParams{nil, params}, 0, ""},
+		{"all witnesses are down", params, []*types.ConsensusParams{nil, nil}, 0, "no witness confirmed"},
+		{"one witness answers for another height", params, []*types.ConsensusParams{params, params}, 1, "instead of"},
+		{"primary differs in vote extensions", &voteExtensions, []*types.ConsensusParams{params, params}, 0, "disagree"},
+		{"primary differs in evidence params", &evidence, []*types.ConsensusParams{nil, params}, 0, "disagree"},
+		{"one witness agrees with a differing primary", &voteExtensions, []*types.ConsensusParams{&voteExtensions, params}, 0, "disagree"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			primary := mockp.New(chainID, headers, valSets)
 			urls := map[provider.Provider]string{primary: consensusParamsServer(t, height+1, tc.primary)}
 			var witnesses []provider.Provider
-			for _, p := range tc.witnesses {
+			for i, p := range tc.witnesses {
+				answered := int64(height + 1)
+				if i == 0 {
+					answered += tc.witnessAhead
+				}
 				witness := mockp.New(chainID, headers, valSets)
 				witnesses = append(witnesses, witness)
-				urls[witness] = consensusParamsServer(t, height+1, p)
+				urls[witness] = consensusParamsServer(t, answered, p)
 			}
 			sp := newTestStateProvider(t, chainID, headers[numBlocks], primary, witnesses...)
 			sp.providers = urls

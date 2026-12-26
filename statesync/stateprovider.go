@@ -246,8 +246,7 @@ func (s *lightClientStateProvider) witnessRPCClients() ([]consensusParamsClient,
 
 // confirmConsensusParams checks the primary's consensus params against the ones
 // each witness reports for the same height. At least one witness must answer,
-// and every answer must equal the primary's. Like the light client, this
-// assumes that one of the servers is honest.
+// and every answer must equal the primary's.
 func confirmConsensusParams(ctx context.Context, primary *ctypes.ResultConsensusParams, witnesses []consensusParamsClient) error {
 	want, err := marshalConsensusParams(primary.ConsensusParams)
 	if err != nil {
@@ -278,8 +277,8 @@ func confirmConsensusParams(ctx context.Context, primary *ctypes.ResultConsensus
 			continue
 		}
 		if a.result.BlockHeight != primary.BlockHeight {
-			errs = append(errs, fmt.Errorf("witness answered with consensus parameters for height %d", a.result.BlockHeight))
-			continue
+			return fmt.Errorf("witness answered with consensus parameters for height %d instead of %d",
+				a.result.BlockHeight, primary.BlockHeight)
 		}
 		got, err := marshalConsensusParams(a.result.ConsensusParams)
 		if err != nil {
