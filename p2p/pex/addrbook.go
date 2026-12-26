@@ -322,6 +322,8 @@ func (a *addrBook) ReinstateBadPeers() {
 			continue
 		}
 
+		// A peer that was in an old bucket has to prove itself again.
+		ka.BucketType = bucketTypeNew
 		if err := a.addToNewBucket(ka, bucket); err != nil {
 			a.Logger.Error("Error adding peer to new bucket", "err", err)
 		}
