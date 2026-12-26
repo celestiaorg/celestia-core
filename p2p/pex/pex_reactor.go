@@ -14,6 +14,14 @@ import (
 	tmp2p "github.com/cometbft/cometbft/proto/tendermint/p2p"
 )
 
+// recvMemoryLimit bounds the decoded bytes of received messages this reactor
+// holds. See PROTOCO-3314 for how the values were chosen.
+var recvMemoryLimit = p2p.RecvMemoryLimit{
+	PerPeer: 2 << 20,
+	Total:   16 << 20,
+	Factor:  32,
+}
+
 type Peer = p2p.Peer
 
 const (
@@ -143,7 +151,7 @@ func NewReactor(b AddrBook, config *ReactorConfig) *Reactor {
 		lastReceivedRequests: cmap.NewCMap(),
 		crawlPeerInfos:       make(map[p2p.ID]crawlPeerInfo),
 	}
-	r.BaseReactor = *p2p.NewBaseReactor("PEX", r, p2p.WithIncomingQueueSize(ReactorIncomingMessageQueueSize))
+	r.BaseReactor = *p2p.NewBaseReactor("PEX", r, p2p.WithIncomingQueueSize(ReactorIncomingMessageQueueSize), p2p.WithRecvMemoryLimit(recvMemoryLimit))
 	return r
 }
 
