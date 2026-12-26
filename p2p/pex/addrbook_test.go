@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -359,6 +360,71 @@ func TestAddrBookHasAddress(t *testing.T) {
 	book.RemoveAddress(addr)
 
 	assert.False(t, book.HasAddress(addr))
+}
+
+// TestAddrBookOwnerCorrectsItsAddress checks that the address stored for an ID
+// is replaced by the one its owner reports, and only by that one.
+func TestAddrBookOwnerCorrectsItsAddress(t *testing.T) {
+	for _, state := range []string{"new", "old", "banned", "banned old"} {
+		t.Run(state, func(t *testing.T) {
+			fname := createTempFileName("addrbook_test")
+			defer deleteTempFile(fname)
+			book := NewAddrBook(fname, true).(*addrBook)
+			book.SetLogger(log.TestingLogger())
+
+			other, reported := randIPv4Address(t), randIPv4Address(t)
+			own, relayed, socket := randIPv4Address(t), randIPv4Address(t), randIPv4Address(t)
+			for _, addr := range []*p2p.NetAddress{own, relayed, socket} {
+				addr.ID = reported.ID
+			}
+			require.NoError(t, book.AddAddress(reported, other))
+
+			banned := strings.HasPrefix(state, "banned")
+			if strings.HasSuffix(state, "old") {
+				book.MarkGood(reported.ID)
+				require.True(t, book.IsGood(reported))
+			}
+			if banned {
+				book.MarkBad(reported, 0)
+				require.True(t, book.IsBanned(reported))
+			}
+
+			_ = book.AddAddress(relayed, other)
+			err := book.AddAddress(own, socket)
+			if banned {
+				require.IsType(t, ErrAddressBanned{}, err, "the ban is kept")
+				require.Zero(t, book.Size())
+				book.ReinstateBadPeers()
+			} else {
+				require.NoError(t, err)
+			}
+			_ = book.AddAddress(relayed, other)
+
+			require.Equal(t, 1, book.Size())
+			require.Equal(t, []*p2p.NetAddress{own}, book.GetSelection())
+
+			book.MarkGood(own.ID)
+			require.True(t, book.IsGood(own))
+			require.Equal(t, 1, book.Size())
+			require.Equal(t, []*p2p.NetAddress{own}, book.GetSelectionWithBias(0))
+		})
+	}
+}
+
+// TestAddrBookUnusableOwnAddressKeepsEntry checks that an address the book
+// does not accept does not replace the stored one.
+func TestAddrBookUnusableOwnAddressKeepsEntry(t *testing.T) {
+	fname := createTempFileName("addrbook_test")
+	defer deleteTempFile(fname)
+	book := NewAddrBook(fname, true)
+	book.SetLogger(log.TestingLogger())
+
+	stored := randIPv4Address(t)
+	require.NoError(t, book.AddAddress(stored, randIPv4Address(t)))
+	private := p2p.NewNetAddressIPPort(net.IPv4(192, 168, 1, 1), 26656)
+	private.ID = stored.ID
+	require.IsType(t, ErrAddrBookNonRoutable{}, book.AddAddress(private, private))
+	require.Equal(t, []*p2p.NetAddress{stored}, book.GetSelection())
 }
 
 func testCreatePrivateAddrs(t *testing.T, numAddrs int) ([]*p2p.NetAddress, []string) {
