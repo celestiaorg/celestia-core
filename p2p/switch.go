@@ -386,6 +386,7 @@ func (sw *Switch) StopPeerForError(peer Peer, reason interface{}, reactorName st
 		addr, err := sw.getPeerAddress(peer)
 		if err != nil {
 			sw.Logger.Error("Failed to get address for peer with changed IP", "peer", peer, "err", err)
+			return
 		}
 		go sw.reconnectToPeer(addr)
 	}
@@ -465,7 +466,11 @@ func (sw *Switch) stopAndRemovePeer(peer Peer, reason interface{}) {
 		reason = "stopping"
 	}
 	schema.WritePeerUpdate(sw.traceClient, string(peer.ID()), schema.PeerDisconnect, fmt.Sprintf("%v", reason))
-	sw.removePeerFromAllReactors(peer, reason)
+	// Reactors track peers by ID, so a second connection to a peer in the set
+	// must not remove the state of the first one.
+	if current := sw.peers.Get(peer.ID()); current == nil || current == peer {
+		sw.removePeerFromAllReactors(peer, reason)
+	}
 
 	// Removing a peer should go last to avoid a situation where a peer
 	// reconnect to our node and the switch calls InitPeer before

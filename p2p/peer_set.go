@@ -101,15 +101,15 @@ func (ps *PeerSet) Get(peerKey ID) Peer {
 	return nil
 }
 
-// Remove discards peer by its Key, if the peer was previously memoized.
-// Returns true if the peer was removed, and false if it was not found.
-// in the set.
+// Remove discards peer, if the peer was previously memoized. Returns true if
+// the peer was removed, and false if it was not found in the set. Another
+// connection with the same ID is a different peer and stays in the set.
 func (ps *PeerSet) Remove(peer Peer) bool {
 	ps.mtx.Lock()
 	defer ps.mtx.Unlock()
 
 	item := ps.lookup[peer.ID()]
-	if item == nil {
+	if item == nil || item.peer != peer {
 		// Removing the peer has failed so we set a flag to mark that a removal was attempted.
 		// This can happen when the peer add routine from the switch is running in
 		// parallel to the receive routine of MConn.

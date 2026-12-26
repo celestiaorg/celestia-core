@@ -8,6 +8,8 @@ import (
 
 	"github.com/cometbft/cometbft/crypto/merkle"
 	tmbytes "github.com/cometbft/cometbft/libs/bytes"
+	"github.com/cometbft/cometbft/proto/tendermint/crypto"
+	tmproto "github.com/cometbft/cometbft/proto/tendermint/types"
 )
 
 func TestRowProofValidate(t *testing.T) {
@@ -169,4 +171,22 @@ func nonPowerOfTwoTotal() RowProof {
 	rp := validRowProof()
 	rp.Proofs[0].Total = 100
 	return rp
+}
+
+// TestRowProofFromProtoLengths checks that a proto with different numbers of
+// row roots and proofs, or with an unset proof, decodes to an invalid proof.
+func TestRowProofFromProtoLengths(t *testing.T) {
+	rowRoot := make([]byte, 90)
+	for name, pb := range map[string]*tmproto.RowProof{
+		"more proofs":    {RowRoots: [][]byte{rowRoot}, Proofs: []*crypto.Proof{{}, {}}},
+		"more row roots": {RowRoots: [][]byte{rowRoot, rowRoot}, Proofs: []*crypto.Proof{{}}, EndRow: 1},
+		"unset proof":    {RowRoots: [][]byte{rowRoot}, Proofs: []*crypto.Proof{nil}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rp := RowProofFromProto(pb)
+			assert.Len(t, rp.RowRoots, len(pb.RowRoots))
+			assert.Len(t, rp.Proofs, len(pb.Proofs))
+			assert.Error(t, rp.Validate(root))
+		})
+	}
 }

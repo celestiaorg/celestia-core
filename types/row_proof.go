@@ -93,8 +93,14 @@ func RowProofFromProto(p *tmproto.RowProof) RowProof {
 	}
 	rowRoots := make([]tmbytes.HexBytes, len(p.RowRoots))
 	rowProofs := make([]*merkle.Proof, len(p.Proofs))
-	for i := range p.Proofs {
+	for i := range p.RowRoots {
 		rowRoots[i] = p.RowRoots[i]
+	}
+	for i := range p.Proofs {
+		// Validate rejects an unset proof
+		if p.Proofs[i] == nil {
+			continue
+		}
 		rowProofs[i] = &merkle.Proof{
 			Total:    p.Proofs[i].Total,
 			Index:    p.Proofs[i].Index,
