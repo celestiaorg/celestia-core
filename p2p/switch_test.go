@@ -24,6 +24,8 @@ import (
 	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/libs/service"
 	cmtsync "github.com/cometbft/cometbft/libs/sync"
+	"github.com/cometbft/cometbft/libs/trace"
+	"github.com/cometbft/cometbft/libs/trace/schema"
 	"github.com/cometbft/cometbft/p2p/conn"
 	p2pproto "github.com/cometbft/cometbft/proto/tendermint/p2p"
 )
@@ -1196,6 +1198,17 @@ func TestReactorSpecificPeerRemoval(t *testing.T) {
 	require.False(t, peer.IsRunning())
 }
 
+// disconnectTracer counts the traced peer disconnects.
+type disconnectTracer struct{ disconnects int }
+
+func (*disconnectTracer) IsCollecting(string) bool { return true }
+func (*disconnectTracer) Stop()                    {}
+func (tr *disconnectTracer) Write(e trace.Entry) {
+	if update, ok := e.(schema.PeerUpdate); ok && update.Action == string(schema.PeerDisconnect) {
+		tr.disconnects++
+	}
+}
+
 // removalReactor counts the calls of RemovePeer.
 type removalReactor struct {
 	BaseReactor
@@ -1213,14 +1226,16 @@ func startedMockPeer(t *testing.T, id ID) *mockPeer {
 }
 
 // TestSwitchStopOtherConnection checks that stopping a second connection to a
-// peer keeps the first one in the peer set and in the reactors.
+// peer keeps the first one in the peer set and in the reactors, and does not
+// trace a disconnect.
 func TestSwitchStopOtherConnection(t *testing.T) {
-	reactor := &removalReactor{}
+	reactor, tracer := &removalReactor{}, &disconnectTracer{}
 	reactor.BaseReactor = *NewBaseReactor("removalReactor", reactor)
 	sw := MakeSwitch(cfg, 1, func(_ int, sw *Switch) *Switch {
 		sw.AddReactor("removal", reactor)
 		return sw
-	})
+	}, WithTracer(tracer))
+	t.Cleanup(func() { _ = sw.transport.(*MultiplexTransport).Close() })
 	id := newMockPeer(nil).ID()
 	added, other := startedMockPeer(t, id), startedMockPeer(t, id)
 	require.NoError(t, sw.peers.Add(added))
@@ -1230,10 +1245,12 @@ func TestSwitchStopOtherConnection(t *testing.T) {
 	require.True(t, added.IsRunning())
 	require.Equal(t, Peer(added), sw.Peers().Get(id))
 	require.Zero(t, reactor.removed)
+	require.Zero(t, tracer.disconnects)
 
 	sw.stopAndRemovePeer(added, "test")
 	require.False(t, sw.Peers().Has(id))
 	require.Equal(t, 1, reactor.removed)
+	require.Equal(t, 1, tracer.disconnects)
 }
 
 // movedPeer is a peer whose IP changed and that has no valid listen address.
@@ -1246,6 +1263,7 @@ func (movedPeer) HasIPChanged() bool { return true }
 // a peer whose address is unknown.
 func TestSwitchStopPeerWithoutAddress(t *testing.T) {
 	sw := MakeSwitch(cfg, 1, func(_ int, sw *Switch) *Switch { return sw })
+	t.Cleanup(func() { _ = sw.transport.(*MultiplexTransport).Close() })
 	p := movedPeer{startedMockPeer(t, newMockPeer(nil).ID())}
 	require.NoError(t, sw.peers.Add(p))
 

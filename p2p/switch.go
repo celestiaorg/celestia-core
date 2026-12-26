@@ -465,10 +465,10 @@ func (sw *Switch) stopAndRemovePeer(peer Peer, reason interface{}) {
 	if reason == nil {
 		reason = "stopping"
 	}
-	schema.WritePeerUpdate(sw.traceClient, string(peer.ID()), schema.PeerDisconnect, fmt.Sprintf("%v", reason))
-	// Reactors track peers by ID, so a second connection to a peer in the set
-	// must not remove the state of the first one.
+	// Reactors and traces track peers by ID, so a second connection to a peer in
+	// the set must not remove the state of the first one.
 	if current := sw.peers.Get(peer.ID()); current == nil || current == peer {
+		schema.WritePeerUpdate(sw.traceClient, string(peer.ID()), schema.PeerDisconnect, fmt.Sprintf("%v", reason))
 		sw.removePeerFromAllReactors(peer, reason)
 	}
 

@@ -101,8 +101,7 @@ func (ps *PeerSet) Get(peerKey ID) Peer {
 	return nil
 }
 
-// Remove discards peer, if the peer was previously memoized. Returns true if
-// the peer was removed, and false if it was not found in the set. Another
+// Remove discards peer and returns true if it was found in the set. Another
 // connection with the same ID is a different peer and stays in the set.
 func (ps *PeerSet) Remove(peer Peer) bool {
 	ps.mtx.Lock()
