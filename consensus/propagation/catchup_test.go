@@ -1,7 +1,9 @@
 package propagation
 
 import (
+	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -75,29 +77,43 @@ func TestGapCatchup(t *testing.T) {
 // (a catch-up stub, as for a restored lock), r3 has nothing, and r1 re-seeds
 // from its replayed proposal. Both must fetch the whole block from r1.
 func TestReseedAfterRestart(t *testing.T) {
-	reactors, leakedSwitches := createTestReactors(3, defaultTestP2PConf(), false, "")
-	stopSwitchesOnCleanup(t, leakedSwitches)
-	r1, r2, r3 := reactors[0], reactors[1], reactors[2]
-	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
-	t.Cleanup(func() {
-		cleanup(t)
-	})
+	for _, handoff := range []bool{true, false} {
+		t.Run(fmt.Sprintf("handoff=%v", handoff), func(t *testing.T) {
+			reactors, leakedSwitches := createTestReactors(3, defaultTestP2PConf(), false, "")
+			stopSwitchesOnCleanup(t, leakedSwitches)
+			r1, r2, r3 := reactors[0], reactors[1], reactors[2]
+			if !handoff {
+				r3.ticker.Stop() // no scan at r3 hands off its idle tip
+			}
+			cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
+			t.Cleanup(func() {
+				cleanup(t)
+			})
 
-	prop, ps, _, metaData := createTestProposal(t, sm, pv, 1, 0, 2, 1000000)
-	psh := ps.Header()
-	r2.AddCommitment(prop.Height, prop.Round, &psh)
+			prop, ps, _, metaData := createTestProposal(t, sm, pv, 1, 0, 2, 1000000)
+			psh := ps.Header()
+			r2.AddCommitment(prop.Height, prop.Round, &psh)
 
-	require.NoError(t, r1.ProposeBlock(prop, ps, metaData))
+			require.NoError(t, r1.ProposeBlock(prop, ps, metaData))
 
-	// An immediate catch-up want can arrive before the proposer re-seeds.
-	// Its claim expires after twice the catch-up timeout and is asked again, up to three times.
-	for _, r := range []*Reactor{r2, r3} {
-		require.Eventually(t, func() bool {
-			_, parts, has := r.GetProposal(prop.Height, prop.Round)
-			return has && parts.IsComplete()
-		}, 3*2*catchupTimeout()+5*time.Second, 50*time.Millisecond)
-		_, parts, _ := r.GetProposal(prop.Height, prop.Round)
-		require.Equal(t, psh, parts.Header())
+			// An immediate catch-up want can arrive before the proposer re-seeds and r3 has
+			// nothing: claims at both expire after twice the timeout and are asked again,
+			// which can take up to three rounds before one reaches the re-seeded proposer.
+			complete := func(r *Reactor) bool {
+				_, parts, has := r.GetProposal(prop.Height, prop.Round)
+				return has && parts.IsComplete() && parts.Header().Equals(psh)
+			}
+			require.Eventually(t, func() bool { return complete(r2) }, 3*2*catchupTimeout()+5*time.Second, 50*time.Millisecond)
+
+			// r3's tip entry has no announcer left: r2 is a catch-up stub that relays no
+			// haves. Only the idle tip handoff asks for it before a commit.
+			if handoff {
+				require.Eventually(t, func() bool { return complete(r3) }, 5*time.Second, 50*time.Millisecond)
+				return
+			}
+			time.Sleep(2500 * time.Millisecond)
+			require.False(t, complete(r3), "without the handoff the tip is stranded")
+		})
 	}
 }
 
@@ -671,6 +687,85 @@ func TestRetryWantsWaitsForCatchupRequestExpiry(t *testing.T) {
 	require.Equal(t, 2, rp.sentWants(), "expired request is sent again")
 }
 
+// TestCatchupSkipsPeerBelowHeight asserts that a catch-up entry is not requested from a
+// peer whose consensus height is below it.
+func TestCatchupSkipsPeerBelowHeight(t *testing.T) {
+	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
+	stopSwitchesOnCleanup(t, switches)
+	r := reactors[0]
+	r.ticker.Stop()
+	behind := addRecordingPeer(t, r, 0)
+	r.getPeer(behind.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: 4})
+
+	r.AddCommitment(5, 0, &types.PartSetHeader{Total: 4, Hash: cmtrand.Bytes(32)})
+	time.Sleep(100 * time.Millisecond)
+	require.Zero(t, behind.sentWants())
+
+	atHeight := addRecordingPeer(t, r, 0)
+	r.getPeer(atHeight.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: 5})
+	r.retryWants()
+	require.Zero(t, behind.sentWants())
+	require.Equal(t, 1, atHeight.sentWants())
+}
+
+// TestCommitOnDownloadingEntryLeavesItToScan asserts that a commit for a tip entry still
+// being fetched marks it catch-up without requesting its parts again at once.
+func TestCommitOnDownloadingEntryLeavesItToScan(t *testing.T) {
+	reactors, prop, ps, _ := createTestCreatorsWithProposal(t, 2, 1, 2, 1000000)
+	r, other := reactors[0], reactors[1]
+	for _, rr := range reactors {
+		rr.ticker.Stop()
+	}
+	psh := ps.Header()
+	r.AddCommitment(prop.Height, prop.Round, &psh)
+	time.Sleep(200 * time.Millisecond)
+	reqs, has := r.getPeer(other.self).GetRequests(prop.Height, prop.Round)
+	require.True(t, !has || reqs.IsEmpty(), "no immediate want for an entry being fetched")
+	r.pmtx.Lock()
+	catchup := r.proposals[prop.Height][prop.Round].catchup
+	r.pmtx.Unlock()
+	require.True(t, catchup)
+}
+
+// TestCommitRequestsOnlyItsEntry asserts that a commit requests its own entry at once
+// and leaves another entry to the retry scan.
+func TestCommitRequestsOnlyItsEntry(t *testing.T) {
+	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
+	stopSwitchesOnCleanup(t, switches)
+	r := reactors[0]
+	r.ticker.Stop()
+	peers := []*recordingPeer{addRecordingPeer(t, r, 0), addRecordingPeer(t, r, 0), addRecordingPeer(t, r, 0)}
+	for _, rp := range peers {
+		r.getPeer(rp.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: 10})
+	}
+	asked := func(height int64) (n int) {
+		for _, rp := range peers {
+			if reqs, has := r.getPeer(rp.ID()).GetRequests(height, 0); has && !reqs.IsEmpty() {
+				n++
+			}
+		}
+		return n
+	}
+
+	// small enough for one claimant, so the lower entry leaves room for a claimant above it.
+	r.AddCommitment(1, 0, &types.PartSetHeader{Total: 4, Hash: cmtrand.Bytes(32)})
+	require.Eventually(t, func() bool { return asked(1) > 0 }, time.Second, 10*time.Millisecond)
+	r.AddCommitment(2, 0, &types.PartSetHeader{Total: 4, Hash: cmtrand.Bytes(32)})
+	require.Eventually(t, func() bool { return asked(2) > 0 }, time.Second, 10*time.Millisecond)
+
+	// once the lower claim expires, a pass over every entry would ask it of the free peer.
+	for _, rp := range peers {
+		if ps := r.getPeer(rp.ID()); ps.HasRequests(1, 0) {
+			ageRequests(ps, 1, 0, 2*CatchupRequestTimeout)
+			r.expireRequests(ps, 1, 0, nil)
+		}
+	}
+	require.Zero(t, asked(1), "the older entry's claim expired")
+	r.AddCommitment(3, 0, &types.PartSetHeader{Total: 4, Hash: cmtrand.Bytes(32)})
+	time.Sleep(100 * time.Millisecond)
+	require.Zero(t, asked(1), "the older entry is not requested again")
+}
+
 // TestRecoveryPartForOlderRound asserts that a proven part answering a catch-up want is
 // accepted after the reactor moved on to a later round of the same height.
 func TestRecoveryPartForOlderRound(t *testing.T) {
@@ -953,6 +1048,34 @@ func stopSwitchesOnCleanup(t *testing.T, switches []*p2p.Switch) {
 			_ = s.Stop()
 		}
 	})
+}
+
+// TestCachedCompactBlockRetryAsksOnlyMissing asserts that the retry after a cached compact
+// block is applied asks only for the originals the entry lacks, not ones it holds.
+func TestCachedCompactBlockRetryAsksOnlyMissing(t *testing.T) {
+	r, peers, cb, parts := newTipFixtureParts(t, 2)
+	h, round, total := cb.Proposal.Height, cb.Proposal.Round, int(parts.Total())
+	entry := tipEntry(r, h, round)
+	for _, i := range []int{0, total - 1} {
+		_, err := entry.block.AddOriginalPart(parts.GetPart(i))
+		require.NoError(t, err)
+	}
+	r.pmtx.Lock()
+	entry.catchup = true
+	r.pmtx.Unlock()
+	r.deliverCachedCompactBlock(cb, entry, false)
+	var asked []int
+	for _, rp := range peers {
+		if reqs, ok := r.getPeer(rp.ID()).GetRequests(h, round); ok {
+			asked = append(asked, reqs.GetTrueIndices()...)
+		}
+	}
+	slices.Sort(asked)
+	want := make([]int, 0, total-2)
+	for i := 1; i < total-1; i++ {
+		want = append(want, i)
+	}
+	require.Equal(t, want, asked)
 }
 
 // TestHandleCachedCompactBlockDoesNotBlock ensures applying a cached proposal

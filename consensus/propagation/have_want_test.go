@@ -264,6 +264,51 @@ func TestMultipleRequestsPerPart(t *testing.T) {
 	assert.True(t, haves.GetIndex(0))
 }
 
+// ageRequests moves the peer's last request and last received part back by d.
+func ageRequests(ps *PeerState, height int64, round int32, d time.Duration) {
+	ps.mtx.Lock()
+	defer ps.mtx.Unlock()
+	ps.state[height][round].requestedAt = time.Now().Add(-d)
+	ps.state[height][round].lastPartAt = time.Now().Add(-d)
+	if ps.lastCreditAt.After(time.Now().Add(-d)) {
+		ps.lastCreditAt = time.Now().Add(-d) // and the peer silent for d
+	}
+}
+
+// TestTipExpiryRequeuesHaves asserts that a tip part at the request limit is requested
+// from another peer that announced it once the first request expires, with no new have.
+func TestTipExpiryRequeuesHaves(t *testing.T) {
+	reactors, prop, _, cb := createTestCreatorsWithProposal(t, 3, 1, 2, 1000000)
+	for _, r := range reactors {
+		r.ticker.Stop()
+	}
+	receiver, first, second := reactors[0], reactors[1], reactors[2]
+	h, round := prop.Height, prop.Round
+	require.Equal(t, 1, ReqLimit(len(cb.PartsHashes)))
+	have := func(from *Reactor) {
+		receiver.handleHaves(from.self, &proptypes.HaveParts{Height: h, Round: round,
+			Parts: []proptypes.PartMetaData{{Index: 5, Hash: cb.PartsHashes[5]}}})
+	}
+	wanted := func(from *Reactor) bool {
+		w, has := from.getPeer(receiver.self).GetWants(h, round)
+		return has && w.GetIndex(5)
+	}
+
+	have(first)
+	require.Eventually(t, func() bool { return wanted(first) }, 2*time.Second, 10*time.Millisecond)
+	have(second)
+	time.Sleep(300 * time.Millisecond)
+	require.False(t, wanted(second), "the part is at the request limit")
+	_, _, maxRequests, _ := receiver.getAllState(h, round, false)
+	require.True(t, maxRequests.GetIndex(5))
+
+	// no peer sends a requested part for twice the request timeout
+	ageRequests(receiver.getPeer(first.self), h, round, 2*receiver.requestTimeout)
+	receiver.scan()
+	require.False(t, maxRequests.GetIndex(5), "expiry reopens the part")
+	require.Eventually(t, func() bool { return wanted(second) }, 2*time.Second, 10*time.Millisecond)
+}
+
 func createTestCreatorsWithProposal(t *testing.T, reactorsCount int, height int64, txCount, txSize int) (
 	[]*Reactor,
 	*types.Proposal,
@@ -286,4 +331,121 @@ func createTestCreatorsWithProposal(t *testing.T, reactorsCount int, height int6
 		require.True(t, added)
 	}
 	return reactors, prop, ps, cb
+}
+
+// copyFixture is a catch-up entry missing parts 0 and 1, whose first peer was asked for
+// both, sent part 0, and then nothing for twice the request timeout.
+type copyFixture struct {
+	r      *Reactor
+	peers  []*recordingPeer
+	parts  *types.PartSet
+	height int64
+}
+
+func newCopyFixture(t *testing.T, peers int) *copyFixture {
+	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
+	stopSwitchesOnCleanup(t, switches)
+	r := reactors[0]
+	r.ticker.Stop()
+	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
+	t.Cleanup(func() { cleanup(t) })
+	prop, parts, _, _ := createTestProposal(t, sm, pv, 1, 0, 2, 1000000)
+	entry := addCatchupEntry(r, prop.Height, 0, parts.Header())
+	// part 0 arrived from elsewhere after peer 0 was asked for parts 0 and 1.
+	for i := 0; i < int(parts.Total()); i++ {
+		if i == 1 {
+			continue
+		}
+		_, err := entry.block.AddOriginalPart(parts.GetPart(i))
+		require.NoError(t, err)
+	}
+	f := &copyFixture{r: r, parts: parts, height: prop.Height}
+	for i := 0; i < peers; i++ {
+		rp := addRecordingPeer(t, r, 0)
+		r.getPeer(rp.ID()).SetConsensusPeerState(&MockPeerStateEditor{height: 10})
+		f.peers = append(f.peers, rp)
+	}
+	x := f.ps(0)
+	x.AddRequests(f.height, 0, createBitArray(int(parts.Total())*2, []int{0, 1}))
+	require.Equal(t, []int{0, 1}, f.outstanding(0))
+	ageRequests(x, f.height, 0, 2*catchupTimeout())
+	return f
+}
+
+// addCatchupEntry adds a catch-up entry for psh at height and round, as AddCommitment does
+// without its immediate request.
+func addCatchupEntry(r *Reactor, height int64, round int32, psh types.PartSetHeader) *proposalData {
+	entry := newProposalData(&proptypes.CompactBlock{Proposal: types.Proposal{Height: height, Round: round}},
+		proptypes.NewCombinedPartSetFromOriginal(types.NewPartSetFromHeader(psh, types.BlockPartSizeBytes), true))
+	entry.catchup = true
+	r.pmtx.Lock()
+	defer r.pmtx.Unlock()
+	if r.proposals[height] == nil {
+		r.proposals[height] = make(map[int32]*proposalData)
+	}
+	r.proposals[height][round] = entry
+	return entry
+}
+
+func (f *copyFixture) ps(peer int) *PeerState { return f.r.getPeer(f.peers[peer].ID()) }
+
+// deliver hands the reactor part i from the given peer, with one byte changed if flip.
+func (f *copyFixture) deliver(peer, i int, flip bool) {
+	part := f.parts.GetPart(i)
+	data := append([]byte(nil), part.Bytes...)
+	if flip {
+		data[0] ^= 1
+	}
+	f.r.handleRecoveryPart(f.peers[peer].ID(), &proptypes.RecoveryPart{Height: f.height, Round: 0, Index: part.Index, Data: data, Proof: &part.Proof})
+}
+
+func (f *copyFixture) outstanding(peer int) []int {
+	reqs, has := f.ps(peer).GetRequests(f.height, 0)
+	if !has {
+		return nil
+	}
+	return reqs.GetTrueIndices()
+}
+
+// TestRequestedCopyDoesNotHoldClaim asserts that a matching copy of a part we asked the
+// peer for clears that request but keeps none of its others outstanding: we held the part.
+func TestRequestedCopyDoesNotHoldClaim(t *testing.T) {
+	f := newCopyFixture(t, 2)
+	f.deliver(0, 0, false)
+	require.Equal(t, []int{1}, f.outstanding(0))
+	f.r.scan()
+	require.Empty(t, f.outstanding(0))
+	require.Equal(t, 1, f.peers[1].sentWants(), "the part it held back is asked elsewhere")
+}
+
+// TestRepeatedCopyDoesNotHoldClaim asserts that a copy credits its request once, so a
+// peer resending it cannot keep its claim alive.
+func TestRepeatedCopyDoesNotHoldClaim(t *testing.T) {
+	f := newCopyFixture(t, 2)
+	f.deliver(0, 0, false)
+	ageRequests(f.ps(0), f.height, 0, 2*catchupTimeout())
+	f.deliver(0, 0, false)
+	f.r.scan()
+	require.Empty(t, f.outstanding(0))
+	require.Equal(t, 1, f.peers[1].sentWants())
+}
+
+// TestUnsolicitedCopyDoesNotHoldClaim asserts that a copy from a peer never asked for the
+// part does not keep another peer's claim alive.
+func TestUnsolicitedCopyDoesNotHoldClaim(t *testing.T) {
+	f := newCopyFixture(t, 2)
+	f.deliver(1, 0, false)
+	f.r.scan()
+	require.Empty(t, f.outstanding(0))
+	require.Equal(t, 1, f.peers[1].sentWants())
+}
+
+// TestMismatchedCopyDoesNotHoldClaim asserts that a copy whose bytes differ from the held
+// part does not keep the peer's claim alive.
+func TestMismatchedCopyDoesNotHoldClaim(t *testing.T) {
+	f := newCopyFixture(t, 2)
+	f.deliver(0, 0, true)
+	f.r.scan()
+	require.Empty(t, f.outstanding(0))
+	require.Equal(t, 1, f.peers[1].sentWants())
 }
