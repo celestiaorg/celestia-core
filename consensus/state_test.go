@@ -876,6 +876,7 @@ func TestNilVoteTime(t *testing.T) {
 	}{
 		{name: "proposal block", ahead: 10 * time.Second, nilAfter: true},
 		{name: "locked block", ahead: 10 * time.Second, locked: true, nilAfter: true},
+		{name: "proposal block just inside the limit", ahead: sm.MaxBlockTimeTolerance - 1, nilAfter: true},
 		{name: "proposal block too far ahead", ahead: time.Hour},
 		{name: "locked block too far ahead", ahead: time.Hour, locked: true},
 	} {
