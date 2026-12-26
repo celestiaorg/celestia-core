@@ -1162,3 +1162,32 @@ func TestReceiveDoesNotBlockOnSlowPeer(t *testing.T) {
 		})
 	}
 }
+
+// TestPEXReactorRelayedOwnAddressKeepsEntry checks that an entry for the
+// sender's own ID in a PEX response does not change the address stored for it.
+func TestPEXReactorRelayedOwnAddressKeepsEntry(t *testing.T) {
+	for _, state := range []string{"new", "old", "banned"} {
+		t.Run(state, func(t *testing.T) {
+			r, book := createReactor(&ReactorConfig{})
+			defer teardownReactor(book)
+
+			peer := p2p.CreateRandomPeer(false)
+			_, stored := p2p.CreateRoutableAddr()
+			_, relayed := p2p.CreateRoutableAddr()
+			stored.ID, relayed.ID = peer.ID(), peer.ID()
+			require.False(t, stored.Equals(relayed))
+			require.NoError(t, book.AddAddress(stored, peer.SocketAddr()))
+			switch state {
+			case "old":
+				book.MarkGood(peer.ID())
+			case "banned":
+				book.MarkBad(stored, 0)
+			}
+
+			r.RequestAddrs(peer)
+			require.NoError(t, r.ReceiveAddrs([]*p2p.NetAddress{relayed}, peer))
+			book.ReinstateBadPeers()
+			require.Equal(t, []*p2p.NetAddress{stored}, book.GetSelection())
+		})
+	}
+}

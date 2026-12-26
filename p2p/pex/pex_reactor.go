@@ -369,6 +369,11 @@ func (r *Reactor) ReceiveAddrs(addrs []*p2p.NetAddress, src Peer) error {
 	}
 
 	for _, netAddr := range addrs {
+		// A peer relays its address book without checks, so an entry for its own
+		// ID is not a statement about its address. Only AddPeer corrects that.
+		if netAddr != nil && netAddr.ID == src.ID() && (r.book.HasAddress(netAddr) || r.book.IsBanned(netAddr)) {
+			continue
+		}
 		// NOTE: we check netAddr validity and routability in book#AddAddress.
 		err = r.book.AddAddress(netAddr, srcAddr)
 		if err != nil {

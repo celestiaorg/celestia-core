@@ -322,6 +322,8 @@ func (a *addrBook) ReinstateBadPeers() {
 			continue
 		}
 
+		// A peer that was in an old bucket has to prove itself again.
+		ka.BucketType = bucketTypeNew
 		if err := a.addToNewBucket(ka, bucket); err != nil {
 			a.Logger.Error("Error adding peer to new bucket", "err", err)
 		}
@@ -581,10 +583,6 @@ func (a *addrBook) addAddress(addr, src *p2p.NetAddress) error {
 		return ErrAddrBookInvalidAddr{Addr: addr, AddrErr: err}
 	}
 
-	if _, ok := a.badPeers[addr.ID]; ok {
-		return ErrAddressBanned{addr}
-	}
-
 	if _, ok := a.privateIDs[addr.ID]; ok {
 		return ErrAddrBookPrivate{addr}
 	}
@@ -602,7 +600,26 @@ func (a *addrBook) addAddress(addr, src *p2p.NetAddress) error {
 		return ErrAddrBookNonRoutable{addr}
 	}
 
+	// src is the peer we are connected to, so its ID is authenticated. Only the
+	// owner of an ID may change the address stored for it. The caller must not
+	// pass an address that the owner only relayed.
+	fromOwner := addr.ID == src.ID
+
+	if ka, ok := a.badPeers[addr.ID]; ok {
+		if fromOwner && !ka.Addr.Equals(addr) {
+			// Keep the ban, but reinstate the peer at its own address.
+			corrected := *ka
+			corrected.Addr, corrected.Src = addr, src
+			a.badPeers[addr.ID] = &corrected
+		}
+		return ErrAddressBanned{addr}
+	}
+
 	ka := a.addrLookup[addr.ID]
+	if ka != nil && fromOwner && !ka.Addr.Equals(addr) {
+		a.removeFromAllBuckets(ka)
+		ka = nil
+	}
 	if ka != nil {
 		// If its already old and the address ID's are the same, ignore it.
 		// Thereby avoiding issues with a node on the network attempting to change
