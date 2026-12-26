@@ -48,6 +48,10 @@ type Pool struct {
 
 	pruningHeight int64
 	pruningTime   time.Time
+
+	// lightAttackMtx makes changes to pending light client attack evidence
+	// atomic with respect to each other and to committing evidence.
+	lightAttackMtx sync.Mutex
 }
 
 // NewPool creates an evidence pool. If using an existing evidence store,
@@ -120,6 +124,9 @@ func (evpool *Pool) Update(state sm.State, ev types.EvidenceList) {
 	// update state
 	evpool.updateState(state)
 
+	evpool.lightAttackMtx.Lock()
+	defer evpool.lightAttackMtx.Unlock()
+
 	// move committed evidence out from the pending pool and into the committed pool
 	evpool.markEvidenceAsCommitted(ev)
 
@@ -134,8 +141,10 @@ func (evpool *Pool) Update(state sm.State, ev types.EvidenceList) {
 func (evpool *Pool) AddEvidence(ev types.Evidence) error {
 	evpool.logger.Info("Attempting to add evidence", "ev", ev)
 
-	// We have already verified this piece of evidence - no need to do it again
-	if evpool.isPending(ev) {
+	// We have already verified this piece of evidence - no need to do it again,
+	// unless it names more validators than the pending light client attack evidence.
+	lightAttack, isLightAttack := ev.(*types.LightClientAttackEvidence)
+	if evpool.isPending(ev) && (!isLightAttack || !evpool.extendsPendingLightAttack(lightAttack)) {
 		evpool.logger.Info("Evidence already pending, ignoring this one", "ev", ev)
 		return nil
 	}
@@ -154,13 +163,20 @@ func (evpool *Pool) AddEvidence(ev types.Evidence) error {
 		return types.NewErrInvalidEvidence(ev, err)
 	}
 
-	// 2) Save to store.
-	if err := evpool.addPendingEvidence(ev); err != nil {
-		return fmt.Errorf("can't add evidence to pending list: %w", err)
-	}
+	if isLightAttack {
+		// 2) Save to store and 3) add evidence to clist.
+		if err := evpool.addPendingLightAttack(lightAttack, true); err != nil {
+			return fmt.Errorf("can't add evidence to pending list: %w", err)
+		}
+	} else {
+		// 2) Save to store.
+		if err := evpool.addPendingEvidence(ev); err != nil {
+			return fmt.Errorf("can't add evidence to pending list: %w", err)
+		}
 
-	// 3) Add evidence to clist.
-	evpool.evidenceList.PushBack(ev)
+		// 3) Add evidence to clist.
+		evpool.evidenceList.PushBack(ev)
+	}
 
 	evpool.logger.Info("Verified new evidence of byzantine behavior", "evidence", ev)
 
@@ -193,7 +209,7 @@ func (evpool *Pool) CheckEvidence(evList types.EvidenceList) error {
 	hashes := make([][]byte, len(evList))
 	for idx, ev := range evList {
 
-		_, isLightEv := ev.(*types.LightClientAttackEvidence)
+		lightEv, isLightEv := ev.(*types.LightClientAttackEvidence)
 
 		// We must verify light client attack evidence regardless because there could be a
 		// different conflicting block with the same hash.
@@ -208,7 +224,12 @@ func (evpool *Pool) CheckEvidence(evList types.EvidenceList) error {
 				return err
 			}
 
-			if err := evpool.addPendingEvidence(ev); err != nil {
+			if isLightEv {
+				err = evpool.addPendingLightAttack(lightEv, false)
+			} else {
+				err = evpool.addPendingEvidence(ev)
+			}
+			if err != nil {
 				// Something went wrong with adding the evidence but we already know it is valid
 				// hence we log an error and continue
 				evpool.logger.Error("Can't add evidence to pending list", "err", err, "ev", ev)
@@ -311,6 +332,73 @@ func (evpool *Pool) addPendingEvidence(ev types.Evidence) error {
 	}
 	atomic.AddUint32(&evpool.evidenceSize, 1)
 	return nil
+}
+
+// addPendingLightAttack stores verified light client attack evidence. Evidence
+// with the same conflicting header and common height shares one key, of which
+// the pool replaces a variant only by one that names all of its validators and
+// at least one more. The evidence is gossiped if list is set or if it replaces
+// evidence that was.
+func (evpool *Pool) addPendingLightAttack(ev *types.LightClientAttackEvidence, list bool) error {
+	evpool.lightAttackMtx.Lock()
+	defer evpool.lightAttackMtx.Unlock()
+
+	// The evidence may have been committed while it was being verified.
+	if evpool.isCommitted(ev) {
+		return nil
+	}
+	replaces := evpool.isPending(ev)
+	if replaces && !evpool.extendsPendingLightAttack(ev) {
+		return nil
+	}
+	if err := evpool.addPendingEvidence(ev); err != nil {
+		return err
+	}
+	if replaces {
+		// addPendingEvidence counted the key a second time.
+		atomic.AddUint32(&evpool.evidenceSize, ^uint32(0))
+	}
+
+	key := evMapKey(ev)
+	for e := evpool.evidenceList.Front(); replaces && e != nil; e = e.Next() {
+		if evMapKey(e.Value.(types.Evidence)) == key {
+			evpool.evidenceList.Remove(e)
+			e.DetachPrev()
+			list = true
+		}
+	}
+	if list {
+		evpool.evidenceList.PushBack(ev)
+	}
+	return nil
+}
+
+// extendsPendingLightAttack reports whether ev names every validator that the
+// pending evidence with the same key names, and at least one more.
+func (evpool *Pool) extendsPendingLightAttack(ev *types.LightClientAttackEvidence) bool {
+	bz, err := evpool.evidenceStore.Get(keyPending(ev))
+	if err != nil || len(bz) == 0 {
+		return false
+	}
+	stored, err := bytesToEv(bz)
+	if err != nil {
+		evpool.logger.Error("Unable to decode pending evidence", "err", err)
+		return false
+	}
+	pending, ok := stored.(*types.LightClientAttackEvidence)
+	if !ok || len(ev.ByzantineValidators) <= len(pending.ByzantineValidators) {
+		return false
+	}
+	named := make(map[string]struct{}, len(ev.ByzantineValidators))
+	for _, val := range ev.ByzantineValidators {
+		named[string(val.Address)] = struct{}{}
+	}
+	for _, val := range pending.ByzantineValidators {
+		if _, ok := named[string(val.Address)]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (evpool *Pool) removePendingEvidence(evidence types.Evidence) {
