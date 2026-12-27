@@ -566,3 +566,38 @@ func createState(height int64, valSet *types.ValidatorSet) sm.State {
 		ConsensusParams: *types.DefaultConsensusParams(),
 	}
 }
+
+// TestPendingEvidenceSkipsExpired checks that a proposer does not include
+// evidence that expired while it was pending. CheckEvidence still accepts it,
+// so this does not change which blocks are valid.
+func TestPendingEvidenceSkipsExpired(t *testing.T) {
+	const maxAge = int64(20) // MaxAgeNumBlocks and, in minutes, MaxAgeDuration of the test state
+	pool, val := defaultTestPool(t, 2)
+	evs := make([]types.Evidence, 2)
+	for i := range evs {
+		height := int64(i + 1)
+		ev, err := types.NewMockDuplicateVoteEvidenceWithValidator(height, defaultEvidenceTime.Add(time.Duration(height)*time.Minute), val, evidenceChainID)
+		require.NoError(t, err)
+		require.NoError(t, pool.AddEvidence(ev))
+		evs[i] = ev
+	}
+	advance := func(height int64) {
+		state := pool.State()
+		state.LastBlockHeight = height
+		state.LastBlockTime = defaultEvidenceTime.Add(time.Duration(height) * time.Minute)
+		pool.Update(state, nil)
+	}
+
+	advance(maxAge + 1)
+	pending, _ := pool.PendingEvidence(defaultEvidenceMaxBytes)
+	require.Equal(t, evs, pending)
+
+	advance(maxAge + 2)
+	pending, size := pool.PendingEvidence(defaultEvidenceMaxBytes)
+	require.Equal(t, evs[1:], pending)
+	require.NoError(t, pool.CheckEvidence(evs[:1]))
+
+	// Expired evidence does not use up the size limit.
+	pending, _ = pool.PendingEvidence(size)
+	require.Equal(t, evs[1:], pending)
+}
