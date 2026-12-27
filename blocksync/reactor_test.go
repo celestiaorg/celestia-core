@@ -6,6 +6,7 @@ import (
 	"os"
 	"reflect"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -342,9 +343,9 @@ func TestBadBlockStopsPeer(t *testing.T) {
 	// at this time, reactors[0-3] is the newest
 	assert.Equal(t, 3, reactorPairs[1].reactor.Switch.Peers().Size())
 
-	// Mark reactorPairs[3] as an invalid peer. Fiddling with .store without a mutex is a data
-	// race, but can't be easily avoided.
-	reactorPairs[3].reactor.store = otherChain.reactor.store
+	// Mark reactorPairs[3] as an invalid peer by making it serve blocks from
+	// the other chain.
+	reactorPairs[3].reactor.setServeStore(otherChain.reactor.store)
 
 	lastReactorPair := newReactor(t, log.TestingLogger(), genDoc, privVals, 0)
 	reactorPairs = append(reactorPairs, lastReactorPair)
@@ -517,6 +518,43 @@ type ByzantineReactor struct {
 	// extended commit carries an altered vote extension signature, leaving
 	// the block and the commit's vote signatures intact.
 	tamperedExtSigHeight int64
+
+	// serveStoreMtx guards serveStore.
+	serveStoreMtx sync.RWMutex
+	// serveStore, when set, replaces the reactor's own block store as the
+	// source of the blocks and status that this reactor serves to peers. It
+	// lets a test make a running reactor serve another chain without writing
+	// to Reactor.store, which other goroutines read.
+	serveStore sm.BlockStore
+}
+
+// setServeStore makes the reactor serve blocks and status from s.
+func (bcR *ByzantineReactor) setServeStore(s sm.BlockStore) {
+	bcR.serveStoreMtx.Lock()
+	defer bcR.serveStoreMtx.Unlock()
+	bcR.serveStore = s
+}
+
+// servingStore returns the block store that the reactor serves to peers.
+func (bcR *ByzantineReactor) servingStore() sm.BlockStore {
+	bcR.serveStoreMtx.RLock()
+	defer bcR.serveStoreMtx.RUnlock()
+	if bcR.serveStore != nil {
+		return bcR.serveStore
+	}
+	return bcR.store
+}
+
+// AddPeer (overridden method) sends the status of the serving store to peer.
+func (bcR *ByzantineReactor) AddPeer(peer p2p.Peer) {
+	s := bcR.servingStore()
+	peer.Send(p2p.Envelope{
+		ChannelID: BlocksyncChannel,
+		Message: &bcproto.StatusResponse{
+			Base:   s.Base(),
+			Height: s.Height(),
+		},
+	})
 }
 
 func NewByzantineReactor(invalidBlock int64, conR *Reactor) *ByzantineReactor {
@@ -532,7 +570,8 @@ func NewByzantineReactor(invalidBlock int64, conR *Reactor) *ByzantineReactor {
 // if we have it. Otherwise, we'll respond saying we don't have it.
 // Byzantine modification: if corruptedBlock is set, send the wrong Block.
 func (bcR *ByzantineReactor) respondToPeer(msg *bcproto.BlockRequest, src p2p.Peer) (queued bool) {
-	block := bcR.store.LoadBlock(msg.Height)
+	bs := bcR.servingStore()
+	block := bs.LoadBlock(msg.Height)
 	// Byzantine modification: serve a pre-built invalid block in place of the
 	// honest one at this height (see ByzantineReactor.invalidBlock).
 	if bcR.invalidBlock != nil && msg.Height == bcR.invalidBlock.Height {
@@ -555,7 +594,7 @@ func (bcR *ByzantineReactor) respondToPeer(msg *bcproto.BlockRequest, src p2p.Pe
 	voteExtensionEnabled := state.ConsensusParams.ABCI.VoteExtensionsEnabled(msg.Height)
 	incorrectBlock := bcR.corruptedBlock == msg.Height
 	if voteExtensionEnabled && !incorrectBlock || !voteExtensionEnabled && incorrectBlock {
-		extCommit = bcR.store.LoadBlockExtendedCommit(msg.Height)
+		extCommit = bs.LoadBlockExtendedCommit(msg.Height)
 		if extCommit == nil {
 			bcR.Logger.Error("found block in store with no extended commit", "block", block)
 			return false
@@ -622,11 +661,12 @@ func (bcR *ByzantineReactor) Receive(e p2p.Envelope) {
 		}
 	case *bcproto.StatusRequest:
 		// Send peer our state.
+		bs := bcR.servingStore()
 		e.Src.TrySend(p2p.Envelope{
 			ChannelID: BlocksyncChannel,
 			Message: &bcproto.StatusResponse{
-				Height: bcR.store.Height(),
-				Base:   bcR.store.Base(),
+				Height: bs.Height(),
+				Base:   bs.Base(),
 			},
 		})
 	case *bcproto.StatusResponse:
