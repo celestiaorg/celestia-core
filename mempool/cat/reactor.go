@@ -288,9 +288,9 @@ func (memR *Reactor) InitPeer(peer p2p.Peer) (p2p.Peer, error) {
 	return peer, nil
 }
 
-// AddPeer implements Reactor. The switch calls it only for the connection in
-// its peer set, so the reactor sends to this one. InitPeer can run for a second
-// connection with the same ID that the switch then stops.
+// AddPeer points the reactor to the connection that the switch added to its
+// peer set. InitPeer can also run for a second connection with the same ID,
+// which the switch then stops.
 func (memR *Reactor) AddPeer(peer p2p.Peer) {
 	memR.ids.SetPeer(peer)
 }
