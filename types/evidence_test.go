@@ -202,6 +202,9 @@ func TestLightClientAttackEvidenceValidation(t *testing.T) {
 		{"Negative total voting power", func(ev *LightClientAttackEvidence) {
 			ev.TotalVotingPower = -1
 		}, true},
+		{"Nil byzantine validator", func(ev *LightClientAttackEvidence) {
+			ev.ByzantineValidators = []*Validator{nil}
+		}, true},
 	}
 	for _, tc := range testCases {
 		tc := tc
