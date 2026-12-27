@@ -28,14 +28,35 @@ func newMempoolIDs() *mempoolIDs {
 }
 
 // ReserveForPeer searches for the next unused ID and assigns it to the
-// peer.
+// peer. A running peer with the same ID keeps its place, because the switch
+// stops a second connection to it.
 func (ids *mempoolIDs) ReserveForPeer(peer p2p.Peer) {
+	ids.reserve(peer, false)
+}
+
+// SetPeer assigns the ID of the peer to the connection that the switch added.
+// It ignores a stopped connection, whose ID may already be reclaimed.
+func (ids *mempoolIDs) SetPeer(peer p2p.Peer) {
+	ids.reserve(peer, true)
+}
+
+// reserve assigns an ID to the peer. If the ID of the peer is in use, the
+// peer replaces the stored connection only if replaceRunning is true or the
+// stored connection does not run.
+func (ids *mempoolIDs) reserve(peer p2p.Peer, replaceRunning bool) {
 	ids.mtx.Lock()
 	defer ids.mtx.Unlock()
 
+	// The switch stops a connection before it reclaims the ID, so this check
+	// must hold the lock.
+	if replaceRunning && !peer.IsRunning() {
+		return
+	}
 	if curID, ok := ids.peerMap[peer.ID()]; ok {
 		// Replace the existing peer object with the new one in case of reconnection
-		ids.activeIDs[curID] = peer
+		if cur := ids.activeIDs[curID]; replaceRunning || cur == peer || !cur.IsRunning() {
+			ids.activeIDs[curID] = peer
+		}
 		return
 	}
 
