@@ -63,6 +63,10 @@ const lateDrainBudget = 20 * time.Millisecond
 // dropped when it is full, so it only needs to absorb a short burst.
 const badPeerQueueSize = 100
 
+// maxReplayedBlockBytes bounds the total size of our own proposal blocks that
+// replay keeps for a height, however many rounds the WAL holds.
+const maxReplayedBlockBytes = 256 << 20
+
 // peerError reports a peer that sent a message proving it misbehaved, so the
 // reactor can disconnect it.
 type peerError struct {
@@ -162,6 +166,7 @@ type State struct {
 	doWALCatchup bool // determines if we even try to do the catchup
 
 	// replayedBlocks holds the height's own proposal blocks completed during replay, by round.
+	// Their total size is bounded by maxReplayedBlockBytes.
 	replayedBlocks map[int32]*types.PartSet
 
 	// lockedBlocks copies a stalled height's locked block for a restart (only_internal_wal only).
@@ -536,6 +541,29 @@ func (cs *State) OnStart() error {
 	cs.scheduleRound0(cs.GetRoundState())
 
 	return nil
+}
+
+// keepReplayedBlock keeps our proposal block of round, then drops the blocks of the lowest
+// rounds until the rest fit in maxBytes. The highest round is always kept.
+func (cs *State) keepReplayedBlock(round int32, parts *types.PartSet, maxBytes int64) {
+	if cs.replayedBlocks == nil {
+		cs.replayedBlocks = make(map[int32]*types.PartSet)
+	}
+	cs.replayedBlocks[round] = parts
+
+	var total int64
+	for _, kept := range cs.replayedBlocks {
+		total += kept.ByteSize()
+	}
+	for total > maxBytes && len(cs.replayedBlocks) > 1 {
+		lowest := round
+		for r := range cs.replayedBlocks {
+			lowest = min(lowest, r)
+		}
+		total -= cs.replayedBlocks[lowest].ByteSize()
+		delete(cs.replayedBlocks, lowest)
+		cs.Logger.Info("dropped a replayed proposal block to bound memory", "height", cs.rs.Height, "round", lowest)
+	}
 }
 
 // shareReplayedBlocks serves our replayed proposals, which replaying into a later round dropped,
@@ -2757,10 +2785,7 @@ func (cs *State) addProposalBlockPart(msg *BlockPartMessage, peerID p2p.ID) (add
 		// Only our own proposals: the WAL is the one place that holds them after a restart.
 		if cs.replayMode && cs.rs.Proposal != nil && cs.rs.Proposal.Round == cs.rs.Round &&
 			cs.privValidatorPubKey != nil && cs.isProposer(cs.privValidatorPubKey.Address()) {
-			if cs.replayedBlocks == nil {
-				cs.replayedBlocks = make(map[int32]*types.PartSet)
-			}
-			cs.replayedBlocks[cs.rs.Proposal.Round] = cs.rs.ProposalBlockParts
+			cs.keepReplayedBlock(cs.rs.Proposal.Round, cs.rs.ProposalBlockParts, maxReplayedBlockBytes)
 		}
 
 		// NOTE: it's possible to receive complete proposal blocks for future rounds without having the proposal

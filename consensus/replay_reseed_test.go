@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -192,6 +193,28 @@ func TestReplayKeepsOnlyOwnProposalBlocks(t *testing.T) {
 	cs.privValidatorPubKey = vss[(ourIdx+1)%4].PrivValidator.(types.MockPV).PrivKey.PubKey()
 	require.Empty(t, replay(), "another validator's proposal")
 	cs.privValidatorPubKey = pk
+}
+
+// Replay keeps the highest rounds' blocks whose total size fits in the bound, and always the
+// highest one.
+func TestReplayedBlocksAreBoundedByBytes(t *testing.T) {
+	cs, _ := randState(1)
+	const size = 1000
+	block := func() *types.PartSet {
+		parts, err := types.NewPartSetFromData(cmtrand.Bytes(size), types.BlockPartSizeBytes)
+		require.NoError(t, err)
+		return parts
+	}
+	rounds := func() []int32 { return slices.Sorted(maps.Keys(cs.replayedBlocks)) }
+
+	for round := int32(0); round < 10; round++ {
+		cs.keepReplayedBlock(round, block(), 3*size)
+		require.LessOrEqual(t, len(cs.replayedBlocks), 3)
+	}
+	require.Equal(t, []int32{7, 8, 9}, rounds())
+
+	cs.keepReplayedBlock(10, block(), size-1)
+	require.Equal(t, []int32{10}, rounds())
 }
 
 // The replayed blocks go to the propagator once, as our own proposals, except at the lock and
