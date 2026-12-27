@@ -99,8 +99,8 @@ package propagation
 // If the trace applies an environment step while the model still has
 // pending RECV/DELIV work that the step does not commute with (a round change
 // that makes a pending mempool recovery irrelevant, an AddCommitment that
-// replaces an entry while recovery or decoding is pending, a part for a round
-// whose mempool recovery is pending), or that leaves two producers (RECV and
+// replaces an entry while its gossip, recovery or decoding is pending, a part
+// for a round whose mempool recovery is pending), or that leaves two producers (RECV and
 // a DELIV, or two DELIVs) with more sends pending to one channel than it can
 // hold (which of them takes the next slot is up to the Go runtime, and Go's
 // eager producer already took it), or while Go's RECV is still busy after
@@ -979,6 +979,12 @@ func mbtInterference(s, post *itfState, a itfAction) string {
 		if (recover[a.Round] && (!recvParked || delivRecover)) || (decode && s.Recv.Round == a.Round) {
 			return fmt.Sprintf("addCommitment(%d, %s) replaces an entry with recovery or decoding pending", a.Round, a.Psh)
 		}
+		// a gossip pending for the replaced entry is dropped by the model's
+		// identity check; Go already sent it, unless RECV is parked before it
+		recvGossip := s.Recv.PC == "gossip" || (s.Recv.PC == "sendProp" && s.Recv.Added)
+		if recvGossip && s.Recv.Round == a.Round && !recvParked {
+			return fmt.Sprintf("addCommitment(%d, %s) replaces an entry with its gossip pending", a.Round, a.Psh)
+		}
 		for r := range recover {
 			if r < s.Prop.Round {
 				return fmt.Sprintf("addCommitment(%d, %s) resets the round with recovery pending for round %d", a.Round, a.Psh, r)
@@ -1550,6 +1556,40 @@ func TestMBTRevertedTraces(t *testing.T) {
 	for _, path := range files {
 		t.Run(strings.TrimSuffix(filepath.Base(path), ".itf.json"), func(t *testing.T) {
 			replayTraceFile(t, m, path, mbtRegression)
+		})
+	}
+}
+
+// TestMBTInterferencePendingGossip checks that replacing an entry whose gossip
+// is still pending in the model counts as a schedule divergence: the model then
+// drops the gossip, but Go already sent it unless RECV is parked before it. The
+// entry holds the mempool part, so no recovery is pending.
+func TestMBTInterferencePendingGossip(t *testing.T) {
+	parked := []itfProposal{{Round: 0, Block: "A", From: "p1"}}
+	tests := []struct {
+		name     string
+		recv     itfRecv
+		propChan []itfProposal
+		psh      string
+		diverges bool
+	}{
+		{"gossip pending", itfRecv{PC: "gossip", Round: 1, Block: "A", Added: true}, nil, "B", true},
+		{"proposal sent by Go, gossip pending", itfRecv{PC: "sendProp", Round: 1, Block: "A", Added: true}, nil, "B", true},
+		{"parked before the gossip", itfRecv{PC: "sendProp", Round: 1, Block: "A", Added: true}, parked, "B", false},
+		{"nothing to gossip", itfRecv{PC: "sendProp", Round: 1, Block: "A"}, nil, "B", false},
+		{"gossip of another round", itfRecv{PC: "gossip", Round: 0, Block: "A", Added: true}, nil, "B", false},
+		{"entry kept", itfRecv{PC: "gossip", Round: 1, Block: "A", Added: true}, nil, "A", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			full := itfEntry{Kind: "full", Block: "A", Psh: "A", Orig: []int{0}}
+			s := &itfState{
+				Prop:     itfProp{Round: 1, Entries: map[int]itfEntry{0: full, 1: full}},
+				Recv:     tc.recv,
+				PropChan: tc.propChan,
+			}
+			reason := mbtInterference(s, s, itfAction{Kind: "addCommitment", Env: true, Round: 1, Psh: tc.psh})
+			require.Equal(t, tc.diverges, reason != "", "reason: %q", reason)
 		})
 	}
 }
