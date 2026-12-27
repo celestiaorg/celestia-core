@@ -444,6 +444,13 @@ func (sw *Switch) getPeerAddress(peer Peer) (*NetAddress, error) {
 func (sw *Switch) StopPeerGracefully(peer Peer, reactorName string) {
 	sw.Logger.Debug("Stopping peer gracefully")
 
+	// A second connection to a peer in the set has no state in the reactors.
+	// The state there belongs to the connection in the set.
+	if current := sw.peers.Get(peer.ID()); current != nil && current != peer {
+		sw.stopAndRemovePeer(peer, nil)
+		return
+	}
+
 	sw.removePeerFromReactor(peer, reactorName)
 
 	if sw.countActivePeerConnections(peer) == 0 {
