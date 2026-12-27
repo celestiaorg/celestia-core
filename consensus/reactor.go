@@ -259,17 +259,20 @@ func (conR *Reactor) AddPeer(peer p2p.Peer) {
 	}
 }
 
-// RemovePeer is a noop.
-func (conR *Reactor) RemovePeer(p2p.Peer, interface{}) {
+// RemovePeer implements Reactor by dropping the majority claims of the peer.
+func (conR *Reactor) RemovePeer(peer p2p.Peer, _ interface{}) {
 	if !conR.IsRunning() {
 		return
 	}
-	// TODO
-	// ps, ok := peer.Get(PeerStateKey).(*PeerState)
-	// if !ok {
-	// 	panic(fmt.Sprintf("Peer %v has no state", peer))
-	// }
-	// ps.Disconnect()
+	cs := conR.conS
+	cs.rsMtx.RLock()
+	votes, lastCommit := cs.rs.Votes, cs.rs.LastCommit
+	cs.rsMtx.RUnlock()
+	if votes != nil {
+		votes.RemovePeerMaj23(peer.ID())
+	}
+	// The last commit is a vote set of the previous height that is still in use.
+	lastCommit.RemovePeerMaj23(types.P2PID(peer.ID()))
 }
 
 // Receive implements Reactor
@@ -373,6 +376,12 @@ func (conR *Reactor) receive(e p2p.Envelope) error {
 			err := votes.SetPeerMaj23(msg.Round, msg.Type, ps.peer.ID(), msg.BlockID)
 			if err != nil {
 				return err
+			}
+			// The switch stops a peer before it calls RemovePeer, which may
+			// already have run for this peer.
+			if !e.Src.IsRunning() {
+				votes.RemovePeerMaj23(ps.peer.ID())
+				return nil
 			}
 			// Respond with a VoteSetBitsMessage showing which votes we have.
 			// (and consequently shows which we don't have)
