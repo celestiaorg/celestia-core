@@ -1253,6 +1253,35 @@ func TestSwitchStopOtherConnection(t *testing.T) {
 	require.Equal(t, 1, tracer.disconnects)
 }
 
+// TestSwitchStopOtherConnectionGracefully checks that a graceful stop of a
+// second connection to a peer stops only that connection and keeps the state
+// of the first one in the reactors.
+func TestSwitchStopOtherConnectionGracefully(t *testing.T) {
+	reactor := &removalReactor{}
+	reactor.BaseReactor = *NewBaseReactor("removalReactor", reactor)
+	sw := MakeSwitch(cfg, 1, func(_ int, sw *Switch) *Switch {
+		sw.AddReactor("removal", reactor)
+		return sw
+	})
+	t.Cleanup(func() { _ = sw.transport.(*MultiplexTransport).Close() })
+	id := newMockPeer(nil).ID()
+	added, other := startedMockPeer(t, id), startedMockPeer(t, id)
+	require.NoError(t, sw.peers.Add(added))
+	require.NoError(t, sw.peerSetForReactor(reactor).Add(added))
+
+	sw.StopPeerGracefully(other, reactor.String())
+	require.Zero(t, reactor.removed)
+	require.False(t, other.IsRunning())
+	require.True(t, added.IsRunning())
+	require.Equal(t, Peer(added), sw.Peers().Get(id))
+	require.True(t, sw.peerSetForReactor(reactor).Has(id))
+
+	sw.StopPeerGracefully(added, reactor.String())
+	require.False(t, added.IsRunning())
+	require.False(t, sw.Peers().Has(id))
+	require.NotZero(t, reactor.removed)
+}
+
 // movedPeer is a peer whose IP changed and that has no valid listen address.
 type movedPeer struct{ *mockPeer }
 
