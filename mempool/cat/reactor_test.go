@@ -2442,3 +2442,55 @@ func TestBroadcastSeenTxDeterministicPersistentSelection(t *testing.T) {
 
 // matchDataChannel matches any envelope sent on the mempool data channel.
 var matchDataChannel = mock.MatchedBy(func(e p2p.Envelope) bool { return e.ChannelID == MempoolDataChannel })
+
+// TestAddPeerPointsToPeerInSet checks that the reactor sends to the connection
+// that the switch added, also when InitPeer ran later for a second connection
+// with the same ID.
+func TestAddPeerPointsToPeerInSet(t *testing.T) {
+	reactor, _ := setupReactor(t)
+	added, second := genPeer(), &mocks.Peer{}
+	second.On("ID").Return(added.ID())
+	added.On("IsRunning").Return(false).Once() // not started yet
+	added.On("IsRunning").Return(true)
+	second.On("IsRunning").Return(true)
+
+	_, err := reactor.InitPeer(added)
+	require.NoError(t, err)
+	_, err = reactor.InitPeer(second)
+	require.NoError(t, err)
+	reactor.AddPeer(added)
+	require.True(t, reactor.ids.GetPeer(reactor.ids.GetIDForPeer(added.ID())) == p2p.Peer(added))
+}
+
+// TestAddPeerIgnoresStoppedPeer checks that AddPeer keeps no state for a
+// connection that was stopped and removed before the call.
+func TestAddPeerIgnoresStoppedPeer(t *testing.T) {
+	reactor, _ := setupReactor(t)
+	stopped := &mocks.Peer{}
+	stopped.On("ID").Return(genPeer().ID())
+	stopped.On("IsRunning").Return(false)
+
+	_, err := reactor.InitPeer(stopped)
+	require.NoError(t, err)
+	reactor.RemovePeer(stopped, "test")
+	reactor.AddPeer(stopped)
+	require.Zero(t, reactor.ids.Len())
+}
+
+// TestAddPeerRestoresRunningPeer checks that AddPeer reserves an ID again if
+// the removal of a second connection with the same ID released it.
+func TestAddPeerRestoresRunningPeer(t *testing.T) {
+	reactor, _ := setupReactor(t)
+	id := genPeer().ID()
+	added, second := &mocks.Peer{}, &mocks.Peer{}
+	for _, peer := range []*mocks.Peer{added, second} {
+		peer.On("ID").Return(id)
+	}
+	added.On("IsRunning").Return(true)
+
+	_, err := reactor.InitPeer(added)
+	require.NoError(t, err)
+	reactor.RemovePeer(second, "test")
+	reactor.AddPeer(added)
+	require.True(t, reactor.ids.GetPeer(reactor.ids.GetIDForPeer(id)) == p2p.Peer(added))
+}
