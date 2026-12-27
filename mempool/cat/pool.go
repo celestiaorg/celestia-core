@@ -28,6 +28,10 @@ var (
 
 var (
 	ErrTxInMempool = errors.New("tx already exists in mempool")
+
+	// errMempoolFull is returned for a tx the application accepted but the
+	// mempool has no room for.
+	errMempoolFull = errors.New("rejected valid incoming transaction; mempool is full")
 )
 
 // TxPoolOption sets an optional parameter on the TxPool.
@@ -698,8 +702,8 @@ func (txmp *TxPool) addNewTransaction(wtx *wrappedTx) error {
 			txmp.metrics.EvictedTxs.Add(1)
 			txKey := wtx.key()
 			txmp.evictedTxCache.Push(txKey)
-			err := fmt.Errorf("rejected valid incoming transaction; mempool is full (%X). Size: (%d:%d)",
-				txKey.String(), txmp.Size(), txmp.SizeBytes())
+			err := fmt.Errorf("%w (%X). Size: (%d:%d)",
+				errMempoolFull, txKey.String(), txmp.Size(), txmp.SizeBytes())
 			schema.WriteMempoolTxStatus(
 				txmp.traceClient,
 				txKey[:],
