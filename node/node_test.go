@@ -156,6 +156,35 @@ func TestNodeSoftwareVersion(t *testing.T) {
 	assert.Equal(t, version.TMCoreSemVer+"-celestia-app.10.6.0-mocha+abc", nodeSoftwareVersion("10.6.0-mocha+abc"))
 }
 
+// blockingInfoApp is an ABCI query connection whose Info ignores the context
+// and does not return until release is closed.
+type blockingInfoApp struct {
+	proxy.AppConnQuery
+	release chan struct{}
+}
+
+func (a blockingInfoApp) Info(context.Context, *abci.RequestInfo) (*abci.ResponseInfo, error) {
+	<-a.release
+	return &abci.ResponseInfo{Version: "10.6.0"}, nil
+}
+
+// TestAppSoftwareVersionDoesNotWaitForBlockedApp checks that an app whose
+// Info ignores the context cannot stall node construction.
+func TestAppSoftwareVersionDoesNotWaitForBlockedApp(t *testing.T) {
+	app := blockingInfoApp{release: make(chan struct{})}
+	defer close(app.release)
+
+	done := make(chan string, 1)
+	go func() { done <- appSoftwareVersion(context.Background(), app, log.NewNopLogger()) }()
+
+	select {
+	case got := <-done:
+		assert.Empty(t, got)
+	case <-time.After(10 * time.Second):
+		t.Fatal("appSoftwareVersion waited for an app that ignores the context")
+	}
+}
+
 func TestNodeInfoAdvertisesAllReactorChannels(t *testing.T) {
 	config := test.ResetTestRoot("node_nodeinfo_channels_test")
 	defer os.RemoveAll(config.RootDir)
