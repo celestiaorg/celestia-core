@@ -2442,3 +2442,12 @@ func TestBroadcastSeenTxDeterministicPersistentSelection(t *testing.T) {
 
 // matchDataChannel matches any envelope sent on the mempool data channel.
 var matchDataChannel = mock.MatchedBy(func(e p2p.Envelope) bool { return e.ChannelID == MempoolDataChannel })
+
+// TestStickySaltIsLocal checks that a reactor without a configured salt uses a
+// random one.
+func TestStickySaltIsLocal(t *testing.T) {
+	first, _ := setupReactor(t)
+	second, _ := setupReactor(t)
+	require.Len(t, first.currentStickyPeerSalt(), stickySaltSize)
+	require.NotEqual(t, first.currentStickyPeerSalt(), second.currentStickyPeerSalt())
+}
