@@ -217,7 +217,7 @@ func (r *Reactor) AddPeer(p Peer) {
 
 		// add to book. dont RequestAddrs right away because
 		// we don't trust inbound as much - let ensurePeersRoutine handle it.
-		err = r.book.AddAddress(addr, src)
+		err = r.book.AddOwnerAddress(addr, src)
 		r.logErrAddrBook(err)
 	}
 }
@@ -371,6 +371,8 @@ func (r *Reactor) ReceiveAddrs(addrs []*p2p.NetAddress, src Peer) error {
 
 	for _, netAddr := range addrs {
 		// NOTE: we check netAddr validity and routability in book#AddAddress.
+		// A peer relays its address book without checks, so an entry for its own
+		// ID is not a statement about its address. Only AddPeer corrects that.
 		// The source is the address we see, because the advertised one is not
 		// authenticated.
 		err = r.book.AddAddress(netAddr, src.SocketAddr())
