@@ -424,11 +424,9 @@ func (evpool *Pool) addPendingEvidence(ev types.Evidence) error {
 	return nil
 }
 
-// addPendingLightAttack stores verified light client attack evidence. Evidence
-// with the same conflicting header and common height shares one key, of which
-// the pool replaces a variant only by one that names all of its validators and
-// at least one more. The evidence is gossiped if list is set or if it replaces
-// evidence that was.
+// addPendingLightAttack stores verified light client attack evidence, and replaces
+// a pending variant only if ev names all of its validators and at least one more.
+// It gossips ev if list is set or if the replaced evidence was gossiped.
 func (evpool *Pool) addPendingLightAttack(ev *types.LightClientAttackEvidence, list bool) error {
 	evpool.lightAttackMtx.Lock()
 	defer evpool.lightAttackMtx.Unlock()
