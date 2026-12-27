@@ -604,7 +604,7 @@ func invalidDoPrevoteFunc(t *testing.T, cs *State, sw *p2p.Switch, pv types.Priv
 			ValidatorIndex:   valIndex,
 			Height:           cs.rs.Height,
 			Round:            cs.rs.Round,
-			Timestamp:        cs.voteTime(),
+			Timestamp:        cs.voteTime(blockHash),
 			Type:             cmtproto.PrecommitType,
 			BlockID: types.BlockID{
 				Hash:          blockHash,
