@@ -433,13 +433,6 @@ func NewNodeWithContext(ctx context.Context,
 			return nil, err
 		}
 	}
-	if catReactor, ok := mempoolReactor.(*cat.Reactor); ok {
-		if len(nodeKey.ID()) == 0 {
-			catReactor.SetStickySalt(nil)
-		} else {
-			catReactor.SetStickySalt([]byte(nodeKey.ID()))
-		}
-	}
 
 	evidenceReactor, evidencePool, err := createEvidenceReactor(config, dbProvider, stateStore, blockStore, logger)
 	if err != nil {
