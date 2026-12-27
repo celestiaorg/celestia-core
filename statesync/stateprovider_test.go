@@ -2,6 +2,9 @@ package statesync
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -17,6 +20,8 @@ import (
 	mockp "github.com/cometbft/cometbft/light/provider/mock"
 	lightdb "github.com/cometbft/cometbft/light/store/db"
 	cmtversion "github.com/cometbft/cometbft/proto/tendermint/version"
+	ctypes "github.com/cometbft/cometbft/rpc/core/types"
+	rpctypes "github.com/cometbft/cometbft/rpc/jsonrpc/types"
 	"github.com/cometbft/cometbft/types"
 	"github.com/cometbft/cometbft/version"
 )
@@ -46,7 +51,7 @@ func genLightChain(
 			NextValidatorsHash: vals.Hash(),
 			DataHash:           types.Txs{}.Hash(),
 			AppHash:            tmhash.Sum([]byte("app_hash")),
-			ConsensusHash:      tmhash.Sum([]byte("cons_hash")),
+			ConsensusHash:      types.DefaultConsensusParams().Hash(),
 			LastResultsHash:    tmhash.Sum([]byte("results_hash")),
 			ProposerAddress:    vals.Validators[0].Address,
 		}
@@ -175,6 +180,83 @@ func TestLightClientStateProviderCommitVerifiesBackwardsCommit(t *testing.T) {
 
 			_, err := sp.Commit(context.Background(), targetHeight)
 			require.Error(t, err)
+		})
+	}
+}
+
+// consensusParamsServer is an RPC server that answers every request with params
+// at height. It is down if params is nil.
+func consensusParamsServer(t *testing.T, height int64, params *types.ConsensusParams) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpctypes.RPCRequest
+		if params == nil || json.NewDecoder(r.Body).Decode(&req) != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		rsp := rpctypes.NewRPCSuccessResponse(req.ID, &ctypes.ResultConsensusParams{BlockHeight: height, ConsensusParams: *params})
+		_ = json.NewEncoder(w).Encode(rsp)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// TestLightClientStateProviderConfirmsConsensusParams checks that the restored
+// consensus params, most of which the header does not commit to, are the ones
+// the witnesses report too.
+func TestLightClientStateProviderConfirmsConsensusParams(t *testing.T) {
+	const (
+		chainID   = "test-chain"
+		numBlocks = 4
+		height    = 1
+	)
+	headers, valSets := genLightChain(t, chainID, numBlocks, time.Now().Add(-time.Hour))
+	params := types.DefaultConsensusParams()
+	voteExtensions, evidence := *params, *params
+	voteExtensions.ABCI.VoteExtensionsEnableHeight = height + 1
+	evidence.Evidence.MaxAgeNumBlocks++
+	require.Equal(t, params.Hash(), voteExtensions.Hash())
+
+	testCases := []struct {
+		name      string
+		primary   *types.ConsensusParams
+		witnesses []*types.ConsensusParams
+		// witnessAhead is added to the height that the first witness answers for.
+		witnessAhead int64
+		wantErr      string
+	}{
+		{"all agree", params, []*types.ConsensusParams{params, params}, 0, ""},
+		{"one witness is down", params, []*types.ConsensusParams{nil, params}, 0, ""},
+		{"all witnesses are down", params, []*types.ConsensusParams{nil, nil}, 0, "no witness confirmed"},
+		{"one witness answers for another height", params, []*types.ConsensusParams{params, params}, 1, "instead of"},
+		{"primary differs in vote extensions", &voteExtensions, []*types.ConsensusParams{params, params}, 0, "disagree"},
+		{"primary differs in evidence params", &evidence, []*types.ConsensusParams{nil, params}, 0, "disagree"},
+		{"one witness agrees with a differing primary", &voteExtensions, []*types.ConsensusParams{&voteExtensions, params}, 0, "disagree"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := mockp.New(chainID, headers, valSets)
+			urls := map[provider.Provider]string{primary: consensusParamsServer(t, height+1, tc.primary)}
+			var witnesses []provider.Provider
+			for i, p := range tc.witnesses {
+				answered := int64(height + 1)
+				if i == 0 {
+					answered += tc.witnessAhead
+				}
+				witness := mockp.New(chainID, headers, valSets)
+				witnesses = append(witnesses, witness)
+				urls[witness] = consensusParamsServer(t, answered, p)
+			}
+			sp := newTestStateProvider(t, chainID, headers[numBlocks], primary, witnesses...)
+			sp.providers = urls
+
+			state, err := sp.State(context.Background(), height)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, *params, state.ConsensusParams)
 		})
 	}
 }
