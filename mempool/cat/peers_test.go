@@ -39,6 +39,7 @@ func TestPeerLifecycle(t *testing.T) {
 	// Test that peer object gets replaced when reserving with same ID
 	peer2 := &mocks.Peer{}
 	peer2.On("ID").Return(peerID) // same ID as peer1
+	peer1.On("IsRunning").Return(false)
 
 	require.NotPanics(t, func() {
 		ids.ReserveForPeer(peer2)
@@ -86,4 +87,19 @@ func TestPeerConcurrentReservation(t *testing.T) {
 	id := ids.GetIDForPeer(peerID)
 	require.NotZero(t, id)
 	require.Equal(t, peer1, ids.GetPeer(id))
+}
+
+// TestReserveForPeerKeepsRunningPeer checks that a second connection with the
+// same ID does not replace a running peer.
+func TestReserveForPeerKeepsRunningPeer(t *testing.T) {
+	ids := newMempoolIDs()
+	peerID := p2p.ID("peer1")
+	running, second := &mocks.Peer{}, &mocks.Peer{}
+	running.On("ID").Return(peerID)
+	running.On("IsRunning").Return(true)
+	second.On("ID").Return(peerID)
+
+	ids.ReserveForPeer(running)
+	ids.ReserveForPeer(second)
+	require.True(t, ids.GetPeer(ids.GetIDForPeer(peerID)) == p2p.Peer(running))
 }

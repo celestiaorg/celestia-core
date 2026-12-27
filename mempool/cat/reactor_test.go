@@ -2442,3 +2442,21 @@ func TestBroadcastSeenTxDeterministicPersistentSelection(t *testing.T) {
 
 // matchDataChannel matches any envelope sent on the mempool data channel.
 var matchDataChannel = mock.MatchedBy(func(e p2p.Envelope) bool { return e.ChannelID == MempoolDataChannel })
+
+// TestAddPeerPointsToPeerInSet checks that the reactor sends to the connection
+// that the switch added, also when InitPeer ran later for a second connection
+// with the same ID.
+func TestAddPeerPointsToPeerInSet(t *testing.T) {
+	reactor, _ := setupReactor(t)
+	added, second := genPeer(), &mocks.Peer{}
+	second.On("ID").Return(added.ID())
+	added.On("IsRunning").Return(false).Once() // not started yet
+	second.On("IsRunning").Return(true)
+
+	_, err := reactor.InitPeer(added)
+	require.NoError(t, err)
+	_, err = reactor.InitPeer(second)
+	require.NoError(t, err)
+	reactor.AddPeer(added)
+	require.True(t, reactor.ids.GetPeer(reactor.ids.GetIDForPeer(added.ID())) == p2p.Peer(added))
+}
