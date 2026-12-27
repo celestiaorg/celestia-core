@@ -131,6 +131,12 @@ func (env *Environment) BroadcastTxCommit(ctx *rpctypes.Context, tx types.Tx) (*
 				TxResult: abci.ExecTxResult{},
 				Hash:     tx.Hash(),
 			}, err
+		case <-ctx.Context().Done(): // The client is gone: release its subscription.
+			return &ctypes.ResultBroadcastTxCommit{
+				CheckTx:  *checkTxRes,
+				TxResult: abci.ExecTxResult{},
+				Hash:     tx.Hash(),
+			}, fmt.Errorf("broadcast confirmation not received: %w", ctx.Context().Err())
 		case <-time.After(env.Config.TimeoutBroadcastTxCommit):
 			err = errors.New("timed out waiting for tx to be included in a block")
 			env.Logger.Error("Error on broadcastTxCommit", "err", err)

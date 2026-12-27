@@ -395,3 +395,43 @@ func TestBroadcastTxSubscriptionsPerIP(t *testing.T) {
 	require.Eventually(t, func() bool { return eventBus.NumClients() == 2 }, 3*time.Second, 10*time.Millisecond,
 		"another IP address has its own limit")
 }
+
+// TestBroadcastTxCancelReleasesSubscription checks that a client that cancels
+// a BroadcastTx call does not keep its subscription until the commit timeout.
+func TestBroadcastTxCancelReleasesSubscription(t *testing.T) {
+	eventBus := types.NewEventBus()
+	require.NoError(t, eventBus.Start())
+	defer func() { require.NoError(t, eventBus.Stop()) }()
+
+	// the transaction passes CheckTx and is never committed
+	mempool := &mocks.Mempool{}
+	mempool.On("CheckTx", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		args.Get(1).(func(*abci.ResponseCheckTx))(&abci.ResponseCheckTx{})
+	}).Return(nil)
+	rpcConfig := cmtcfg.DefaultRPCConfig()
+	rpcConfig.TimeoutBroadcastTxCommit = time.Minute
+	env := &core.Environment{EventBus: eventBus, Mempool: mempool, Config: *rpcConfig, Logger: log.NewNopLogger()}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	RegisterBroadcastAPIServer(server, &broadcastAPI{env: env})
+	go server.Serve(listener) //nolint:errcheck
+	defer server.Stop()
+
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go NewBroadcastAPIClient(conn).BroadcastTx(ctx, &RequestBroadcastTx{Tx: []byte("tx")}) //nolint:errcheck
+	require.Eventually(t, func() bool {
+		return eventBus.NumClientSubscriptions("127.0.0.1") == 1
+	}, 3*time.Second, 10*time.Millisecond, "the call holds one subscription")
+
+	cancel()
+	require.Eventually(t, func() bool {
+		return eventBus.NumClientSubscriptions("127.0.0.1") == 0
+	}, 3*time.Second, 10*time.Millisecond, "a canceled call releases its subscription")
+}
