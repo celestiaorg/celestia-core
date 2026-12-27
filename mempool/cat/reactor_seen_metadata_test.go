@@ -1258,3 +1258,69 @@ func TestReactorSameSequenceClaimsStayBounded(t *testing.T) {
 		}
 	}
 }
+
+// TestReactorAheadDeliveryKeepsOtherSources checks that a peer that raises
+// its own claim while its tx is being requested cannot make the node lose the
+// tx: other peers announced it at the expected sequence, so the node must
+// either have it or still be requesting it after the peer delivers.
+func TestReactorAheadDeliveryKeepsOtherSources(t *testing.T) {
+	signer := []byte("sender-000-0")
+	attackerSigner := []byte("attacker-signer")
+
+	testCases := []struct {
+		name string
+		// sequence is the attacker's second claim.
+		sequence uint64
+	}{
+		{name: "within the buffer window", sequence: 1},
+		{name: "beyond the buffer window", sequence: 1_000_000},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			reactor, pool, app, peers := seenMetadataTestReactor(t, 2)
+			honest, attacker := peers[0], peers[1]
+			app.SetSequence(string(signer), 0)
+			app.SetSequence(string(attackerSigner), 0)
+
+			tx := newDefaultTx("ahead-delivery")
+			key := tx.Key()
+
+			receiveSeenTx(reactor, attacker, key, attackerSigner, 0)
+			require.EqualValues(t, reactor.ids.GetIDForPeer(attacker.ID()), reactor.requests.ForTx(key))
+			receiveSeenTx(reactor, attacker, key, attackerSigner, tc.sequence)
+			receiveSeenTx(reactor, honest, key, signer, 0)
+
+			receiveTx(reactor, attacker, tx)
+
+			require.True(t, pool.Has(key) || reactor.requests.ForTx(key) != 0,
+				"the tx must be in the mempool or requested from the honest peer")
+
+			receiveTx(reactor, honest, tx)
+			require.Equal(t, 1, app.CheckTxCalls())
+			require.True(t, pool.Has(key), "the honest peer's delivery must enter the mempool")
+		})
+	}
+}
+
+// TestReactorAheadDeliveryDoesNotAskPeersWithAheadClaim checks that a tx
+// buffered ahead of its sequence is not requested again from peers that also
+// say it is ahead: they are asked when the gap closes.
+func TestReactorAheadDeliveryDoesNotAskPeersWithAheadClaim(t *testing.T) {
+	reactor, _, app, peers := seenMetadataTestReactor(t, 3)
+	signer := []byte("sender-000-0")
+	app.SetSequence(string(signer), 1)
+
+	tx := newDefaultTx("ahead-claims-only")
+	key := tx.Key()
+
+	receiveSeenTx(reactor, peers[0], key, signer, 3)
+	receiveSeenTx(reactor, peers[1], key, signer, 3)
+	receiveSeenTx(reactor, peers[2], key, []byte("other-signer"), 1_000_000)
+
+	requestTxFromPeer(t, reactor, peers[0], key)
+	receiveTx(reactor, peers[0], tx)
+
+	require.NotNil(t, reactor.receivedBuffer.get(signer, 3))
+	require.Zero(t, reactor.requests.ForTx(key), "peers with a claim ahead of the sequence must not be asked now")
+	require.Zero(t, app.CheckTxCalls())
+}

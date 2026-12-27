@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync/atomic"
 	"time"
 
@@ -380,12 +381,29 @@ func (memR *Reactor) processNowOrBuffer(cachedTx *types.CachedTx, key types.TxKe
 
 	// Ahead of the expected sequence: can't apply yet. Buffer it if it's close
 	// enough to apply later, otherwise drop it (we re-request when the gap closes).
+	ahead := memR.aheadAnnouncers(key)
 	if sequence <= expectedSeq+maxReceivedBufferSize {
 		if memR.receivedBuffer.add(signer, sequence, cachedTx, key, txInfo, string(src.ID())) {
 			memR.mempool.seenTracker.ClearPendingClaim(key, signer, sequence)
 		}
 	}
+	// The claim that holds the tx back is unverified. A peer that did not
+	// claim the tx is ahead may have announced it at its real sequence, so
+	// ask one: the sender's claim alone must not keep the tx out.
+	memR.requestFromNewPeer(key, ahead)
 	return false
+}
+
+// aheadAnnouncers returns the peers whose claim for key is ahead of its
+// signer's expected sequence. They are asked for the tx when the gap closes.
+func (memR *Reactor) aheadAnnouncers(key types.TxKey) map[uint16]struct{} {
+	ahead := make(map[uint16]struct{})
+	for _, claim := range memR.mempool.seenTracker.PendingClaims(key) {
+		if seq, ok := memR.querySequenceFromApplication(claim.signer); ok && claim.sequence > seq {
+			maps.Copy(ahead, claim.announcers)
+		}
+	}
+	return ahead
 }
 
 // respondToPeer looks up the transaction again on each retry. Evicted
@@ -1009,9 +1027,15 @@ func (memR *Reactor) querySequenceFromApplication(signer []byte) (uint64, bool) 
 	return resp.Sequence, true
 }
 
-// findNewPeerToSendTx finds a new peer that has already seen the transaction to
+// findNewPeerToRequestTx finds a new peer that has already seen the transaction to
 // request a transaction from.
 func (memR *Reactor) findNewPeerToRequestTx(txKey types.TxKey) {
+	memR.requestFromNewPeer(txKey, nil)
+}
+
+// requestFromNewPeer requests a tx from a peer that is known to have it and is
+// not in skip.
+func (memR *Reactor) requestFromNewPeer(txKey types.TxKey, skip map[uint16]struct{}) {
 	// ensure that we are connected to peers
 	if memR.ids.Len() == 0 {
 		return
@@ -1024,6 +1048,9 @@ func (memR *Reactor) findNewPeerToRequestTx(txKey types.TxKey) {
 	// Ask peers that announced a claim first, so the delivery is judged by
 	// metadata its sender announced.
 	for _, peerID := range memR.mempool.seenTracker.RequestCandidates(txKey) {
+		if _, skipped := skip[peerID]; skipped {
+			continue
+		}
 		peer := memR.ids.GetPeer(peerID)
 		if peer == nil {
 			continue
