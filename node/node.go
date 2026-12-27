@@ -21,6 +21,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"google.golang.org/grpc"
 
+	abci "github.com/cometbft/cometbft/abci/types"
 	bc "github.com/cometbft/cometbft/blocksync"
 	cfg "github.com/cometbft/cometbft/config"
 	cs "github.com/cometbft/cometbft/consensus"
@@ -409,14 +410,7 @@ func NewNodeWithContext(ctx context.Context,
 		}
 	} else {
 		// State sync skips replay, but the app can still report its release.
-		infoCtx, cancel := context.WithTimeout(ctx, time.Second)
-		info, err := proxyApp.Query().Info(infoCtx, proxy.RequestInfo)
-		cancel()
-		if err != nil {
-			consensusLogger.Debug("Could not read application software version", "err", err)
-		} else {
-			softwareVersion = info.Version
-		}
+		softwareVersion = appSoftwareVersion(ctx, proxyApp.Query(), consensusLogger)
 	}
 
 	// Determine whether we should do block sync. This must happen after the handshake, since the
@@ -1154,6 +1148,34 @@ func (n *Node) IsListening() bool {
 // NodeInfo returns the Node's Info from the Switch.
 func (n *Node) NodeInfo() p2p.NodeInfo {
 	return n.nodeInfo
+}
+
+// appSoftwareVersion asks the app for its release, waiting at most one
+// second. Some ABCI clients ignore the context, so the call runs in its own
+// goroutine and an app that does not answer in time is not waited for.
+func appSoftwareVersion(ctx context.Context, app proxy.AppConnQuery, logger log.Logger) string {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	type result struct {
+		info *abci.ResponseInfo
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		info, err := app.Info(ctx, proxy.RequestInfo)
+		done <- result{info, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			logger.Debug("Could not read application software version", "err", r.err)
+			return ""
+		}
+		return r.info.Version
+	case <-ctx.Done():
+		logger.Debug("Could not read application software version", "err", ctx.Err())
+		return ""
+	}
 }
 
 // nodeSoftwareVersion advertises the ABCI software release in the existing
