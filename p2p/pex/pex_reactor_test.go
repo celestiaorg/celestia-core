@@ -1162,3 +1162,51 @@ func TestReceiveDoesNotBlockOnSlowPeer(t *testing.T) {
 		})
 	}
 }
+
+// TestPEXReactorRelayedOwnAddressKeepsEntry checks that an entry for the
+// sender's own ID in a PEX response does not change the address stored for it.
+func TestPEXReactorRelayedOwnAddressKeepsEntry(t *testing.T) {
+	for _, state := range []string{"new", "old", "banned"} {
+		t.Run(state, func(t *testing.T) {
+			r, book := createReactor(&ReactorConfig{})
+			defer teardownReactor(book)
+
+			peer := p2p.CreateRandomPeer(false)
+			_, stored := p2p.CreateRoutableAddr()
+			_, relayed := p2p.CreateRoutableAddr()
+			stored.ID, relayed.ID = peer.ID(), peer.ID()
+			require.False(t, stored.Equals(relayed))
+			require.NoError(t, book.AddAddress(stored, peer.SocketAddr()))
+			switch state {
+			case "old":
+				book.MarkGood(peer.ID())
+			case "banned":
+				book.MarkBad(stored, 0)
+			}
+
+			r.RequestAddrs(peer)
+			require.NoError(t, r.ReceiveAddrs([]*p2p.NetAddress{relayed}, peer))
+			book.ReinstateBadPeers()
+			require.Equal(t, []*p2p.NetAddress{stored}, book.GetSelection())
+		})
+	}
+}
+
+// TestPEXReactorInboundPeerCorrectsEntry checks that the address an inbound
+// peer reports in the handshake replaces an unverified address stored for it.
+func TestPEXReactorInboundPeerCorrectsEntry(t *testing.T) {
+	r, book := createReactor(&ReactorConfig{})
+	defer teardownReactor(book)
+
+	peer := p2p.CreateRandomPeer(false)
+	own, err := p2p.PeerAddress(peer)
+	require.NoError(t, err)
+	_, stored := p2p.CreateRoutableAddr()
+	stored.ID = peer.ID()
+	require.False(t, stored.Equals(own))
+	_, other := p2p.CreateRoutableAddr()
+	require.NoError(t, book.AddAddress(stored, other))
+
+	r.AddPeer(peer)
+	require.Equal(t, []*p2p.NetAddress{own}, book.GetSelection())
+}
