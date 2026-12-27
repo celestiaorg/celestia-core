@@ -327,9 +327,8 @@ func (voteSet *VoteSet) addVerifiedVote(
 }
 
 // If a peer claims that it has 2/3 majority for given blockKey, call this.
-// NOTE: if there are too many peers, or too much peer churn,
-// this can cause memory issues.
-// TODO: implement ability to remove peers too
+// Call RemovePeerMaj23 when the peer disconnects, so that the number of claims
+// is bounded by the number of connected peers.
 // NOTE: VoteSet must not be nil
 func (voteSet *VoteSet) SetPeerMaj23(peerID P2PID, blockID BlockID) error {
 	if voteSet == nil {
@@ -364,6 +363,33 @@ func (voteSet *VoteSet) SetPeerMaj23(peerID P2PID, blockID BlockID) error {
 		// No need to copy votes, no votes to copy over.
 	}
 	return nil
+}
+
+// RemovePeerMaj23 drops the claim that SetPeerMaj23 recorded for the peer. A
+// block without votes is no longer tracked when no other peer claims it.
+func (voteSet *VoteSet) RemovePeerMaj23(peerID P2PID) {
+	if voteSet == nil {
+		return
+	}
+	voteSet.mtx.Lock()
+	defer voteSet.mtx.Unlock()
+
+	blockID, ok := voteSet.peerMaj23s[peerID]
+	if !ok {
+		return
+	}
+	delete(voteSet.peerMaj23s, peerID)
+
+	blockKey := blockID.Key()
+	if votesByBlock := voteSet.votesByBlock[blockKey]; votesByBlock == nil || !votesByBlock.bitArray.IsEmpty() {
+		return
+	}
+	for _, claimed := range voteSet.peerMaj23s {
+		if claimed.Equals(blockID) {
+			return
+		}
+	}
+	delete(voteSet.votesByBlock, blockKey)
 }
 
 // Implements VoteSetReader.
