@@ -42,7 +42,7 @@ func (bapi *broadcastAPI) BroadcastTx(ctx context.Context, req *RequestBroadcast
 		if host, _, err := net.SplitHostPort(addr); err == nil {
 			addr = host
 		}
-		rpcCtx.HTTPReq = &http.Request{RemoteAddr: addr}
+		rpcCtx.HTTPReq = (&http.Request{RemoteAddr: addr}).WithContext(ctx)
 	}
 	res, err := bapi.env.BroadcastTxCommit(rpcCtx, req.Tx)
 	if err != nil {
