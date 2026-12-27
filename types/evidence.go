@@ -381,6 +381,12 @@ func (l *LightClientAttackEvidence) ValidateBasic() error {
 			l.CommonHeight, l.ConflictingBlock.Height)
 	}
 
+	for idx, val := range l.ByzantineValidators {
+		if val == nil {
+			return fmt.Errorf("byzantine validator %d is nil", idx)
+		}
+	}
+
 	if err := l.ConflictingBlock.ValidateBasic(l.ConflictingBlock.ChainID); err != nil {
 		return fmt.Errorf("invalid conflicting light block: %w", err)
 	}
