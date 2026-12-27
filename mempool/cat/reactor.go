@@ -288,6 +288,13 @@ func (memR *Reactor) InitPeer(peer p2p.Peer) (p2p.Peer, error) {
 	return peer, nil
 }
 
+// AddPeer implements Reactor. The switch calls it only for the connection in
+// its peer set, so the reactor sends to this one. InitPeer can run for a second
+// connection with the same ID that the switch then stops.
+func (memR *Reactor) AddPeer(peer p2p.Peer) {
+	memR.ids.SetPeer(peer)
+}
+
 // RemovePeer implements Reactor. For all current outbound requests to this
 // peer it will find a new peer to rerequest the same transactions.
 func (memR *Reactor) RemovePeer(peer p2p.Peer, reason interface{}) {
