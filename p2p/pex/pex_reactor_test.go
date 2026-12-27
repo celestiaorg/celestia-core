@@ -1246,3 +1246,22 @@ func TestPEXReactorRelayedOwnAddressKeepsEntry(t *testing.T) {
 		})
 	}
 }
+
+// TestPEXReactorInboundPeerCorrectsEntry checks that the address an inbound
+// peer reports in the handshake replaces an unverified address stored for it.
+func TestPEXReactorInboundPeerCorrectsEntry(t *testing.T) {
+	r, book := createReactor(&ReactorConfig{})
+	defer teardownReactor(book)
+
+	peer := p2p.CreateRandomPeer(false)
+	own, err := p2p.PeerAddress(peer)
+	require.NoError(t, err)
+	_, stored := p2p.CreateRoutableAddr()
+	stored.ID = peer.ID()
+	require.False(t, stored.Equals(own))
+	_, other := p2p.CreateRoutableAddr()
+	require.NoError(t, book.AddAddress(stored, other))
+
+	r.AddPeer(peer)
+	require.Equal(t, []*p2p.NetAddress{own}, book.GetSelection())
+}

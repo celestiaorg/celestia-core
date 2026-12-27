@@ -46,6 +46,9 @@ type AddrBook interface {
 
 	// Add and remove an address
 	AddAddress(addr *p2p.NetAddress, src *p2p.NetAddress) error
+	// Add the address that the connected peer src reports for itself. It
+	// replaces an unverified address stored for that peer.
+	AddOwnerAddress(addr *p2p.NetAddress, src *p2p.NetAddress) error
 	RemoveAddress(*p2p.NetAddress)
 
 	// Check if the address is in the book
@@ -214,7 +217,19 @@ func (a *addrBook) AddAddress(addr *p2p.NetAddress, src *p2p.NetAddress) error {
 	a.mtx.Lock()
 	defer a.mtx.Unlock()
 
-	return a.addAddress(addr, src)
+	return a.addAddress(addr, src, false)
+}
+
+// AddOwnerAddress implements AddrBook. It is like AddAddress, but addr is the
+// address that the connected peer src reports for itself in the handshake, so
+// it replaces an address stored for that ID in a new bucket or in the list of
+// banned peers. An address in an old bucket stays, because addr is not
+// verified.
+func (a *addrBook) AddOwnerAddress(addr *p2p.NetAddress, src *p2p.NetAddress) error {
+	a.mtx.Lock()
+	defer a.mtx.Unlock()
+
+	return a.addAddress(addr, src, true)
 }
 
 // RemoveAddress implements AddrBook - removes the address from the book.
@@ -573,8 +588,9 @@ func (a *addrBook) pickOldest(bucketType byte, bucketIdx int) *knownAddress {
 }
 
 // adds the address to a "new" bucket. if its already in one,
-// it only adds it probabilistically
-func (a *addrBook) addAddress(addr, src *p2p.NetAddress) error {
+// it only adds it probabilistically. If owner is true, src is the connected
+// peer and addr is the address it reports for itself.
+func (a *addrBook) addAddress(addr, src *p2p.NetAddress, owner bool) error {
 	if addr == nil || src == nil {
 		return ErrAddrBookNilAddr{addr, src}
 	}
@@ -601,9 +617,8 @@ func (a *addrBook) addAddress(addr, src *p2p.NetAddress) error {
 	}
 
 	// src is the peer we are connected to, so its ID is authenticated. Only the
-	// owner of an ID may change the address stored for it. The caller must not
-	// pass an address that the owner only relayed.
-	fromOwner := addr.ID == src.ID
+	// owner of an ID may change the address stored for it.
+	fromOwner := owner && addr.ID == src.ID
 
 	if ka, ok := a.badPeers[addr.ID]; ok {
 		if fromOwner && !ka.Addr.Equals(addr) {
@@ -616,7 +631,9 @@ func (a *addrBook) addAddress(addr, src *p2p.NetAddress) error {
 	}
 
 	ka := a.addrLookup[addr.ID]
-	if ka != nil && fromOwner && !ka.Addr.Equals(addr) {
+	// An old address was good and addr is not verified, so only a new address
+	// is replaced.
+	if ka != nil && fromOwner && ka.isNew() && !ka.Addr.Equals(addr) {
 		a.removeFromAllBuckets(ka)
 		ka = nil
 	}

@@ -362,10 +362,10 @@ func TestAddrBookHasAddress(t *testing.T) {
 	assert.False(t, book.HasAddress(addr))
 }
 
-// TestAddrBookOwnerCorrectsItsAddress checks that the address stored for an ID
-// is replaced by the one its owner reports, and only by that one.
+// TestAddrBookOwnerCorrectsItsAddress checks that an unverified address stored
+// for an ID is replaced by the one its owner reports, and only by that one.
 func TestAddrBookOwnerCorrectsItsAddress(t *testing.T) {
-	for _, state := range []string{"new", "old", "banned", "banned old"} {
+	for _, state := range []string{"new", "banned", "banned old"} {
 		t.Run(state, func(t *testing.T) {
 			fname := createTempFileName("addrbook_test")
 			defer deleteTempFile(fname)
@@ -390,7 +390,7 @@ func TestAddrBookOwnerCorrectsItsAddress(t *testing.T) {
 			}
 
 			_ = book.AddAddress(relayed, other)
-			err := book.AddAddress(own, socket)
+			err := book.AddOwnerAddress(own, socket)
 			if banned {
 				require.IsType(t, ErrAddressBanned{}, err, "the ban is kept")
 				require.Zero(t, book.Size())
@@ -423,8 +423,52 @@ func TestAddrBookUnusableOwnAddressKeepsEntry(t *testing.T) {
 	require.NoError(t, book.AddAddress(stored, randIPv4Address(t)))
 	private := p2p.NewNetAddressIPPort(net.IPv4(192, 168, 1, 1), 26656)
 	private.ID = stored.ID
-	require.IsType(t, ErrAddrBookNonRoutable{}, book.AddAddress(private, private))
+	require.IsType(t, ErrAddrBookNonRoutable{}, book.AddOwnerAddress(private, private))
 	require.Equal(t, []*p2p.NetAddress{stored}, book.GetSelection())
+}
+
+// TestAddrBookOwnerKeepsOldEntry checks that the address the owner reports
+// does not replace an address in an old bucket. The reported address is not
+// verified, and the stored one was good.
+func TestAddrBookOwnerKeepsOldEntry(t *testing.T) {
+	fname := createTempFileName("addrbook_test")
+	defer deleteTempFile(fname)
+	book := NewAddrBook(fname, true)
+	book.SetLogger(log.TestingLogger())
+
+	stored, own, socket := randIPv4Address(t), randIPv4Address(t), randIPv4Address(t)
+	own.ID, socket.ID = stored.ID, stored.ID
+	require.NoError(t, book.AddAddress(stored, randIPv4Address(t)))
+	book.MarkGood(stored.ID)
+	require.True(t, book.IsGood(stored))
+
+	require.NoError(t, book.AddOwnerAddress(own, socket))
+	require.True(t, book.IsGood(stored))
+	require.Equal(t, []*p2p.NetAddress{stored}, book.GetSelection())
+}
+
+// TestAddrBookAddAddressKeepsEntry checks that AddAddress does not replace a
+// stored address, also when the source has the ID of the address.
+func TestAddrBookAddAddressKeepsEntry(t *testing.T) {
+	for _, state := range []string{"new", "banned"} {
+		t.Run(state, func(t *testing.T) {
+			fname := createTempFileName("addrbook_test")
+			defer deleteTempFile(fname)
+			book := NewAddrBook(fname, true)
+			book.SetLogger(log.TestingLogger())
+
+			stored, relayed, socket := randIPv4Address(t), randIPv4Address(t), randIPv4Address(t)
+			relayed.ID, socket.ID = stored.ID, stored.ID
+			require.NoError(t, book.AddAddress(stored, randIPv4Address(t)))
+			if state == "banned" {
+				book.MarkBad(stored, 0)
+			}
+
+			_ = book.AddAddress(relayed, socket)
+			book.ReinstateBadPeers()
+			require.Equal(t, []*p2p.NetAddress{stored}, book.GetSelection())
+		})
+	}
 }
 
 func testCreatePrivateAddrs(t *testing.T, numAddrs int) ([]*p2p.NetAddress, []string) {
