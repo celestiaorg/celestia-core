@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -19,6 +20,19 @@ import (
 )
 
 // FIXME These tests should not rely on .(*addrBook) assertions
+
+// TestAddrBookStopWaitsForSave checks that the book makes its last write to
+// the file before Stop returns.
+func TestAddrBookStopWaitsForSave(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "addrbook.json")
+	book := NewAddrBook(file, false)
+	book.SetLogger(log.TestingLogger())
+
+	require.NoError(t, book.Start())
+	require.NoFileExists(t, file)
+	require.NoError(t, book.Stop())
+	require.FileExists(t, file)
+}
 
 func TestAddrBookSaveLoad(t *testing.T) {
 	fname := createTempFileName("addrbook_test")

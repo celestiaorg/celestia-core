@@ -29,22 +29,6 @@ func init() {
 	cfg.AllowDuplicateIP = true
 }
 
-// TestPEXReactorStopWaitsForAddrBook checks that the address book makes its
-// last write to the file before Stop returns.
-func TestPEXReactorStopWaitsForAddrBook(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "addrbook.json")
-	book := NewAddrBook(file, false)
-	book.SetLogger(log.TestingLogger())
-	r := NewReactor(book, &ReactorConfig{})
-	r.SetLogger(log.TestingLogger())
-	createSwitchAndAddReactors(r)
-
-	require.NoError(t, r.Start())
-	require.NoFileExists(t, file)
-	require.NoError(t, r.Stop())
-	require.FileExists(t, file)
-}
-
 func TestPEXReactorBasic(t *testing.T) {
 	r, book := createReactor(&ReactorConfig{})
 	defer teardownReactor(book)
