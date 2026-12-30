@@ -335,18 +335,25 @@ func (p *peer) Status() cmtconn.ConnectionStatus {
 // send queue is full after timeout, specified by MConnection.
 func (p *peer) Send(e Envelope) bool {
 	if e.Lazy {
-		return p.send(e.ChannelID, e.Message, p.mconn.SendLazy)
+		return p.send(e.ChannelID, e.Message, false, p.mconn.SendLazy)
 	}
-	return p.send(e.ChannelID, e.Message, p.mconn.Send)
+	return p.send(e.ChannelID, e.Message, false, p.mconn.Send)
 }
 
 // TrySend msg bytes to the channel identified by chID byte. Immediately returns
 // false if the send queue is full.
 func (p *peer) TrySend(e Envelope) bool {
-	return p.send(e.ChannelID, e.Message, p.mconn.TrySend)
+	return p.send(e.ChannelID, e.Message, true, p.mconn.TrySend)
 }
 
-func (p *peer) send(chID byte, msg proto.Message, sendFunc func(byte, []byte) bool) bool {
+// send encodes msg and passes it to sendFunc. With checkRoom, it returns false
+// without encoding if the queue has no room for msg.
+func (p *peer) send(
+	chID byte,
+	msg proto.Message,
+	checkRoom bool,
+	sendFunc func(byte, []byte) bool,
+) bool {
 	if !p.IsRunning() {
 		return false
 	} else if !p.hasChannel(chID) {
@@ -356,7 +363,11 @@ func (p *peer) send(chID byte, msg proto.Message, sendFunc func(byte, []byte) bo
 	if w, ok := msg.(Wrapper); ok {
 		msg = w.Wrap()
 	}
-	msgBytes, err := proto.Marshal(msg)
+	size := proto.Size(msg)
+	if checkRoom && !p.mconn.CanSend(chID, size) {
+		return false
+	}
+	msgBytes, err := marshalSized(msg, size)
 	if err != nil {
 		p.Logger.Error("marshaling message to send", "error", err)
 		return false
@@ -372,6 +383,20 @@ func (p *peer) send(chID byte, msg proto.Message, sendFunc func(byte, []byte) bo
 		p.metrics.MessageSendBytesTotal.With(labels...).Add(float64(len(msgBytes)))
 	}
 	return res
+}
+
+// marshalSized is proto.Marshal for a msg whose size is known, without sizing it again.
+func marshalSized(msg proto.Message, size int) ([]byte, error) {
+	m, ok := msg.(interface{ MarshalToSizedBuffer([]byte) (int, error) })
+	if !ok {
+		return proto.Marshal(msg)
+	}
+	bz := make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(bz)
+	if err != nil {
+		return nil, err
+	}
+	return bz[size-n:], nil
 }
 
 // Get the data for a given key.
@@ -431,12 +456,13 @@ func (p *peer) RemoteAddr() net.Addr {
 	return p.peerConn.conn.RemoteAddr() //nolint:staticcheck
 }
 
-// CanSend returns true if the send queue is not full, false otherwise.
-func (p *peer) CanSend(chID byte) bool {
+// CanSend reports whether TrySend of a message of size bytes on chID would
+// find room now.
+func (p *peer) CanSend(chID byte, size int) bool {
 	if !p.IsRunning() {
 		return false
 	}
-	return p.mconn.CanSend(chID)
+	return p.mconn.CanSend(chID, size)
 }
 
 //---------------------------------------------------

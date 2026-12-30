@@ -103,7 +103,7 @@ func TestMConnectionSend(t *testing.T) {
 	if err != nil {
 		t.Error(err)
 	}
-	assert.True(t, mconn.CanSend(0x01))
+	assert.True(t, mconn.CanSend(0x01, 0))
 
 	msg = []byte("Spider-Man")
 	assert.True(t, mconn.TrySend(0x01, msg))
@@ -112,7 +112,7 @@ func TestMConnectionSend(t *testing.T) {
 		t.Error(err)
 	}
 
-	assert.False(t, mconn.CanSend(0x05), "CanSend should return false because channel is unknown")
+	assert.False(t, mconn.CanSend(0x05, 0), "CanSend should return false because channel is unknown")
 	assert.False(t, mconn.Send(0x05, []byte("Absorbing Man")), "Send should return false because channel is unknown")
 }
 
@@ -556,14 +556,14 @@ func TestMConnectionTrySend(t *testing.T) {
 	assert.True(t, mconn.TrySend(0x01, msg))
 	_, err = server.Read(make([]byte, len(msg)))
 	require.NoError(t, err)
-	assert.True(t, mconn.CanSend(0x01))
+	assert.True(t, mconn.CanSend(0x01, 0))
 	assert.True(t, mconn.TrySend(0x01, msg))
-	assert.False(t, mconn.CanSend(0x01))
+	assert.False(t, mconn.CanSend(0x01, 0))
 	go func() {
 		mconn.TrySend(0x01, msg)
 		resultCh <- "TrySend"
 	}()
-	assert.False(t, mconn.CanSend(0x01))
+	assert.False(t, mconn.CanSend(0x01, 0))
 	assert.False(t, mconn.TrySend(0x01, msg))
 	assert.Equal(t, "TrySend", <-resultCh)
 }
