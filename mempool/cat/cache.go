@@ -31,6 +31,9 @@ type SeenTracker struct {
 	pendingTxsBySigner map[string][]*PendingTxInfo
 	// txCountByPeer tracks per-peer entries so one peer cannot pin unbounded tx keys.
 	txCountByPeer map[uint16]int
+	// claimsBySignerPeer counts, per signer queue, the claims each peer
+	// announces, for eviction from a full queue.
+	claimsBySignerPeer map[string]map[uint16]int
 
 	perPeerLimit   int
 	perSignerLimit int
@@ -156,6 +159,7 @@ func NewSeenTracker() *SeenTracker {
 		txByKey:            make(map[types.TxKey]*SeenEntry),
 		pendingTxsBySigner: make(map[string][]*PendingTxInfo),
 		txCountByPeer:      make(map[uint16]int),
+		claimsBySignerPeer: make(map[string]map[uint16]int),
 		perPeerLimit:       seenPerPeerLimit,
 		perSignerLimit:     seenPerSignerLimit,
 		clock:              clock.New(),
@@ -218,17 +222,17 @@ func (s *SeenTracker) recordClaimLocked(entry *SeenEntry, peer uint16, signer []
 			continue
 		}
 		if claim.announcedBy(peer) {
-			delete(claim.announcers, peer)
+			s.unannounceLocked(claim, peer)
 			if len(claim.announcers) == 0 {
 				s.dropClaimLocked(claim)
 			}
 		}
 	}
 	if match == nil && create {
-		match = s.indexClaimLocked(entry, signer, sequence)
+		match = s.indexClaimLocked(entry, peer, signer, sequence)
 	}
 	if match != nil {
-		match.announcers[peer] = struct{}{}
+		s.announceLocked(match, peer)
 	}
 	s.trimClaimsLocked(entry)
 }
@@ -280,21 +284,28 @@ func (s *SeenTracker) addPeerToEntryLocked(entry *SeenEntry, peer uint16) bool {
 	return true
 }
 
-// indexClaimLocked queues a new claim for entry by signer/sequence and
-// returns it. If the signer queue is full, only the lowest sequences stay
-// queued; it returns nil if the new claim is not one of them.
-func (s *SeenTracker) indexClaimLocked(entry *SeenEntry, signer []byte, sequence uint64) *PendingTxInfo {
+// indexClaimLocked queues peer's new claim for entry by signer/sequence and
+// returns it. Claims at the same sequence queue in arrival order. If the
+// signer queue is full, a claim is evicted to make room (see
+// evictionCandidateLocked); it returns nil if that would be the new claim.
+func (s *SeenTracker) indexClaimLocked(entry *SeenEntry, peer uint16, signer []byte, sequence uint64) *PendingTxInfo {
 	signerKey := string(signer)
 	queue := s.pendingTxsBySigner[signerKey]
 
 	insertIdx := sort.Search(len(queue), func(i int) bool {
-		return queue[i].sequence >= sequence
+		return queue[i].sequence > sequence
 	})
 
-	// very last entry of the queue
-	wouldAppendToQueue := insertIdx == len(queue)
-	if len(queue) >= s.perSignerLimit && wouldAppendToQueue {
-		return nil
+	if len(queue) >= s.perSignerLimit {
+		victim := evictionCandidate(queue, insertIdx, peer, s.claimsBySignerPeer[signerKey])
+		if victim < 0 {
+			return nil
+		}
+		s.dropClaimLocked(queue[victim])
+		queue = s.pendingTxsBySigner[signerKey]
+		if victim < insertIdx {
+			insertIdx--
+		}
 	}
 
 	claim := &PendingTxInfo{
@@ -305,18 +316,78 @@ func (s *SeenTracker) indexClaimLocked(entry *SeenEntry, signer []byte, sequence
 		entry:      entry,
 	}
 	entry.claims = append(entry.claims, claim)
-
-	// insert future tx into the queue
-	queue = slices.Insert(queue, insertIdx, claim)
-
-	// if queue is over limit, trim from the end (highest sequence)
-	for len(queue) > s.perSignerLimit {
-		last := queue[len(queue)-1]
-		last.entry.removeClaim(last)
-		queue = queue[:len(queue)-1]
-	}
-	s.pendingTxsBySigner[signerKey] = queue
+	s.pendingTxsBySigner[signerKey] = slices.Insert(queue, insertIdx, claim)
 	return claim
+}
+
+// evictionCandidate picks the claim to drop from a full signer queue when
+// peer's new claim would go at insertIdx: the highest-sequence claim, the new
+// one included, whose announcers all back the most claims in the queue
+// (claims counts each peer's claims in it). So a peer can only displace its
+// own claims, or those of a peer backing as many, and a peer alone in the
+// queue keeps the lowest sequences as before. It returns -1 for the new claim.
+func evictionCandidate(queue []*PendingTxInfo, insertIdx int, peer uint16, claims map[uint16]int) int {
+	backed := func(p uint16) int {
+		if p == peer {
+			return claims[p] + 1
+		}
+		return claims[p]
+	}
+	most := backed(peer)
+	for p := range claims {
+		most = max(most, backed(p))
+	}
+	heaviest := func(claim *PendingTxInfo) bool {
+		for announcer := range claim.announcers {
+			if backed(announcer) < most {
+				return false
+			}
+		}
+		return true
+	}
+	for i := len(queue); i >= 0; i-- {
+		if i < len(queue) && heaviest(queue[i]) {
+			return i
+		}
+		if i == insertIdx && backed(peer) == most {
+			return -1
+		}
+	}
+	// Every claim is shared with a lighter peer: keep the lowest sequences.
+	if insertIdx == len(queue) {
+		return -1
+	}
+	return len(queue) - 1
+}
+
+// announceLocked records that peer announces claim.
+func (s *SeenTracker) announceLocked(claim *PendingTxInfo, peer uint16) {
+	if claim.announcedBy(peer) {
+		return
+	}
+	claim.announcers[peer] = struct{}{}
+	counts := s.claimsBySignerPeer[claim.signerKey]
+	if counts == nil {
+		counts = make(map[uint16]int)
+		s.claimsBySignerPeer[claim.signerKey] = counts
+	}
+	counts[peer]++
+}
+
+// unannounceLocked withdraws peer's announcement of claim.
+func (s *SeenTracker) unannounceLocked(claim *PendingTxInfo, peer uint16) {
+	if !claim.announcedBy(peer) {
+		return
+	}
+	delete(claim.announcers, peer)
+	counts := s.claimsBySignerPeer[claim.signerKey]
+	counts[peer]--
+	if counts[peer] <= 0 {
+		delete(counts, peer)
+	}
+	if len(counts) == 0 {
+		delete(s.claimsBySignerPeer, claim.signerKey)
+	}
 }
 
 // removeClaim unlinks claim from the entry, without touching the queue.
@@ -326,6 +397,9 @@ func (e *SeenEntry) removeClaim(claim *PendingTxInfo) {
 
 // dropClaimLocked removes claim from its signer queue and from its entry.
 func (s *SeenTracker) dropClaimLocked(claim *PendingTxInfo) {
+	for peer := range claim.announcers {
+		s.unannounceLocked(claim, peer)
+	}
 	queue := slices.DeleteFunc(s.pendingTxsBySigner[claim.signerKey], func(c *PendingTxInfo) bool { return c == claim })
 	if len(queue) == 0 {
 		delete(s.pendingTxsBySigner, claim.signerKey)
@@ -384,7 +458,7 @@ func (s *SeenTracker) ClearPendingClaimFrom(txKey types.TxKey, peer uint16) {
 		return
 	}
 	if claim := entry.claimFrom(peer); claim != nil {
-		delete(claim.announcers, peer)
+		s.unannounceLocked(claim, peer)
 		if len(claim.announcers) == 0 {
 			s.dropClaimLocked(claim)
 		}
@@ -575,6 +649,7 @@ func (s *SeenTracker) Reset() {
 	s.txByKey = make(map[types.TxKey]*SeenEntry)
 	s.pendingTxsBySigner = make(map[string][]*PendingTxInfo)
 	s.txCountByPeer = make(map[uint16]int)
+	s.claimsBySignerPeer = make(map[string]map[uint16]int)
 }
 
 // PendingTxsForSigner returns that signer's future txs in sequence order,
@@ -655,7 +730,7 @@ func (s *SeenTracker) RemovePeerFromTx(txKey types.TxKey, peer uint16) {
 // announcers are dropped only to keep claims from outnumbering peers.
 func (s *SeenTracker) removeAnnouncerLocked(entry *SeenEntry, peer uint16) {
 	if claim := entry.claimFrom(peer); claim != nil {
-		delete(claim.announcers, peer)
+		s.unannounceLocked(claim, peer)
 	}
 	s.trimClaimsLocked(entry)
 }
