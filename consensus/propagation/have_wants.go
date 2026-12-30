@@ -578,7 +578,9 @@ func (blockProp *Reactor) handleWants(peer p2p.ID, wants *proptypes.WantParts) {
 		meta := blockProp.store.LoadBlockMeta(height)
 		has = meta == nil || (parts.IsComplete() && parts.Original().Header().Equals(meta.BlockID.PartSetHeader))
 	}
-	if !has && wants.Prove && committed {
+	// a tip want (no proofs asked) for the round a height was committed at is served from
+	// the store too, with proofs, which the requester accepts; else it would be dropped.
+	if !has && (wants.Prove && committed || !wants.Prove && blockProp.committedAt(height, round)) {
 		blockProp.handleStoredWants(p, wants)
 		return
 	}
@@ -603,42 +605,38 @@ func (blockProp *Reactor) handleWants(peer p2p.ID, wants *proptypes.WantParts) {
 		return
 	}
 
-	// Skip the parts this peer was already sent MaxServesPerPart times.
-	blockHash := parts.Original().Header().Hash
-	toSend := p.UnservedParts(height, cachedRound, blockHash, canSend)
-
 	// Only keep per-peer request state for a proposal cached at exactly this
 	// height and round, which pruning bounds. Wants answered from the block
 	// store are served without it, as they may name any round. If the peer
 	// state caps refuse the counter, serve the want without it as well.
 	untrackedRemaining := int(wants.MissingPartsCount)
 	tracked := blockProp.hasCachedRound(height, round) && p.SetRemainingRequests(height, round, untrackedRemaining)
-	var sentParts []int
-	for _, partIndex := range toSend.GetTrueIndices() {
+	p.serveMtx.Lock()
+	srv := newPartServer(p, height, cachedRound, parts.Original().Header().Hash, int(parts.Total()))
+	for _, partIndex := range canSend.GetTrueIndices() {
 		if tracked && p.GetRemainingRequests(height, round) <= 0 || !tracked && untrackedRemaining <= 0 {
 			break
 		}
 		part, _ := parts.GetPart(uint32(partIndex))
-		rpart := &propproto.RecoveryPart{
-			Height: height,
-			Round:  round,
-			Index:  uint32(partIndex),
-			Data:   part.Bytes,
-		}
-		if wants.Prove {
-			rpart.Proof = *part.Proof.ToProto()
-		}
-		e := p2p.Envelope{
-			ChannelID: DataChannel,
-			Message:   rpart,
-		}
-
+		res := srv.send(partIndex, func() *propproto.RecoveryPart {
+			rpart := &propproto.RecoveryPart{
+				Height: height,
+				Round:  round,
+				Index:  uint32(partIndex),
+				Data:   part.Bytes,
+			}
+			if wants.Prove {
+				rpart.Proof = *part.Proof.ToProto()
+			}
+			return rpart
+		})
 		// The peer's send queue is full, so stop.
-		if !p.peer.TrySend(e) {
-			blockProp.Logger.Debug("failed to send part", "peer", peer, "height", height, "round", round, "part", partIndex)
+		if res == stopped {
 			break
 		}
-		sentParts = append(sentParts, partIndex)
+		if res == refused {
+			continue
+		}
 		if tracked {
 			p.DecreaseRemainingRequests(height, round, 1)
 		} else {
@@ -647,7 +645,7 @@ func (blockProp *Reactor) handleWants(peer p2p.ID, wants *proptypes.WantParts) {
 		// p.SetHave(height, round, int(partIndex))
 		schema.WriteBlockPart(blockProp.traceClient, height, round, part.Index, wants.Prove, string(peer), schema.Upload)
 	}
-	p.RecordServedParts(height, cachedRound, blockHash, sentParts)
+	p.serveMtx.Unlock()
 
 	// for parts that we don't have, but they still want, store the wants.
 	stillMissing := wants.Parts.Sub(canSend)
@@ -681,6 +679,10 @@ func (blockProp *Reactor) handleStoredWants(p *PeerState, wants *proptypes.WantP
 	// The peer chooses the round, so count its remaining requests locally
 	// instead of in its PeerState, which pruning would not bound.
 	remaining := int(wants.MissingPartsCount)
+	p.serveMtx.Lock()
+	defer p.serveMtx.Unlock()
+	srv := newPartServer(p, height, round, meta.BlockID.PartSetHeader.Hash, total)
+	srv.stored, srv.capped, srv.budget = true, false, blockProp.storedPartsBudget
 	for _, partIndex := range wants.Parts.GetTrueIndices() {
 		// Indices are ascending, so the rest are parity parts.
 		if partIndex >= total {
@@ -689,32 +691,41 @@ func (blockProp *Reactor) handleStoredWants(p *PeerState, wants *proptypes.WantP
 		if remaining <= 0 {
 			break
 		}
-		if !blockProp.storedPartsBudget.allow() {
-			blockProp.Logger.Debug("stored parts budget exhausted", "peer", peer, "height", height)
-			break
-		}
-		part := blockProp.store.LoadBlockPart(height, partIndex)
-		if part == nil {
-			blockProp.Logger.Error("stored block part not found", "height", height, "part", partIndex)
-			return
-		}
-		e := p2p.Envelope{
-			ChannelID: DataChannel,
-			Message: &propproto.RecoveryPart{
+		res := srv.send(partIndex, func() *propproto.RecoveryPart {
+			part := blockProp.store.LoadBlockPart(height, partIndex)
+			if part == nil {
+				blockProp.Logger.Error("stored block part not found", "height", height, "part", partIndex)
+				return nil
+			}
+			return &propproto.RecoveryPart{
 				Height: height,
 				Round:  round,
 				Index:  part.Index,
 				Data:   part.Bytes,
 				Proof:  *part.Proof.ToProto(),
-			},
-		}
-		if !p.peer.TrySend(e) {
-			blockProp.Logger.Debug("failed to send stored part", "peer", peer, "height", height, "part", partIndex)
+			}
+		})
+		if res == stopped {
 			break
 		}
+		if res == refused {
+			continue
+		}
 		remaining--
-		schema.WriteBlockPart(blockProp.traceClient, height, round, part.Index, true, string(peer), schema.Upload)
+		schema.WriteBlockPart(blockProp.traceClient, height, round, uint32(partIndex), true, string(peer), schema.Upload)
 	}
+}
+
+// committedAt reports whether this node committed the block at height in round.
+func (blockProp *Reactor) committedAt(height int64, round int32) bool {
+	if height > blockProp.store.Height() {
+		return false
+	}
+	commit := blockProp.store.LoadSeenCommit(height)
+	if commit == nil {
+		commit = blockProp.store.LoadBlockCommit(height)
+	}
+	return commit != nil && commit.Round == round
 }
 
 // handleRecoveryPart is called when a peer sends a block part message. This is used
@@ -937,51 +948,66 @@ func (blockProp *Reactor) admitPart(p *PeerState, part *proptypes.RecoveryPart) 
 // clearWants checks the wantState to see if any peers want the given part, if
 // so, it attempts to send them that part.
 func (blockProp *Reactor) clearWants(part *proptypes.RecoveryPart, proof merkle.Proof) {
+	var (
+		blockHash []byte
+		size      int
+		catchup   bool
+	)
 	for _, peer := range blockProp.getPeers() {
-		if peer.WantsPart(part.Height, part.Round, part.Index) {
-			if peer.GetRemainingRequests(part.Height, part.Round) <= 0 {
-				continue
-			}
-			e := p2p.Envelope{
-				ChannelID: DataChannel,
-				Message: &propproto.RecoveryPart{
-					Height: part.Height,
-					Round:  part.Round,
-					Index:  part.Index,
-					Data:   part.Data,
-					Proof: crypto.Proof{
-						Total:    proof.Total,
-						Index:    proof.Index,
-						LeafHash: proof.LeafHash,
-						Aunts:    proof.Aunts,
-					},
-				},
-			}
-
-			if !peer.peer.TrySend(e) {
-				blockProp.Logger.Error("failed to send part", "peer", peer.peer.ID(), "height", part.Height, "round", part.Round, "part", part.Index)
-				continue
-			}
-
-			err := peer.SetHave(part.Height, part.Round, int(part.Index))
-			if err != nil {
-				continue
-			}
-
-			err = peer.SetWant(part.Height, part.Round, int(part.Index), false)
-			if err != nil {
-				continue
-			}
-
-			catchup := false
+		if !peer.WantsPart(part.Height, part.Round, part.Index) {
+			continue
+		}
+		if blockHash == nil {
 			blockProp.pmtx.Lock()
-			if part.Height < blockProp.height {
-				catchup = true
+			prop := blockProp.proposals[part.Height][part.Round]
+			if prop != nil {
+				blockHash, size = prop.block.Original().Header().Hash, int(prop.block.Total())
 			}
-
+			catchup = part.Height < blockProp.height
 			blockProp.pmtx.Unlock()
-			peer.DecreaseRemainingRequests(part.Height, part.Round, 1)
+			if blockHash == nil {
+				return
+			}
+		}
+		if blockProp.serveParkedWant(peer, part, proof, blockHash, size) {
 			schema.WriteBlockPart(blockProp.traceClient, part.Height, part.Round, part.Index, catchup, string(peer.peer.ID()), schema.Upload)
 		}
 	}
+}
+
+// serveParkedWant sends part to a peer that wants it and clears the want, also when
+// a copy is already queued to the peer. It reports whether the part was sent.
+func (blockProp *Reactor) serveParkedWant(peer *PeerState, part *proptypes.RecoveryPart, proof merkle.Proof, blockHash []byte, size int) bool {
+	peer.serveMtx.Lock()
+	defer peer.serveMtx.Unlock()
+	// another clearWants may have served the want since clearWants checked it.
+	if !peer.WantsPart(part.Height, part.Round, part.Index) || peer.GetRemainingRequests(part.Height, part.Round) <= 0 {
+		return false
+	}
+	srv := newPartServer(peer, part.Height, part.Round, blockHash, size)
+	res := srv.send(int(part.Index), func() *propproto.RecoveryPart {
+		return &propproto.RecoveryPart{
+			Height: part.Height,
+			Round:  part.Round,
+			Index:  part.Index,
+			Data:   part.Data,
+			Proof: crypto.Proof{
+				Total:    proof.Total,
+				Index:    proof.Index,
+				LeafHash: proof.LeafHash,
+				Aunts:    proof.Aunts,
+			},
+		}
+	})
+	if res == stopped {
+		return false
+	}
+	if res == served && peer.SetHave(part.Height, part.Round, int(part.Index)) != nil {
+		return false
+	}
+	if peer.SetWant(part.Height, part.Round, int(part.Index), false) != nil {
+		return false
+	}
+	peer.DecreaseRemainingRequests(part.Height, part.Round, 1)
+	return res == served
 }
