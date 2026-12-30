@@ -175,34 +175,25 @@ func (s *GRPCSuite) TestStatus() {
 func (s *GRPCSuite) TestSubscribeNewHeights() {
 	t := s.T()
 	client := setupClient(t)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	stream, err := client.SubscribeNewHeights(ctx, &coregrpc.SubscribeNewHeightsRequest{})
 	require.NoError(t, err)
 
-	go func() {
-		listenedHeightsCount := 0
-		defer func() {
-			assert.Greater(t, listenedHeightsCount, 0)
-		}()
-		for {
-			res, err := stream.Recv()
-			if ctx.Err() != nil {
-				return
-			}
-			require.NoError(t, err)
-			require.Greater(t, res.Height, int64(0))
-			meta := s.env.BlockStore.LoadBlockMeta(res.Height)
-			require.NotNil(t, meta)
-			assert.Equal(t, meta.BlockID.Hash.Bytes(), res.Hash)
-			assert.True(t, res.Time.Equal(meta.Header.Time), "got %v want %v", res.Time, meta.Header.Time)
-			// Solo-validator test node never enters blocksync, so CatchingUp stays false.
-			assert.False(t, res.CatchingUp)
-			listenedHeightsCount++
-		}
-	}()
-
-	time.Sleep(5 * time.Second)
+	// CatchingUp is not checked: it is also true while block propagation has
+	// an unfinished height, which includes the proposer's own next proposal.
+	const wantHeights = 3
+	var lastHeight int64
+	for i := 0; i < wantHeights; i++ {
+		res, err := stream.Recv()
+		require.NoError(t, err)
+		require.Greater(t, res.Height, lastHeight)
+		lastHeight = res.Height
+		meta := s.env.BlockStore.LoadBlockMeta(res.Height)
+		require.NotNil(t, meta)
+		assert.Equal(t, meta.BlockID.Hash.Bytes(), res.Hash)
+		assert.True(t, res.Time.Equal(meta.Header.Time), "got %v want %v", res.Time, meta.Header.Time)
+	}
 }
 
 type blockResponse interface {
