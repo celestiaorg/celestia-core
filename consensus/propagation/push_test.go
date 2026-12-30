@@ -226,6 +226,25 @@ func TestRequestPartsRollsBackFailedSend(t *testing.T) {
 	require.Equal(t, []int{0, 1}, requests.GetTrueIndices())
 }
 
+// TestRequestPartsRollsBackClaimTimes asserts that a failed send to a peer holding no
+// requests leaves the times a claim is measured from as they were.
+func TestRequestPartsRollsBackClaimTimes(t *testing.T) {
+	peer := &mocks.Peer{}
+	peer.On("TrySend", mock.Anything).Return(false)
+	p := newPeerState(context.Background(), peer, log.NewNopLogger())
+	p.AddRequests(1, 0, createBitArray(4, []int{0}))
+	rdata := p.state[1][0]
+	rdata.requests.SetIndex(0, false) // none held, so the call restarts every time
+	past := time.Now().Add(-time.Hour)
+	rdata.requestedAt, rdata.askedAt, rdata.busySince = past, past, past
+
+	require.False(t, p.RequestParts(1, 0, createBitArray(4, []int{1}), p2p.Envelope{}))
+	require.Equal(t, past, rdata.requestedAt)
+	require.Equal(t, past, rdata.askedAt)
+	require.Equal(t, past, rdata.busySince)
+	require.True(t, rdata.requests.IsEmpty())
+}
+
 func TestLateReplyAfterRequestExpiredIsAccepted(t *testing.T) {
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
