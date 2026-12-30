@@ -85,8 +85,8 @@ github.com/ashanbrown/forbidigo/v2 v2.3.1 h1:KAZijvQ7zeIBKbhikT4jCm0TLYXC4u78bTi
 github.com/ashanbrown/forbidigo/v2 v2.3.1/go.mod h1:2QDkLTzU6TV937eFROamXrW92M3paehdae4HCDCOZCM=
 github.com/ashanbrown/makezero/v2 v2.2.1 h1:A7uU8dgB1PA9aelTxHMfHIQ8Qev8AB3JLxJUBUsejqM=
 github.com/ashanbrown/makezero/v2 v2.2.1/go.mod h1:aEGT/9q3S8DHeE57C88z2a6xydvgx8J5hgXIGWgo0MY=
-github.com/aws/aws-sdk-go-v2 v1.51.0 h1:YgeTMmAOHJmbxHhosw6etjGEKjceZZ82MsSBeSFJSMg=
-github.com/aws/aws-sdk-go-v2 v1.51.0/go.mod h1:mqpP5DVsc4MthqzeVMC+f2KBfAnF0wJxjw5FND0SMes=
+github.com/aws/aws-sdk-go-v2 v1.51.2 h1:qctFgj+9zkrTcCOqHm5ZlrXToyVXLPUYF2uFSO4ZGfY=
+github.com/aws/aws-sdk-go-v2 v1.51.2/go.mod h1:w2QxbADxvPZZyTa2RUgI+/pPbAHdp6q9fi5tDcNVIEE=
 github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.0 h1:T7qt9iAqlOoYVaZMT4AN1f8Yp2o6aHpIQmEDJVMctwQ=
 github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.0/go.mod h1:z4XjcMSbYmUliI8c3ggtYupv2ovwGvNniZDwHWP0TUo=
 github.com/aws/aws-sdk-go-v2/config v1.34.1 h1:fz7xRxlhraSxWfHmjHpVtACOqayL5sOgVUKedt4cWo4=
@@ -119,8 +119,8 @@ github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.1 h1:ABAfq3ZM+rYpEeH5esb51WCu
 github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.1/go.mod h1:svLNDn4vJmDb4RgHMNQt6OqF8b4bZCHEiy9XEl0dDR8=
 github.com/aws/aws-sdk-go-v2/service/sts v1.57.1 h1:izfHOEOecFsV+0HkLATGP7ulI2r/j1vEqsLq/6eZ7gQ=
 github.com/aws/aws-sdk-go-v2/service/sts v1.57.1/go.mod h1:llGMAyca+59rgRYZymX1/AS0u0J+QvESJCNzdj8fRnA=
-github.com/aws/smithy-go v1.31.0 h1:3UFIb1khhlIxojO6NfH6E8OpPISTXNKYv2aYAGxOW6A=
-github.com/aws/smithy-go v1.31.0/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
+github.com/aws/smithy-go v1.32.0 h1:5NA31XJg0zfhyeKUWhP+oaLjXOI+B1VbDdej8dVGiFw=
+github.com/aws/smithy-go v1.32.0/go.mod h1:ETKfyR6YQKD5kMM7NCLBFaL1TuQ+X9hLTHdy8IM7JTg=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=
 github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6rlkpw=
 github.com/bkielbasa/cyclop v1.2.3 h1:faIVMIGDIANuGPWH031CZJTi2ymOQBULs9H21HSMa5w=
