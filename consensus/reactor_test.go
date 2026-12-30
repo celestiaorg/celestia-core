@@ -1620,3 +1620,60 @@ func TestReactorIsCatchingUp(t *testing.T) {
 		})
 	}
 }
+
+// TestReactorDropsMaj23ClaimsOfRemovedPeers checks that a majority claim is
+// kept only while the peer that made it is connected.
+func TestReactorDropsMaj23ClaimsOfRemovedPeers(t *testing.T) {
+	css, cleanup := randConsensusNet(t, 1, "consensus_maj23_claims_test", newMockTickerFunc(true), newKVStore)
+	defer cleanup()
+	// a node that waits for sync stays at its height
+	reactor := NewReactor(css[0], css[0].propagator, true)
+	reactor.SetLogger(css[0].Logger)
+	reactor.SetEventBus(css[0].eventBus)
+	require.NoError(t, reactor.Start())
+	defer func() { require.NoError(t, reactor.Stop()) }()
+	rs := css[0].GetRoundState()
+
+	claim := func(peer *p2pmock.Peer, voteType cmtproto.SignedMsgType) types.BlockID {
+		_, err := reactor.InitPeer(peer)
+		require.NoError(t, err)
+		blockID := types.BlockID{
+			Hash:          cmtrand.Bytes(tmhash.Size),
+			PartSetHeader: types.PartSetHeader{Total: 1, Hash: cmtrand.Bytes(tmhash.Size)},
+		}
+		require.NoError(t, reactor.receive(p2p.Envelope{
+			ChannelID: StateChannel,
+			Src:       peer,
+			Message: &cmtcons.VoteSetMaj23{
+				Height: rs.Height, Round: rs.Round, Type: voteType, BlockID: blockID.ToProto(),
+			},
+		}))
+		return blockID
+	}
+	tracked := func(blockID types.BlockID) bool {
+		return rs.Votes.Prevotes(rs.Round).BitArrayByBlockID(blockID) != nil
+	}
+
+	peer := p2pmock.NewPeer(nil)
+	blockID := claim(peer, cmtproto.PrevoteType)
+	require.True(t, tracked(blockID))
+	require.NoError(t, peer.Stop())
+	reactor.RemovePeer(peer, nil)
+	require.False(t, tracked(blockID))
+
+	// a claim that is handled after the removal of the peer is not kept
+	require.False(t, tracked(claim(peer, cmtproto.PrevoteType)))
+
+	// the precommits of a finished height stay in use as the last commit
+	peer = p2pmock.NewPeer(nil)
+	blockID = claim(peer, cmtproto.PrecommitType)
+	lastCommit := rs.Votes.Precommits(rs.Round)
+	css[0].rsMtx.Lock()
+	css[0].rs.LastCommit = lastCommit
+	css[0].rs.Votes = cstypes.NewHeightVoteSet(css[0].state.ChainID, rs.Height+1, rs.Validators)
+	css[0].rsMtx.Unlock()
+	require.NotNil(t, lastCommit.BitArrayByBlockID(blockID))
+	require.NoError(t, peer.Stop())
+	reactor.RemovePeer(peer, nil)
+	require.Nil(t, lastCommit.BitArrayByBlockID(blockID))
+}

@@ -620,3 +620,40 @@ func withBlockPartSetHeader(vote *Vote, blockPartsHeader PartSetHeader) *Vote {
 	vote.BlockID.PartSetHeader = blockPartsHeader
 	return vote
 }
+
+// TestVoteSetRemovePeerMaj23 checks that a claim is kept only while a peer
+// makes it, and that votes are kept.
+func TestVoteSetRemovePeerMaj23(t *testing.T) {
+	voteSet, _, privValidators := randVoteSet(1, 0, cmtproto.PrevoteType, 10, 1, false)
+	newBlockID := func() BlockID { return BlockID{cmtrand.Bytes(32), PartSetHeader{}} }
+
+	shared, voted := newBlockID(), newBlockID()
+	require.NoError(t, voteSet.SetPeerMaj23("peerA", shared))
+	require.NoError(t, voteSet.SetPeerMaj23("peerB", shared))
+	voteSet.RemovePeerMaj23("peerA")
+	require.NotNil(t, voteSet.BitArrayByBlockID(shared), "peerB still claims this block")
+	voteSet.RemovePeerMaj23("peerB")
+	require.Nil(t, voteSet.BitArrayByBlockID(shared))
+	require.Empty(t, voteSet.peerMaj23s)
+
+	// a peer that connects again can make a new claim
+	require.NoError(t, voteSet.SetPeerMaj23("peerA", voted))
+	pubKey, err := privValidators[0].GetPubKey()
+	require.NoError(t, err)
+	vote := &Vote{
+		ValidatorAddress: pubKey.Address(),
+		ValidatorIndex:   0,
+		Height:           1,
+		Round:            0,
+		Type:             cmtproto.PrevoteType,
+		Timestamp:        cmttime.Now(),
+		BlockID:          voted,
+	}
+	added, err := signAddVote(privValidators[0], vote, voteSet)
+	require.NoError(t, err)
+	require.True(t, added)
+	voteSet.RemovePeerMaj23("peerA")
+	require.True(t, voteSet.BitArrayByBlockID(voted).GetIndex(0))
+
+	voteSet.RemovePeerMaj23("unknown")
+}
