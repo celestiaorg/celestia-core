@@ -166,12 +166,20 @@ func (evR *Reactor) GetChannels() []*p2p.ChannelDescriptor {
 			SendQueueCapacity:   10,
 			RecvMessageCapacity: maxMsgSize,
 			MessageType:         &cmtproto.EvidenceList{},
-			// No RecvMessagePrecheck on purpose. Decoding can briefly use
-			// more memory than the message size, but invalid evidence
-			// disconnects the peer and the inbound peer limit caps the
-			// total. See PROTOCO-2767.
+			RecvMessagePrecheck: checkEvidenceBytes,
 		},
 	}
+}
+
+// checkEvidenceBytes rejects, before it is decoded, a list holding an item too
+// small to be valid evidence. Decoding near-empty items costs many times
+// their size in allocations.
+func checkEvidenceBytes(msgBytes []byte) error {
+	var m cmtproto.EvidenceListCheck
+	if err := m.Unmarshal(msgBytes); err != nil {
+		return fmt.Errorf("malformed evidence list: %w", err)
+	}
+	return nil
 }
 
 // AddPeer implements Reactor.
