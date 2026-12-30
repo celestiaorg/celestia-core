@@ -1,6 +1,7 @@
 package propagation
 
 import (
+	"bytes"
 	"sync/atomic"
 
 	proptypes "github.com/cometbft/cometbft/consensus/propagation/types"
@@ -101,6 +102,28 @@ func (p *ProposalCache) claimForward(cb *proptypes.CompactBlock) bool {
 	}
 	existing.forwarded = true
 	return true
+}
+
+// acceptedCompactBlock returns the compact block accepted at the current
+// height and round if cb is for them and carries its signature. Compact
+// blocks for other heights and rounds fail validation before any signature
+// check, so they need no shortcut.
+func (p *ProposalCache) acceptedCompactBlock(cb *proptypes.CompactBlock) *proptypes.CompactBlock {
+	p.pmtx.Lock()
+	defer p.pmtx.Unlock()
+	if cb.Proposal.Height != p.height || cb.Proposal.Round != p.round {
+		return nil
+	}
+	existing := p.proposals[p.height][p.round]
+	if existing == nil || existing.compactBlock == nil {
+		return nil
+	}
+	accepted := existing.compactBlock
+	// catch-up entries hold an unsigned placeholder.
+	if len(accepted.Signature) == 0 || !bytes.Equal(accepted.Signature, cb.Signature) {
+		return nil
+	}
+	return accepted
 }
 
 // conflictsWith reports whether an entry bound to a different proposal
