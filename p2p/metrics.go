@@ -40,6 +40,14 @@ type Metrics struct {
 	MessageReceiveBytesTotal metrics.Counter `metrics_labels:"message_type,chID,peer_id"`
 	// Number of bytes of each message type sent.
 	MessageSendBytesTotal metrics.Counter `metrics_labels:"message_type,chID,peer_id"`
+	// Bytes waiting to be sent, all connections. Updated every 10 seconds.
+	SendQueueBytes metrics.Gauge
+	// Most bytes waiting to be sent on one connection at once, per connection
+	// and 10 second period.
+	SendQueuePeakBytes metrics.Histogram `metrics_buckettype:"exp" metrics_bucketsizes:"1024, 4, 12"`
+	// Longest time a message waited from being queued until its last packet
+	// was cut, per connection, channel and 10 second period.
+	SendQueueWaitSeconds metrics.Histogram `metrics_labels:"chID" metrics_buckettype:"exp" metrics_bucketsizes:"0.001, 4, 10"`
 }
 
 type metricsLabelCache struct {

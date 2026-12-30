@@ -208,3 +208,77 @@ func TestMConnectionStatusReportsSendQueueBytes(t *testing.T) {
 	require.Equal(t, int64(500), status.SendQueueBytes)
 	require.Equal(t, 2, status.SendQueueSize)
 }
+
+// newTwoChannelConnection returns a connection that is not started, with
+// channels 0x01 and 0x02 and no byte limits.
+func newTwoChannelConnection(t *testing.T) (*MConnection, *Channel, *Channel) {
+	t.Helper()
+	server, client := NetPipe()
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = client.Close()
+	})
+	descriptors := []*ChannelDescriptor{
+		{ID: 0x01, Priority: 1, SendQueueCapacity: 100},
+		{ID: 0x02, Priority: 1, SendQueueCapacity: 100},
+	}
+	connection := NewMConnectionWithConfig(client, descriptors, func(byte, []byte) {}, func(interface{}) {}, DefaultMConnConfig())
+	return connection, connection.channelsIdx[0x01], connection.channelsIdx[0x02]
+}
+
+func TestSendQueueStatsCountsBytesOnAllChannels(t *testing.T) {
+	connection, first, second := newTwoChannelConnection(t)
+	first.maxPacketMsgPayloadSize = 100
+
+	require.True(t, first.trySendBytes(make([]byte, 250), false))
+	require.True(t, second.trySendBytes(make([]byte, 400), false))
+	require.True(t, second.trySendBytes(make([]byte, 50), false))
+	require.Equal(t, int64(700), connection.sendQueueBytes.Load())
+
+	require.True(t, first.isSendPending())
+	require.False(t, first.nextPacketMsg().EOF)
+	require.Equal(t, int64(700), connection.sendQueueBytes.Load(), "a message that is partly sent still counts in full")
+	require.False(t, first.nextPacketMsg().EOF)
+	require.True(t, first.nextPacketMsg().EOF)
+	sendNextMessage(t, second)
+	require.Equal(t, int64(50), connection.sendQueueBytes.Load())
+
+	stats := connection.TakeSendQueueStats()
+	require.Equal(t, int64(50), stats.Bytes)
+	require.Equal(t, int64(700), stats.PeakBytes)
+	require.Equal(t, int64(50), connection.TakeSendQueueStats().PeakBytes, "the peak starts again from what is waiting")
+
+	for first.loadSendQueueSize() < 100 {
+		require.True(t, first.trySendBytes(make([]byte, 1), false))
+	}
+	require.False(t, first.trySendBytes(make([]byte, 1000), false))
+	require.Equal(t, int64(150), connection.sendQueueBytes.Load(), "a refused message must not be counted")
+}
+
+func TestSendQueueStatsReportsLongestWait(t *testing.T) {
+	connection, first, second := newTwoChannelConnection(t)
+	second.maxPacketMsgPayloadSize = 100
+	const delay = 20 * time.Millisecond
+
+	require.True(t, first.trySendBytes(make([]byte, 10), false))
+	require.True(t, second.trySendBytes(make([]byte, 250), false))
+	time.Sleep(delay)
+	sendNextMessage(t, first)
+	require.True(t, second.isSendPending())
+	require.False(t, second.nextPacketMsg().EOF)
+
+	waits := map[byte]time.Duration{}
+	for _, w := range connection.TakeSendQueueStats().Waits {
+		waits[w.ID] = w.Wait
+	}
+	require.GreaterOrEqual(t, waits[0x01], delay, "a sent message reports its wait")
+	require.GreaterOrEqual(t, waits[0x02], delay, "a message being sent reports its age")
+
+	for second.isSendPending() {
+		second.nextPacketMsg()
+	}
+	stats := connection.TakeSendQueueStats()
+	require.Len(t, stats.Waits, 1, "only the channel that finished a message since the last call")
+	require.Equal(t, byte(0x02), stats.Waits[0].ID)
+	require.Empty(t, connection.TakeSendQueueStats().Waits)
+}

@@ -443,14 +443,32 @@ func (p *peer) CanSend(chID byte) bool {
 
 func PeerMetrics(metrics *Metrics) PeerOption {
 	return func(p *peer) {
-		p.metrics = metrics
+		if metrics != nil {
+			p.metrics = metrics
+		}
 	}
 }
 
 func (p *peer) metricsReporter() {
+	var sendQueueBytes int64 // this peer's share of SendQueueBytes
+	observe := func(stats cmtconn.SendQueueStats) {
+		p.metrics.SendQueuePeakBytes.Observe(float64(stats.PeakBytes))
+		for _, w := range stats.Waits {
+			p.metrics.SendQueueWaitSeconds.With("chID", fmt.Sprintf("%#x", w.ID)).Observe(w.Wait.Seconds())
+		}
+	}
+	defer func() {
+		observe(p.mconn.TakeSendQueueStats())
+		p.metrics.SendQueueBytes.Add(-float64(sendQueueBytes))
+	}()
 	for {
 		select {
 		case <-p.metricsTicker.C:
+			stats := p.mconn.TakeSendQueueStats()
+			p.metrics.SendQueueBytes.Add(float64(stats.Bytes - sendQueueBytes))
+			sendQueueBytes = stats.Bytes
+			observe(stats)
+
 			queues := make(map[byte]int, len(p.mconn.Status().Channels))
 			status := p.mconn.Status()
 			var sendQueueSize float64

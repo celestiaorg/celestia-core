@@ -56,6 +56,28 @@ func PrometheusMetrics(namespace string, labelsAndValues ...string) *Metrics {
 			Name:      "message_send_bytes_total",
 			Help:      "Number of bytes of each message type sent.",
 		}, append(labels, "message_type", "chID", "peer_id")).With(labelsAndValues...),
+		SendQueueBytes: prometheus.NewGaugeFrom(stdprometheus.GaugeOpts{
+			Namespace: namespace,
+			Subsystem: MetricsSubsystem,
+			Name:      "send_queue_bytes",
+			Help:      "Bytes waiting to be sent, all connections. Updated every 10 seconds.",
+		}, labels).With(labelsAndValues...),
+		SendQueuePeakBytes: prometheus.NewHistogramFrom(stdprometheus.HistogramOpts{
+			Namespace: namespace,
+			Subsystem: MetricsSubsystem,
+			Name:      "send_queue_peak_bytes",
+			Help:      "Most bytes waiting to be sent on one connection at once, per connection and 10 second period.",
+
+			Buckets: stdprometheus.ExponentialBuckets(1024, 4, 12),
+		}, labels).With(labelsAndValues...),
+		SendQueueWaitSeconds: prometheus.NewHistogramFrom(stdprometheus.HistogramOpts{
+			Namespace: namespace,
+			Subsystem: MetricsSubsystem,
+			Name:      "send_queue_wait_seconds",
+			Help:      "Longest time a message waited from being queued until its last packet was cut, per connection, channel and 10 second period.",
+
+			Buckets: stdprometheus.ExponentialBuckets(0.001, 4, 10),
+		}, append(labels, "chID")).With(labelsAndValues...),
 	}
 }
 
@@ -68,5 +90,8 @@ func NopMetrics() *Metrics {
 		NumTxs:                   discard.NewGauge(),
 		MessageReceiveBytesTotal: discard.NewCounter(),
 		MessageSendBytesTotal:    discard.NewCounter(),
+		SendQueueBytes:           discard.NewGauge(),
+		SendQueuePeakBytes:       discard.NewHistogram(),
+		SendQueueWaitSeconds:     discard.NewHistogram(),
 	}
 }
