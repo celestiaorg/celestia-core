@@ -154,17 +154,18 @@ func TestPeerStateExpireRequests(t *testing.T) {
 	reqs.SetIndex(1, true)
 	ps.AddRequests(1, 0, reqs)
 
-	ps.ExpireRequests(1, 0, time.Hour)
+	clock := ps.Claim(1, 0).clock
+	ps.ExpireClaim(1, 0, clock.Add(-time.Hour), false, false)
 	got, has := ps.GetRequests(1, 0)
 	require.True(t, has)
 	require.True(t, got.GetIndex(1), "recent requests are kept")
 
-	ps.ExpireRequests(1, 0, 0)
+	ps.ExpireClaim(1, 0, clock, false, false)
 	got, has = ps.GetRequests(1, 0)
 	require.True(t, has)
 	require.True(t, got.IsEmpty(), "old requests are cleared")
 
-	ps.ExpireRequests(2, 0, 0) // unknown height is a no-op
+	ps.ExpireClaim(2, 0, clock, false, false) // unknown height is a no-op
 }
 
 func addRecordingPeer(t *testing.T, r *Reactor, capacity int) *recordingPeer {

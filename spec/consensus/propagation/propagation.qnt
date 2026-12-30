@@ -217,7 +217,10 @@ module propagation {
     } else (e, 0)
 
   // retryWants (catchup.go): for every entry unfinishedHeights returns that
-  // is not complete, request the missing originals from every peer.
+  // is not complete, request the missing originals. Go hands catch-up entries'
+  // unclaimed originals to at most RetryClaimants peers in disjoint windows and
+  // re-asks the tip only by requeueing expired requests as haves; the model
+  // over-approximates this as a request to every peer, the tip included.
   // unfinishedHeights returns the latest round's entry if it is catchup or
   // incomplete, and older rounds' entries that are catchup and incomplete.
   pure def retryReqs(entries: int -> Entry, reqO: Set[(str, int)]): Set[(str, int)] = if (not(TRACK_REQUESTS)) reqO else {
@@ -953,7 +956,7 @@ module propagation {
   //  - strong fairness on p1Useful: the p2p incoming queue is FIFO, so a
   //    message p1 can send is processed once RECV is idle, which happens
   //    infinitely often.
-  //  - weak fairness on envRetry: the retry ticker fires every RetryTime.
+  //  - weak fairness on envRetry: the retry scan fires every RetryScanInterval.
   // Consensus calls get no fairness.
   temporal fairness = and {
     weakFair(internalStep, allVars),

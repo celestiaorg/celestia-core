@@ -277,6 +277,9 @@ func TestRelayBuildsParityAfterCompleting(t *testing.T) {
 	reactors, switches := createTestReactors(3, defaultTestP2PConf(), false, "")
 	stopSwitchesOnCleanup(t, switches)
 	proposer, relay, leaf := reactors[0], reactors[1], reactors[2]
+	for _, r := range reactors {
+		r.ticker.Stop()
+	}
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
 
@@ -305,9 +308,9 @@ func TestRelayBuildsParityAfterCompleting(t *testing.T) {
 	for i := 0; i < total; i++ {
 		relay.handleRecoveryPart(proposer.self, &proptypes.RecoveryPart{Height: 1, Round: 0, Index: uint32(i), Data: ps.GetPart(i).Bytes})
 	}
-	require.Eventually(t, func() bool { return relayParts.Parity().IsComplete() }, RetryTime/2, 10*time.Millisecond, "the relay built no parity")
-	require.Eventually(t, leafParts.IsComplete, RetryTime/2, 10*time.Millisecond)
-	require.Eventually(t, func() bool { return leafParts.Parity().IsComplete() }, RetryTime/2, 10*time.Millisecond, "the leaf built no parity")
+	require.Eventually(t, func() bool { return relayParts.Parity().IsComplete() }, 2*time.Second, 10*time.Millisecond, "the relay built no parity")
+	require.Eventually(t, leafParts.IsComplete, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return leafParts.Parity().IsComplete() }, 2*time.Second, 10*time.Millisecond, "the leaf built no parity")
 }
 
 // TestFailedDecodeFallsBackToRequestingOriginals checks that a node whose
@@ -409,6 +412,9 @@ func TestMempoolRecoveryServesParkedWants(t *testing.T) {
 	reactors, switches := createTestReactors(2, defaultTestP2PConf(), false, "")
 	stopSwitchesOnCleanup(t, switches)
 	relay, leaf := reactors[0], reactors[1]
+	for _, r := range reactors {
+		r.ticker.Stop()
+	}
 	cleanup, _, sm, pv := state.SetupTestCaseWithPrivVal(t)
 	t.Cleanup(func() { cleanup(t) })
 
@@ -433,6 +439,6 @@ func TestMempoolRecoveryServesParkedWants(t *testing.T) {
 	require.True(t, relayParts.IsComplete())
 
 	_, leafParts, _, _ := leaf.getAllState(1, 0, false)
-	require.Eventually(t, func() bool { return leafParts.HasPart(mid) }, RetryTime/2, 10*time.Millisecond)
-	require.Eventually(t, func() bool { return relayParts.Parity().IsComplete() }, RetryTime/2, 10*time.Millisecond, "the relay built no parity")
+	require.Eventually(t, func() bool { return leafParts.HasPart(mid) }, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return relayParts.Parity().IsComplete() }, 2*time.Second, 10*time.Millisecond, "the relay built no parity")
 }

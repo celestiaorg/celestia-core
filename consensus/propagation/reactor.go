@@ -50,18 +50,47 @@ const (
 	// ReactorIncomingMessageQueueSize the size of the reactor's message queue.
 	ReactorIncomingMessageQueueSize = 20000
 
-	// RetryTime automatic catchup retry timeout.
-	RetryTime = 2500 * time.Millisecond
+	// RetryScanInterval is how often unfinished entries expire and claim requests.
+	RetryScanInterval = 250 * time.Millisecond
+
+	// RetryWindow is the most catch-up parts asked of one peer per entry, 4 MiB of 64 KiB
+	// parts.
+	RetryWindow = 64
+
+	// RetryClaimants is the most peers holding requests at one catch-up entry.
+	RetryClaimants = 1
 
 	// StoredPartsPerSecond is how many block parts per second this node loads
 	// from the block store to serve catchup wants, across all peers. At 64 KiB
 	// per part this is about 128 MiB/s. The burst is one maximum-size block.
 	StoredPartsPerSecond = 2000
 
-	// RequestTimeout is how long a catchup request to a peer stays outstanding.
-	// A request expires before the second retry tick after it was sent.
-	RequestTimeout = 2*RetryTime - RetryTime/2
+	// RequestTimeout is how long tip requests to a peer stay outstanding while it sends no
+	// requested part and another peer does; twice that if no peer sends one.
+	RequestTimeout = time.Second
+
+	// CatchupRequestTimeout is RequestTimeout for catch-up claims. Two seconds outlast a
+	// flow's loss recovery on a congested link.
+	CatchupRequestTimeout = 2 * time.Second
 )
+
+// tunables are the catch-up timeout, window and claimants the reactor uses. They are
+// atomic so tests can override them (export_test.go) while earlier tests' reactors run.
+var tunables struct {
+	catchupTimeout atomic.Int64
+	retryWindow    atomic.Int64
+	retryClaimants atomic.Int64
+}
+
+func init() {
+	tunables.catchupTimeout.Store(int64(CatchupRequestTimeout))
+	tunables.retryWindow.Store(int64(RetryWindow))
+	tunables.retryClaimants.Store(int64(RetryClaimants))
+}
+
+func catchupTimeout() time.Duration { return time.Duration(tunables.catchupTimeout.Load()) }
+func retryWindow() int              { return int(tunables.retryWindow.Load()) }
+func retryClaimants() int           { return int(tunables.retryClaimants.Load()) }
 
 type Reactor struct {
 	p2p.BaseReactor // BaseService + p2p.Switch
@@ -89,9 +118,13 @@ type Reactor struct {
 	// block store per second to serve catchup wants, across all peers.
 	storedPartsBudget *tokenBucket
 
-	// requestTimeout is how long catchup requests to a peer stay outstanding
-	// before retryWants may send them to that peer again.
+	// requestTimeout is how long tip requests to a peer stay outstanding while it sends no
+	// requested part.
 	requestTimeout time.Duration
+	// claimMtx serializes choosing unclaimed parts with sending their wants.
+	claimMtx sync.Mutex
+	// lastScan is when the last scan ended, in Unix nanoseconds, or zero.
+	lastScan atomic.Int64
 
 	// mempool access to read the transactions by hash from the mempool
 	// and eventually remove it.
@@ -148,7 +181,7 @@ func NewReactor(
 		blockMaxBytes: config.BlockMaxBytes,
 		partChan:      make(chan types.PartInfo, 30_000),
 		proposalChan:  make(chan ProposalAndSrc, 1000),
-		ticker:        time.NewTicker(RetryTime),
+		ticker:        time.NewTicker(RetryScanInterval),
 
 		storedPartsBudget: newTokenBucket(StoredPartsPerSecond, float64(types.MaxBlockPartsCount)),
 		requestTimeout:    RequestTimeout,
@@ -168,8 +201,8 @@ func NewReactor(
 			case <-reactor.ctx.Done():
 				return
 			case <-reactor.ticker.C:
-				// run the catchup routine to recover any missing parts for past heights.
-				reactor.retryWants()
+				// expire requests and claim the unclaimed parts of catch-up entries.
+				reactor.scan()
 			}
 		}
 	}()
@@ -310,12 +343,20 @@ func (blockProp *Reactor) AddPeer(peer p2p.Peer) {
 
 func (blockProp *Reactor) RemovePeer(peer p2p.Peer, reason interface{}) {
 	blockProp.mtx.Lock()
-	defer blockProp.mtx.Unlock()
 	p := blockProp.peerstate[peer.ID()]
 	if p != nil {
 		p.cancel()
 	}
 	delete(blockProp.peerstate, peer.ID())
+	blockProp.mtx.Unlock()
+	// its requests no longer count, so parts it held at the request limit reopen.
+	if p != nil {
+		for key, reqs := range p.AllRequests() {
+			if prop, _, _ := blockProp.entryAt(key.height, key.round); prop != nil {
+				blockProp.reopenMaxRequests(prop, key.height, key.round, reqs)
+			}
+		}
+	}
 }
 
 func (blockProp *Reactor) ReceiveEnvelope(e p2p.Envelope) {
@@ -391,7 +432,6 @@ func (blockProp *Reactor) Prune(committedHeight int64) {
 	defer blockProp.pmtx.Unlock()
 	blockProp.height = committedHeight
 	blockProp.ResetRequestCounts()
-	blockProp.ticker.Reset(RetryTime)
 }
 
 // setHeightAndRoundLocked installs the height and round. The caller must hold

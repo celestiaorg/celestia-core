@@ -448,9 +448,9 @@ func TestSinglePeerServesWholeBlock(t *testing.T) {
 	proposer, receiver := reactors[0], reactors[1]
 	require.NoError(t, proposer.ProposeBlock(proposal, partSet, metaData))
 
-	// well under RetryTime, so the retry can't be what completes the block.
+	// within RequestTimeout, so no expiry or idle hand-off can be what completes the block.
 	require.Eventually(t, func() bool {
 		_, parts, _, has := receiver.getAllState(height, round, false)
 		return has && parts.IsComplete()
-	}, RetryTime/2, 5*time.Millisecond)
+	}, RequestTimeout, 5*time.Millisecond)
 }

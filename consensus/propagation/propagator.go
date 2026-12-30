@@ -13,6 +13,9 @@ type Propagator interface {
 	GetProposal(height int64, round int32) (*types.Proposal, *types.PartSet, bool)
 	ProposeBlock(proposal *types.Proposal, parts *types.PartSet, txs []proptypes.TxMetaData) error
 	AddCommitment(height int64, round int32, psh *types.PartSetHeader)
+	// MarkCommitted marks the entry at height and round, if it holds the part set psh, as the
+	// height's committed block. Unlike AddCommitment, it is called only for a commit.
+	MarkCommitted(height int64, round int32, psh *types.PartSetHeader)
 	// AddBlock hands over a complete block consensus holds for (height, round).
 	AddBlock(height int64, round int32, parts *types.PartSet)
 	// AddProposedBlock is AddBlock for our own proposal: it never replaces another block.
@@ -82,6 +85,9 @@ func (nop *NoOpPropagator) ProposeBlock(_ *types.Proposal, _ *types.PartSet, _ [
 }
 
 func (nop *NoOpPropagator) AddCommitment(_ int64, _ int32, _ *types.PartSetHeader) {
+}
+
+func (nop *NoOpPropagator) MarkCommitted(_ int64, _ int32, _ *types.PartSetHeader) {
 }
 
 func (nop *NoOpPropagator) AddBlock(_ int64, _ int32, _ *types.PartSet) {
