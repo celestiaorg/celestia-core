@@ -3,13 +3,17 @@ package main
 import (
 	"fmt"
 	"math/rand"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	e2e "github.com/cometbft/cometbft/test/e2e/pkg"
+	"github.com/cometbft/cometbft/version"
 )
 
 // TestGenerator tests that only valid manifests are generated
@@ -67,6 +71,48 @@ func TestVersionFinder(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, tc.expectedLatest, actualLatest)
 	}
+}
+
+// TestGitRepoLatestReleaseVersion reads the tags of a repository that the git
+// command made. Only annotated tags count as releases.
+func TestGitRepoLatestReleaseVersion(t *testing.T) {
+	dir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1",
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	parts := strings.Split(version.TMCoreSemVer, ".")
+	tag := func(patch int) string { return fmt.Sprintf("v%s.%s.%d", parts[0], parts[1], patch) }
+
+	git("init", "-q")
+	git("commit", "-q", "--allow-empty", "-m", "first")
+	git("tag", "-a", tag(1), "-m", "release")
+	git("tag", "-a", tag(2), "-m", "release")
+	git("tag", tag(3))
+
+	// Start below the root of the repository, as the generator can.
+	sub := filepath.Join(dir, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o755))
+	latest, err := gitRepoLatestReleaseVersion(sub)
+	require.NoError(t, err)
+	require.Equal(t, tag(2), latest)
+
+	// A clone keeps its objects and tags in packs.
+	git("gc", "-q")
+	latest, err = gitRepoLatestReleaseVersion(sub)
+	require.NoError(t, err)
+	require.Equal(t, tag(2), latest)
+
+	_, err = gitRepoLatestReleaseVersion(t.TempDir())
+	require.Error(t, err)
 }
 
 // TestGeneratorNetemPerturbations tests that random testnets include the
