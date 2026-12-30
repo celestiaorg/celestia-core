@@ -671,7 +671,7 @@ func runStateHandleMsg(t *testing.T, genDoc *cmttypes.GenesisDoc, pvs map[string
 			// ValidateBasic reach the state machine.
 			if pb := wire(msg); pb != nil {
 				if decoded, err := MsgFromProto(pb); err == nil && decoded.ValidateBasic() == nil {
-					n.cs.handleMsg(msgInfo{decoded, "peer"})
+					n.cs.handleMsg(msgInfo{Msg: decoded, PeerID: "peer"})
 					n.drain()
 				}
 			}

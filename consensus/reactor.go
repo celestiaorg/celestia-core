@@ -27,6 +27,14 @@ import (
 	cmttime "github.com/cometbft/cometbft/types/time"
 )
 
+// recvMemoryLimit bounds the decoded bytes of received messages this reactor
+// holds. See PROTOCO-3314 for how the values were chosen.
+var recvMemoryLimit = p2p.RecvMemoryLimit{
+	PerPeer: 8 << 20,
+	Total:   256 << 20,
+	Factor:  16,
+}
+
 const (
 	StateChannel       = byte(0x20)
 	DataChannel        = byte(0x21)
@@ -81,7 +89,7 @@ func NewReactor(consensusState *State, propagator propagation.Propagator, waitSy
 	for _, option := range options {
 		option(conR)
 	}
-	conR.BaseReactor = *p2p.NewBaseReactor("Consensus", conR, p2p.WithIncomingQueueSize(ReactorIncomingMessageQueueSize), p2p.WithTraceClient(conR.traceClient))
+	conR.BaseReactor = *p2p.NewBaseReactor("Consensus", conR, p2p.WithIncomingQueueSize(ReactorIncomingMessageQueueSize), p2p.WithRecvMemoryLimit(recvMemoryLimit), p2p.WithTraceClient(conR.traceClient))
 
 	return conR
 }
@@ -421,7 +429,7 @@ func (conR *Reactor) receive(e p2p.Envelope) error {
 		// TODO handle the proposal message case in the propagation reactor
 		case *ProposalMessage:
 			ps.SetHasProposal(msg.Proposal)
-			conR.conS.peerMsgQueue <- msgInfo{msg, e.Src.ID()}
+			conR.conS.queuePeerMsg(msgInfo{Msg: msg, PeerID: e.Src.ID(), reservation: e.TakeReservation()})
 			schema.WriteProposal(
 				conR.traceClient,
 				msg.Proposal.Height,
@@ -443,7 +451,7 @@ func (conR *Reactor) receive(e p2p.Envelope) error {
 			ps.SetHasProposalBlockPart(msg.Height, msg.Round, int(msg.Part.Index))
 			conR.Metrics.BlockParts.With("peer_id", string(e.Src.ID())).Add(1)
 			schema.WriteBlockPart(conR.traceClient, msg.Height, msg.Round, msg.Part.Index, false, string(e.Src.ID()), schema.Download)
-			conR.conS.peerMsgQueue <- msgInfo{msg, e.Src.ID()}
+			conR.conS.queuePeerMsg(msgInfo{Msg: msg, PeerID: e.Src.ID(), reservation: e.TakeReservation()})
 		default:
 			conR.Logger.Error(fmt.Sprintf("Unknown message type %v", reflect.TypeOf(msg)))
 		}
@@ -463,7 +471,7 @@ func (conR *Reactor) receive(e p2p.Envelope) error {
 			ps.EnsureVoteBitArrays(height-1, lastCommitSize)
 			ps.SetHasVote(msg.Vote)
 
-			cs.peerMsgQueue <- msgInfo{msg, e.Src.ID()}
+			cs.queuePeerMsg(msgInfo{Msg: msg, PeerID: e.Src.ID(), reservation: e.TakeReservation()})
 
 		default:
 			// don't punish (leave room for soft upgrades)

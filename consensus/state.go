@@ -74,6 +74,10 @@ type peerError struct {
 type msgInfo struct {
 	Msg    Message `json:"msg"`
 	PeerID p2p.ID  `json:"peer_key"`
+
+	// reservation is the receive memory reserved for a peer message, held
+	// until the state machine has handled it.
+	reservation *p2p.RecvMemoryReservation
 }
 
 // internally generated messages which may update the state
@@ -621,9 +625,9 @@ func (cs *State) OpenWAL(walFile string) (WAL, error) {
 // AddVote inputs a vote.
 func (cs *State) AddVote(vote *types.Vote, peerID p2p.ID) (added bool, err error) {
 	if peerID == "" {
-		cs.internalMsgQueue <- msgInfo{&VoteMessage{vote}, ""}
+		cs.internalMsgQueue <- msgInfo{Msg: &VoteMessage{vote}, PeerID: ""}
 	} else {
-		cs.peerMsgQueue <- msgInfo{&VoteMessage{vote}, peerID}
+		cs.peerMsgQueue <- msgInfo{Msg: &VoteMessage{vote}, PeerID: peerID}
 	}
 
 	// TODO: wait for event?!
@@ -633,9 +637,9 @@ func (cs *State) AddVote(vote *types.Vote, peerID p2p.ID) (added bool, err error
 // SetProposal inputs a proposal.
 func (cs *State) SetProposal(proposal *types.Proposal, peerID p2p.ID) error {
 	if peerID == "" {
-		cs.internalMsgQueue <- msgInfo{&ProposalMessage{proposal}, ""}
+		cs.internalMsgQueue <- msgInfo{Msg: &ProposalMessage{proposal}, PeerID: ""}
 	} else {
-		cs.peerMsgQueue <- msgInfo{&ProposalMessage{proposal}, peerID}
+		cs.peerMsgQueue <- msgInfo{Msg: &ProposalMessage{proposal}, PeerID: peerID}
 	}
 
 	// TODO: wait for event?!
@@ -645,9 +649,9 @@ func (cs *State) SetProposal(proposal *types.Proposal, peerID p2p.ID) error {
 // AddProposalBlockPart inputs a part of the proposal block.
 func (cs *State) AddProposalBlockPart(height int64, round int32, part *types.Part, peerID p2p.ID) error {
 	if peerID == "" {
-		cs.internalMsgQueue <- msgInfo{&BlockPartMessage{height, round, part}, ""}
+		cs.internalMsgQueue <- msgInfo{Msg: &BlockPartMessage{height, round, part}, PeerID: ""}
 	} else {
-		cs.peerMsgQueue <- msgInfo{&BlockPartMessage{height, round, part}, peerID}
+		cs.peerMsgQueue <- msgInfo{Msg: &BlockPartMessage{height, round, part}, PeerID: peerID}
 	}
 
 	// TODO: wait for event?!
@@ -1113,6 +1117,7 @@ func (cs *State) receiveRoutine(maxSteps int) {
 
 		cs.wal.Wait()
 		close(cs.done)
+		cs.releasePeerMsgQueue()
 	}
 
 	defer func() {
@@ -1193,6 +1198,31 @@ func (cs *State) receiveRoutine(maxSteps int) {
 	}
 }
 
+// queuePeerMsg queues a peer message together with the receive memory
+// reserved for it.
+func (cs *State) queuePeerMsg(mi msgInfo) {
+	cs.peerMsgQueue <- mi
+	select {
+	case <-cs.done:
+		// receiveRoutine may have exited before the message reached the queue.
+		cs.releasePeerMsgQueue()
+	default:
+	}
+}
+
+// releasePeerMsgQueue releases the receive memory of the peer messages that
+// receiveRoutine left in the queue when it exited for good.
+func (cs *State) releasePeerMsgQueue() {
+	for {
+		select {
+		case mi := <-cs.peerMsgQueue:
+			mi.reservation.Release()
+		default:
+			return
+		}
+	}
+}
+
 // drainLatePrecommits handles queued messages before round 0 so precommits received
 // while the last block executed reach LastCommit. Own votes go first; peer messages
 // stop once LastCommit is full or after lateDrainBudget, leaving the rest queued.
@@ -1225,6 +1255,7 @@ func (cs *State) handleInternalMsg(mi msgInfo) {
 
 // handlePeerMsg logs a peer message to the WAL and handles it.
 func (cs *State) handlePeerMsg(mi msgInfo) {
+	defer mi.reservation.Release()
 	before := cs.rs.Proposal
 	if !cs.config.OnlyInternalWal {
 		if err := cs.wal.Write(mi); err != nil {
@@ -1691,7 +1722,7 @@ func (cs *State) defaultDecideProposal(height int64, round int32) {
 			}
 		}
 		// send proposal and block parts on internal msg queue
-		cs.sendInternalMessage(msgInfo{&ProposalMessage{proposal}, ""})
+		cs.sendInternalMessage(msgInfo{Msg: &ProposalMessage{proposal}, PeerID: ""})
 
 		wg := sync.WaitGroup{}
 		wg.Add(1)
@@ -1699,7 +1730,7 @@ func (cs *State) defaultDecideProposal(height int64, round int32) {
 			defer wg.Done()
 			for i := 0; i < int(blockParts.Total()); i++ {
 				part := blockParts.GetPart(i)
-				cs.sendInternalMessage(msgInfo{&BlockPartMessage{cs.rs.Height, cs.rs.Round, part}, ""})
+				cs.sendInternalMessage(msgInfo{Msg: &BlockPartMessage{cs.rs.Height, cs.rs.Round, part}, PeerID: ""})
 			}
 		}()
 		wg.Wait()
@@ -3324,7 +3355,7 @@ func (cs *State) signAddVote(
 			hasExt, extEnabled, vote.Height, vote.Type))
 	}
 	cs.lastSignedVote = vote
-	cs.sendInternalMessage(msgInfo{&VoteMessage{vote}, ""})
+	cs.sendInternalMessage(msgInfo{Msg: &VoteMessage{vote}, PeerID: ""})
 	cs.Logger.Debug("signed and pushed vote", "height", cs.rs.Height, "round", cs.rs.Round, "vote", vote)
 }
 
@@ -3521,7 +3552,7 @@ func (cs *State) syncData() {
 			if !ok {
 				return
 			}
-			cs.peerMsgQueue <- msgInfo{&ProposalMessage{&proposalAndFrom.Proposal}, proposalAndFrom.From}
+			cs.peerMsgQueue <- msgInfo{Msg: &ProposalMessage{&proposalAndFrom.Proposal}, PeerID: proposalAndFrom.From}
 		case _, ok := <-cs.newHeightOrRoundChan:
 			if !ok {
 				return
@@ -3550,7 +3581,7 @@ func (cs *State) syncData() {
 				}
 				part := partset.GetPart(indice)
 				// like partChan's parts: peer data, kept out of the WAL under only_internal_wal.
-				cs.peerMsgQueue <- msgInfo{&BlockPartMessage{height, round, part}, ""}
+				cs.peerMsgQueue <- msgInfo{Msg: &BlockPartMessage{height, round, part}, PeerID: ""}
 			}
 		case part, ok := <-partChan:
 			if !ok {
@@ -3577,7 +3608,7 @@ func (cs *State) syncData() {
 				}
 			}
 
-			cs.peerMsgQueue <- msgInfo{&BlockPartMessage{h, part.Round, part.Part}, ""}
+			cs.peerMsgQueue <- msgInfo{Msg: &BlockPartMessage{h, part.Round, part.Part}, PeerID: ""}
 		}
 	}
 }

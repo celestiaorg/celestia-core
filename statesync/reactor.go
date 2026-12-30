@@ -16,6 +16,14 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
+// recvMemoryLimit bounds the decoded bytes of received messages this reactor
+// holds. See PROTOCO-3314 for how the values were chosen.
+var recvMemoryLimit = p2p.RecvMemoryLimit{
+	PerPeer: 32 << 20,
+	Total:   64 << 20,
+	Factor:  2,
+}
+
 const (
 	// maxUnrequestedMsgSize bounds statesync messages when we are not
 	// syncing: snapshot and chunk requests.
@@ -66,7 +74,7 @@ func NewReactor(
 		connQuery: connQuery,
 		metrics:   metrics,
 	}
-	r.BaseReactor = *p2p.NewBaseReactor("StateSync", r, p2p.WithIncomingQueueSize(ReactorIncomingMessageQueueSize))
+	r.BaseReactor = *p2p.NewBaseReactor("StateSync", r, p2p.WithIncomingQueueSize(ReactorIncomingMessageQueueSize), p2p.WithRecvMemoryLimit(recvMemoryLimit))
 
 	return r
 }

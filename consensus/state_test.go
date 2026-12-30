@@ -2784,7 +2784,7 @@ func TestStateDoesntCrashOnInvalidVote(t *testing.T) {
 
 	voteMessage := &VoteMessage{vote}
 	assert.NotPanics(t, func() {
-		cs.handleMsg(msgInfo{voteMessage, peer.ID()})
+		cs.handleMsg(msgInfo{Msg: voteMessage, PeerID: peer.ID()})
 	})
 
 	added, err := cs.AddVote(vote, peer.ID())
@@ -3345,26 +3345,26 @@ func TestStateOutputsBlockPartsStats(t *testing.T) {
 	}
 
 	cs.rs.ProposalBlockParts = types.NewPartSetFromHeader(parts.Header(), 10)
-	cs.handleMsg(msgInfo{msg, peer.ID()})
+	cs.handleMsg(msgInfo{Msg: msg, PeerID: peer.ID()})
 
 	statsMessage := <-cs.statsMsgQueue
 	require.Equal(t, msg, statsMessage.Msg, "")
 	require.Equal(t, peer.ID(), statsMessage.PeerID, "")
 
 	// sending the same part from different peer
-	cs.handleMsg(msgInfo{msg, "peer2"})
+	cs.handleMsg(msgInfo{Msg: msg, PeerID: "peer2"})
 
 	// sending the part with the same height, but different round
 	msg.Round = 1
-	cs.handleMsg(msgInfo{msg, peer.ID()})
+	cs.handleMsg(msgInfo{Msg: msg, PeerID: peer.ID()})
 
 	// sending the part from the smaller height
 	msg.Height = 0
-	cs.handleMsg(msgInfo{msg, peer.ID()})
+	cs.handleMsg(msgInfo{Msg: msg, PeerID: peer.ID()})
 
 	// sending the part from the bigger height
 	msg.Height = 3
-	cs.handleMsg(msgInfo{msg, peer.ID()})
+	cs.handleMsg(msgInfo{Msg: msg, PeerID: peer.ID()})
 
 	select {
 	case <-cs.statsMsgQueue:
@@ -3383,20 +3383,20 @@ func TestStateOutputVoteStats(t *testing.T) {
 	vote := signVote(vss[1], cmtproto.PrecommitType, randBytes, types.PartSetHeader{}, true)
 
 	voteMessage := &VoteMessage{vote}
-	cs.handleMsg(msgInfo{voteMessage, peer.ID()})
+	cs.handleMsg(msgInfo{Msg: voteMessage, PeerID: peer.ID()})
 
 	statsMessage := <-cs.statsMsgQueue
 	require.Equal(t, voteMessage, statsMessage.Msg, "")
 	require.Equal(t, peer.ID(), statsMessage.PeerID, "")
 
 	// sending the same part from different peer
-	cs.handleMsg(msgInfo{&VoteMessage{vote}, "peer2"})
+	cs.handleMsg(msgInfo{Msg: &VoteMessage{vote}, PeerID: "peer2"})
 
 	// sending the vote for the bigger height
 	incrementHeight(vss[1])
 	vote = signVote(vss[1], cmtproto.PrecommitType, randBytes, types.PartSetHeader{}, true)
 
-	cs.handleMsg(msgInfo{&VoteMessage{vote}, peer.ID()})
+	cs.handleMsg(msgInfo{Msg: &VoteMessage{vote}, PeerID: peer.ID()})
 
 	select {
 	case <-cs.statsMsgQueue:
@@ -3430,7 +3430,7 @@ func TestStateReportsPeerForInvalidVoteSignature(t *testing.T) {
 
 	t.Run("vote from a peer is reported", func(t *testing.T) {
 		vote := forgeSignature(signVote(vss[1], cmtproto.PrevoteType, blockHash, header, false))
-		cs.handleMsg(msgInfo{&VoteMessage{vote}, peer.ID()})
+		cs.handleMsg(msgInfo{Msg: &VoteMessage{vote}, PeerID: peer.ID()})
 
 		select {
 		case pe := <-cs.badPeerQueue:
@@ -3445,7 +3445,7 @@ func TestStateReportsPeerForInvalidVoteSignature(t *testing.T) {
 		precommit := forgeSignature(signVote(vss[1], cmtproto.PrecommitType, blockHash, header, true))
 		precommit.ExtensionSignature = bytes.Clone(precommit.ExtensionSignature)
 		precommit.ExtensionSignature[0] ^= 0x01
-		cs.handleMsg(msgInfo{&VoteMessage{precommit}, peer.ID()})
+		cs.handleMsg(msgInfo{Msg: &VoteMessage{precommit}, PeerID: peer.ID()})
 
 		select {
 		case pe := <-cs.badPeerQueue:
@@ -3459,7 +3459,7 @@ func TestStateReportsPeerForInvalidVoteSignature(t *testing.T) {
 
 	t.Run("our own vote is not reported", func(t *testing.T) {
 		vote := forgeSignature(signVote(vss[1], cmtproto.PrevoteType, blockHash, header, false))
-		cs.handleMsg(msgInfo{&VoteMessage{vote}, ""})
+		cs.handleMsg(msgInfo{Msg: &VoteMessage{vote}, PeerID: ""})
 		requireNoBadPeerReport(t, cs)
 	})
 
@@ -3467,7 +3467,7 @@ func TestStateReportsPeerForInvalidVoteSignature(t *testing.T) {
 		vote := forgeSignature(signVote(vss[1], cmtproto.PrevoteType, blockHash, header, false))
 		cs.replayMode = true
 		defer func() { cs.replayMode = false }()
-		cs.handleMsg(msgInfo{&VoteMessage{vote}, peer.ID()})
+		cs.handleMsg(msgInfo{Msg: &VoteMessage{vote}, PeerID: peer.ID()})
 		requireNoBadPeerReport(t, cs)
 	})
 }
@@ -3480,15 +3480,15 @@ func TestStateDoesNotReportPeerForUnpunishableVotes(t *testing.T) {
 	// A vote for another round of the current height.
 	vss[1].Round = 1
 	vote := signVote(vss[1], cmtproto.PrevoteType, cmtrand.Bytes(tmhash.Size), header, false)
-	cs.handleMsg(msgInfo{&VoteMessage{vote}, peer.ID()})
+	cs.handleMsg(msgInfo{Msg: &VoteMessage{vote}, PeerID: peer.ID()})
 	requireNoBadPeerReport(t, cs)
 
 	// Conflicting votes from a validator become evidence instead.
 	vss[1].Round = 0
 	voteA := signVote(vss[1], cmtproto.PrevoteType, cmtrand.Bytes(tmhash.Size), header, false)
 	voteB := signVote(vss[1], cmtproto.PrevoteType, cmtrand.Bytes(tmhash.Size), header, false)
-	cs.handleMsg(msgInfo{&VoteMessage{voteA}, peer.ID()})
-	cs.handleMsg(msgInfo{&VoteMessage{voteB}, peer.ID()})
+	cs.handleMsg(msgInfo{Msg: &VoteMessage{voteA}, PeerID: peer.ID()})
+	cs.handleMsg(msgInfo{Msg: &VoteMessage{voteB}, PeerID: peer.ID()})
 	requireNoBadPeerReport(t, cs)
 
 	// A peer only gets votes for two catch-up rounds; later rounds are
@@ -3496,7 +3496,7 @@ func TestStateDoesNotReportPeerForUnpunishableVotes(t *testing.T) {
 	for round := int32(5); round < 8; round++ {
 		vss[1].Round = round
 		vote := signVote(vss[1], cmtproto.PrevoteType, cmtrand.Bytes(tmhash.Size), header, false)
-		cs.handleMsg(msgInfo{&VoteMessage{vote}, peer.ID()})
+		cs.handleMsg(msgInfo{Msg: &VoteMessage{vote}, PeerID: peer.ID()})
 	}
 	requireNoBadPeerReport(t, cs)
 
@@ -3506,7 +3506,7 @@ func TestStateDoesNotReportPeerForUnpunishableVotes(t *testing.T) {
 	precommit := signVote(vss[1], cmtproto.PrecommitType, cmtrand.Bytes(tmhash.Size), header, true)
 	precommit.ExtensionSignature = bytes.Clone(precommit.ExtensionSignature)
 	precommit.ExtensionSignature[0] ^= 0x01
-	cs.handleMsg(msgInfo{&VoteMessage{precommit}, peer.ID()})
+	cs.handleMsg(msgInfo{Msg: &VoteMessage{precommit}, PeerID: peer.ID()})
 	requireNoBadPeerReport(t, cs)
 }
 
@@ -3520,13 +3520,13 @@ func TestStateDoesNotReportPeerForLateOrFutureVotes(t *testing.T) {
 	// A late precommit for height 1, once we have moved on to height 3.
 	late := forgeSignature(signVote(vss[1], cmtproto.PrecommitType, cmtrand.Bytes(tmhash.Size), header, false))
 	cs.rs.Height = 3
-	cs.handleMsg(msgInfo{&VoteMessage{late}, peer.ID()})
+	cs.handleMsg(msgInfo{Msg: &VoteMessage{late}, PeerID: peer.ID()})
 	requireNoBadPeerReport(t, cs)
 
 	// A vote for a height we have not reached yet.
 	vss[1].Height = 5
 	future := forgeSignature(signVote(vss[1], cmtproto.PrevoteType, cmtrand.Bytes(tmhash.Size), header, false))
-	cs.handleMsg(msgInfo{&VoteMessage{future}, peer.ID()})
+	cs.handleMsg(msgInfo{Msg: &VoteMessage{future}, PeerID: peer.ID()})
 	requireNoBadPeerReport(t, cs)
 }
 
@@ -3778,7 +3778,7 @@ func TestHandleMsgReleasesLockBeforeStatsMsgQueueSend(t *testing.T) {
 	// An unbuffered channel with no consumer simulates a saturated queue.
 	cs.statsMsgQueue = make(chan msgInfo)
 
-	go cs.handleMsg(msgInfo{&VoteMessage{vote}, peer.ID()})
+	go cs.handleMsg(msgInfo{Msg: &VoteMessage{vote}, PeerID: peer.ID()})
 	time.Sleep(20 * time.Millisecond)
 
 	rsResult := make(chan *cstypes.RoundState, 1)

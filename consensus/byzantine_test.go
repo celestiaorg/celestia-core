@@ -285,7 +285,7 @@ func TestByzantinePrevoteEquivocation(t *testing.T) {
 			// precommit, and it cannot precommit until it counts its own
 			// prevote, so both conflicting prevotes reach every peer while
 			// that peer is still at height 2.
-			bcs.sendInternalMessage(msgInfo{&VoteMessage{prevote1}, ""})
+			bcs.sendInternalMessage(msgInfo{Msg: &VoteMessage{prevote1}, PeerID: ""})
 		}()
 	}
 
@@ -353,10 +353,10 @@ func TestByzantinePrevoteEquivocation(t *testing.T) {
 			proposal.Signature = p.Signature
 
 			// send proposal and block parts on internal msg queue
-			lazyProposer.sendInternalMessage(msgInfo{&ProposalMessage{proposal}, ""})
+			lazyProposer.sendInternalMessage(msgInfo{Msg: &ProposalMessage{proposal}, PeerID: ""})
 			for i := 0; i < int(blockParts.Total()); i++ {
 				part := blockParts.GetPart(i)
-				lazyProposer.sendInternalMessage(msgInfo{&BlockPartMessage{lazyProposer.rs.Height, lazyProposer.rs.Round, part}, ""})
+				lazyProposer.sendInternalMessage(msgInfo{Msg: &BlockPartMessage{lazyProposer.rs.Height, lazyProposer.rs.Round, part}, PeerID: ""})
 			}
 			lazyProposer.Logger.Info("Signed proposal", "height", height, "round", round, "proposal", proposal)
 			lazyProposer.Logger.Debug(fmt.Sprintf("Signed proposal block: %v", block))
