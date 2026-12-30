@@ -192,3 +192,21 @@ func TestPeerSetGet(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// TestPeerSetRemoveOtherConnection checks that removing a connection that was
+// never added keeps the added connection to the same peer.
+func TestPeerSetRemoveOtherConnection(t *testing.T) {
+	t.Parallel()
+
+	added := newMockPeer(nil)
+	other := &mockPeer{ip: added.ip, id: added.id}
+	peerSet := NewPeerSet()
+	assert.NoError(t, peerSet.Add(added))
+
+	assert.False(t, peerSet.Remove(other))
+	assert.Equal(t, Peer(added), peerSet.Get(added.ID()))
+	assert.Equal(t, 1, peerSet.Size())
+
+	assert.True(t, peerSet.Remove(added))
+	assert.Zero(t, peerSet.Size())
+}
