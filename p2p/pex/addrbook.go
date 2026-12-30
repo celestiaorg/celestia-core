@@ -169,6 +169,14 @@ func (a *addrBook) OnStop() {
 	a.BaseService.OnStop()
 }
 
+// Stop implements Service. It returns after the last save to the file.
+func (a *addrBook) Stop() error {
+	// OnStop cannot wait, because the quit channel closes after it returns.
+	err := a.BaseService.Stop()
+	a.wg.Wait()
+	return err
+}
+
 func (a *addrBook) Wait() {
 	a.wg.Wait()
 }
