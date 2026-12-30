@@ -28,8 +28,8 @@ type claimFixture struct {
 // newClaimFixture returns a fixture with a fixed window and the given peers, each of which
 // may claim, holding every part but missing.
 func newClaimFixture(t *testing.T, peers, window int, missing ...int) *claimFixture {
-	setRetryWindow(t, window)
 	setRetryClaimants(t, max(peers, 1))
+	setRetryWindow(t, window, window)
 	reactors, switches := testBlockPropReactors(1, defaultTestP2PConf())
 	stopSwitchesOnCleanup(t, switches)
 	r := reactors[0]
@@ -92,6 +92,27 @@ func (f *claimFixture) age(peer int, height int64, d time.Duration) {
 	ageRequests(f.ps(peer), height, 0, d)
 }
 
+// setRate makes n both the peer's rate and its held rate, see fillRate.
+func setRate(ps *PeerState, n int) {
+	ps.mtx.Lock()
+	defer ps.mtx.Unlock()
+	fillRate(ps, n, time.Now())
+}
+
+// fillRate replaces the peer's credited parts by rateSamples, or n if fewer, each 1/n s after
+// the one before, the last at last, as if it had sent n. The caller must hold mtx.
+func fillRate(ps *PeerState, n int, last time.Time) {
+	ps.nCredits = 0
+	if n == 0 {
+		return
+	}
+	gap := time.Second / time.Duration(n)
+	for i := range min(n, rateSamples) {
+		ps.credits[i] = credit{at: last.Add(-time.Duration(min(n, rateSamples)-1-i) * gap), busy: gap}
+	}
+	ps.nCredits = n
+}
+
 func requireDisjoint(t *testing.T, a, b []int) {
 	t.Helper()
 	for _, x := range a {
@@ -137,11 +158,12 @@ func TestClaimantsHoldDisjointSlices(t *testing.T) {
 	require.Len(t, all, 16)
 }
 
-// TestCatchupDefaults asserts the shipped catch-up bounds: windows of 64 parts, one
-// claimant and a 2 s claim timeout.
+// TestCatchupDefaults asserts the shipped catch-up bounds: adaptive windows of 32 to 256
+// parts, 8 claimants and a 2 s claim timeout.
 func TestCatchupDefaults(t *testing.T) {
-	require.Equal(t, 64, RetryWindow)
-	require.Equal(t, 1, RetryClaimants)
+	require.Equal(t, 32, RetryWindowMin)
+	require.Equal(t, 256, RetryWindowMax)
+	require.Equal(t, 8, RetryClaimants)
 	require.Equal(t, 2*time.Second, CatchupRequestTimeout)
 }
 
@@ -192,7 +214,8 @@ func TestHigherEntryWaitsForLowerClaims(t *testing.T) {
 	require.Equal(t, []int{0, 1, 2, 3}, f.asked(0, f.height))
 	require.Empty(t, f.asked(0, next), "the lower entry still has unclaimed parts")
 
-	setRetryWindow(t, 64)
+	setRetryWindow(t, 64, 64)
+	setRate(f.ps(0), 100) // a backlog above both entries
 	f.r.retryWants()
 	require.Len(t, f.asked(0, f.height), int(f.parts.Total()))
 	require.Len(t, f.asked(0, next), int(f.parts.Total()), "the lower entry is fully claimed")
@@ -259,7 +282,7 @@ func TestRefusedOnlyWhenDeliveringElsewhere(t *testing.T) {
 	// peer 0 serves a higher entry, peer 1 delivers nothing, peer 2 delivers here.
 	busy := f.ps(0)
 	busy.AddRequests(next, 0, createBitArray(int(f.parts.Total())*2, []int{0}))
-	busy.ReceivedPart(next, 0, 0, true)
+	busy.ReceivedPart(next, 0, 0, time.Time{}, false, true)
 	f.deliver(2, f.asked(2, f.height)[0])
 
 	silent, busyAsked := f.asked(1, f.height), f.asked(0, f.height)
@@ -355,15 +378,16 @@ func newTipFixtureSized(t *testing.T, peers, txSize int) (*Reactor, []*recording
 	return r, rps, cb, parts
 }
 
-// setTipProgress moves the entry's last progress back by d.
+// setTipProgress starts the entry's progress window d ago.
 func setTipProgress(r *Reactor, height int64, round int32, d time.Duration) {
 	r.claimMtx.Lock()
 	defer r.claimMtx.Unlock()
-	r.proposals[height][round].lastProgress = time.Now().Add(-d)
+	r.proposals[height][round].windowAt = time.Now().Add(-d)
 }
 
-// TestIdleTipHandedToClaimPass asserts that a tip entry nobody holds a request at and
-// that gained no part for the request timeout is asked for by the claim pass, with proofs.
+// TestIdleTipHandedToClaimPass asserts that a tip entry that gained no part in a window of
+// the request timeout is asked for by the claim pass, with proofs, though a peer holds a
+// request there, and not before the window ends.
 func TestIdleTipHandedToClaimPass(t *testing.T) {
 	r, peers, cb, total := newTipFixture(t, 3)
 	h, round := cb.Proposal.Height, cb.Proposal.Round
@@ -371,15 +395,13 @@ func TestIdleTipHandedToClaimPass(t *testing.T) {
 	others := func() (wants []*propproto.WantParts) {
 		return append(peers[1].sentWantMsgs(), peers[2].sentWantMsgs()...)
 	}
+	for _, rp := range peers[1:] {
+		setRate(r.getPeer(rp.ID()), 20) // a backlog above the missing parts
+	}
 
-	setTipProgress(r, h, round, time.Hour)
+	setTipProgress(r, h, round, r.requestTimeout/2)
 	r.scan()
-	require.Empty(t, others(), "a request is outstanding")
-
-	r.RemovePeer(peers[0], nil)
-	setTipProgress(r, h, round, 0)
-	r.scan()
-	require.Empty(t, others(), "a part arrived within the timeout")
+	require.Empty(t, others(), "the window has not ended")
 
 	setTipProgress(r, h, round, r.requestTimeout)
 	r.scan()
@@ -392,7 +414,7 @@ func TestIdleTipHandedToClaimPass(t *testing.T) {
 			asked[uint32(i)] = true
 		}
 	}
-	require.True(t, asked[5])
+	require.True(t, asked[5], "though a request is outstanding")
 }
 
 // TestStalledScanSkipsHandOff asserts that the first scan after a stall does not hand off
@@ -408,7 +430,7 @@ func TestStalledScanSkipsHandOff(t *testing.T) {
 	require.False(t, entry.catchup || entry.handedOff, "the scan after a stall hands off nothing")
 	r.pmtx.Unlock()
 	r.claimMtx.Lock()
-	require.Less(t, time.Since(entry.lastProgress), r.requestTimeout, "the window restarts")
+	require.Less(t, time.Since(entry.windowAt), r.requestTimeout, "the window restarts")
 	r.claimMtx.Unlock()
 }
 
@@ -532,7 +554,7 @@ func TestHavesSkipAskedParts(t *testing.T) {
 		r, peers, cb := setup(t)
 		h, round := cb.Proposal.Height, cb.Proposal.Round
 		setRetryClaimants(t, 1)
-		setRetryWindow(t, 4)
+		setRetryWindow(t, 4, 4)
 		entry := tipEntry(r, h, round)
 		r.pmtx.Lock()
 		entry.catchup = true
@@ -571,8 +593,8 @@ func TestRefillSkipsRemovedPeer(t *testing.T) {
 	f := newClaimFixture(t, 1, 4)
 	f.r.retryWants()
 	ps := f.ps(0)
-	ps.ReceivedPart(f.height, 0, 0, true)
-	ps.ReceivedPart(f.height, 0, 1, true)
+	ps.ReceivedPart(f.height, 0, 0, time.Time{}, false, true)
+	ps.ReceivedPart(f.height, 0, 1, time.Time{}, false, true)
 	f.r.RemovePeer(f.peers[0], nil)
 	f.r.refill(ps, f.height, 0)
 	require.Equal(t, 1, f.peers[0].sentWants())
@@ -612,13 +634,14 @@ func TestPrunedPartCreditsNothing(t *testing.T) {
 }
 
 // TestCopyAfterExpiryCreditsOnce asserts that a copy of a held part asked of a peer
-// credits it although its request expired, and only the first copy does.
+// credits it although its request expired without a strike, and only the first copy does.
 func TestCopyAfterExpiryCreditsOnce(t *testing.T) {
 	f := newClaimFixture(t, 2, 4, 0, 1, 2, 3)
 	ps := f.ps(0)
 	ps.AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{0, 1, 2, 3}))
 	f.age(0, f.height, 3*CatchupRequestTimeout)
-	require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false))
+	// without a strike: a struck peer's copies credit nothing.
+	require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false, false))
 	f.ps(1).AddRequests(f.height, 0, createBitArray(int(f.parts.Total())*2, []int{0}))
 	f.deliver(1, 0)
 
@@ -1023,7 +1046,7 @@ func TestRefusedPeerAskedOnceOthersExpired(t *testing.T) {
 		// peer 0 serves a higher entry, peer 1 delivers nothing.
 		busy := f.ps(0)
 		busy.AddRequests(next, 0, createBitArray(int(f.parts.Total())*2, []int{0}))
-		busy.ReceivedPart(next, 0, 0, true)
+		busy.ReceivedPart(next, 0, 0, time.Time{}, false, true)
 		f.r.scan()
 		require.True(t, busy.Claim(f.height, 0).refused)
 		require.NotEmpty(t, f.asked(0, f.height), "the refused peer is asked once the other expired")
@@ -1064,7 +1087,7 @@ func TestRefillSkipsTipAndEmptiedClaim(t *testing.T) {
 		}()
 		time.Sleep(100 * time.Millisecond) // the refill waits for the claim lock
 		f.age(0, f.height, 3*CatchupRequestTimeout)
-		require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false))
+		require.NotNil(t, ps.ExpireClaim(f.height, 0, ps.Claim(f.height, 0).clock, true, false, true))
 		f.r.claimMtx.Unlock()
 		<-done
 		require.Zero(t, f.peers[0].sentWants(), "a peer with no request left is no claimant")
@@ -1117,9 +1140,9 @@ func TestClaimClockBorrowsOnlyFreshParts(t *testing.T) {
 	ageRequests(ps, h, 0, time.Minute)
 	before := ps.Claim(h, 0).clock
 
-	ps.ReceivedPart(h-1, 0, 0, false)
+	ps.ReceivedPart(h-1, 0, 0, time.Time{}, false, false)
 	require.Equal(t, before, ps.Claim(h, 0).clock, "a copy at a lower entry refreshes nothing")
-	ps.ReceivedPart(h-1, 0, 1, true)
+	ps.ReceivedPart(h-1, 0, 1, time.Time{}, false, true)
 	require.True(t, ps.Claim(h, 0).clock.After(before), "a part we lacked at a lower entry refreshes the claim")
 }
 
@@ -1158,7 +1181,7 @@ func TestAskingSilentPeerDoesNotExtendClaim(t *testing.T) {
 
 	ps.AddRequests(h, 0, createBitArray(8, []int{2}))
 	require.Equal(t, before, ps.Claim(h, 0).clock, "asking a silent peer for more extends nothing")
-	ps.ReceivedPart(h, 0, 0, true)
+	ps.ReceivedPart(h, 0, 0, time.Time{}, false, true)
 	ps.AddRequests(h, 0, createBitArray(8, []int{3}))
 	require.True(t, ps.Claim(h, 0).clock.After(before))
 	require.Equal(t, []int{1, 2, 3}, ps.Claim(h, 0).requests.GetTrueIndices())

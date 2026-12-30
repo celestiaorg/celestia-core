@@ -497,7 +497,7 @@ func TestHandleCachedCompactBlockRejectsConflictBeforeForwarding(t *testing.T) {
 	cbB, _ := createCompactBlock(t, propB, psB, metaDataB)
 	require.False(t, cbA.Proposal.BlockID.Equals(cbB.Proposal.BlockID))
 
-	applied := n1.handleCachedCompactBlock(cbB)
+	applied := n1.handleCachedCompactBlock(cbB, "")
 	require.False(t, applied, "conflicting cached proposal should be rejected")
 
 	// B must not have been forwarded to the consensus proposal channel.
@@ -540,7 +540,7 @@ func TestHandleCachedCompactBlockAllowsIdenticalDuplicate(t *testing.T) {
 		<-n1.GetProposalChan()
 	}
 
-	applied := n1.handleCachedCompactBlock(cbA)
+	applied := n1.handleCachedCompactBlock(cbA, "")
 	require.True(t, applied, "identical duplicate should still be applied")
 
 	select {
@@ -1024,7 +1024,7 @@ func TestHandleCachedCompactBlockForwardsOnce(t *testing.T) {
 	}
 
 	for i := 0; i < 10; i++ {
-		require.True(t, n1.handleCachedCompactBlock(cb))
+		require.True(t, n1.handleCachedCompactBlock(cb, ""))
 	}
 
 	select {
@@ -1059,6 +1059,9 @@ func TestCachedCompactBlockRetryAsksOnlyMissing(t *testing.T) {
 	for _, i := range []int{0, total - 1} {
 		_, err := entry.block.AddOriginalPart(parts.GetPart(i))
 		require.NoError(t, err)
+	}
+	for _, rp := range peers {
+		setRate(r.getPeer(rp.ID()), 100)
 	}
 	r.pmtx.Lock()
 	entry.catchup = true
@@ -1133,7 +1136,7 @@ func TestHandleCachedCompactBlockDoesNotBlock(t *testing.T) {
 
 			done := make(chan bool, 1)
 			go func() {
-				done <- n1.handleCachedCompactBlock(cb)
+				done <- n1.handleCachedCompactBlock(cb, "")
 			}()
 			select {
 			case applied := <-done:
