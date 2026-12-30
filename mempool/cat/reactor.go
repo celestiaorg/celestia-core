@@ -2,6 +2,7 @@ package cat
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -59,6 +60,9 @@ const (
 	// When a peer reaches this limit, requests will be sent to alternative peers instead.
 	maxRequestsPerPeer = 30
 
+	// stickySaltSize is the size in bytes of a generated sticky peer salt.
+	stickySaltSize = 32
+
 	// maxSignerLength is the maximum allowed length for a signer field in SeenTx messages.
 	maxSignerLength = 64
 )
@@ -102,7 +106,7 @@ type ReactorOptions struct {
 	TraceClient trace.Tracer
 
 	// StickyPeerSalt is used to derive the rendezvous hash for sticky peer selection.
-	// If unset, all nodes will derive the same peer ordering.
+	// The salt is local to the node. If unset, the reactor generates a random one.
 	StickyPeerSalt []byte
 
 	// MaxPersistentStickyPeers caps how many persistent peers are guaranteed
@@ -167,7 +171,14 @@ func NewReactor(mempool *TxPool, opts *ReactorOptions) (*Reactor, error) {
 		p2p.WithTraceClient(traceClient),
 	)
 	memR.stickySalt.Store([]byte(nil)) // establish concrete []byte type for atomic.Value
-	memR.SetStickySalt(opts.StickyPeerSalt)
+	salt := opts.StickyPeerSalt
+	if len(salt) == 0 {
+		salt = make([]byte, stickySaltSize)
+		if _, err := rand.Read(salt); err != nil {
+			return nil, fmt.Errorf("generating sticky peer salt: %w", err)
+		}
+	}
+	memR.SetStickySalt(salt)
 	return memR, nil
 }
 
