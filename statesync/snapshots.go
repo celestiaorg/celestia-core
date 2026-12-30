@@ -23,12 +23,19 @@ type snapshot struct {
 
 	trustedAppHash    []byte // populated by light client
 	trustedAppVersion uint64 // populated by light client
+
+	cachedKey *snapshotKey // populated by snapshotPool.Add
 }
 
 // Key generates a snapshot key, used for lookups. It takes into account not only the height and
 // format, but also the chunks, hash, and metadata in case peers have generated snapshots in a
 // non-deterministic manner. All fields must be equal for the snapshot to be considered the same.
+//
+// The pool caches the key, so those fields must not change after the snapshot is added to it.
 func (s *snapshot) Key() snapshotKey {
+	if s.cachedKey != nil {
+		return *s.cachedKey
+	}
 	// Hash.Write() never returns an error.
 	hasher := sha256.New()
 	hasher.Write([]byte(fmt.Sprintf("%v:%v:%v", s.Height, s.Format, s.Chunks))) //nolint:staticcheck
@@ -81,6 +88,12 @@ func newSnapshotPool() *snapshotPool {
 // the light client, and the expected app hash is set for the snapshot.
 func (p *snapshotPool) Add(peer snapshotPeer, snapshot *snapshot) (bool, error) {
 	key := snapshot.Key()
+	if snapshot.cachedKey == nil {
+		// Peers choose the metadata, which can be up to snapshotMsgSize, and every
+		// chunk request looks the snapshot up by key. Hash it only once. This is
+		// set before the pool shares the snapshot, so readers need no lock.
+		snapshot.cachedKey = &key
+	}
 
 	p.Lock()
 	defer p.Unlock()

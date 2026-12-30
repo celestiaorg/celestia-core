@@ -38,6 +38,29 @@ func TestSnapshot_Key(t *testing.T) {
 	}
 }
 
+// The metadata of a snapshot can be up to 4 MB, so the pool must not hash it
+// again for each chunk request. Changing the metadata after Add shows whether
+// it does, because a new hash would not find the snapshot.
+func TestSnapshotPool_AddCachesKey(t *testing.T) {
+	peer := &p2pmocks.Peer{}
+	peer.On("ID").Return(p2p.ID("id"))
+
+	s := &snapshot{Height: 1, Format: 1, Chunks: 1, Hash: []byte{1}, Metadata: []byte{1}}
+	key := s.Key()
+
+	pool := newSnapshotPool()
+	added, err := pool.Add(peer, s)
+	require.NoError(t, err)
+	require.True(t, added)
+
+	s.Metadata[0] = 2
+	require.Equal(t, key, s.Key())
+	require.NotNil(t, pool.GetPeer(s))
+
+	pool.Reject(s)
+	require.Nil(t, pool.Best())
+}
+
 func TestSnapshotPool_Add(t *testing.T) {
 	peer := &p2pmocks.Peer{}
 	peer.On("ID").Return(p2p.ID("id"))
