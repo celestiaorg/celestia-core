@@ -145,7 +145,7 @@ func TestBlockPoolBasic(t *testing.T) {
 			if !pool.IsRunning() {
 				return
 			}
-			first, second, _ := pool.PeekTwoBlocks()
+			first, second, _, _, _ := pool.PeekTwoBlocks()
 			if first != nil && second != nil {
 				pool.PopRequest()
 			} else {
@@ -208,7 +208,7 @@ func TestBlockPoolTimeout(t *testing.T) {
 			if !pool.IsRunning() {
 				return
 			}
-			first, second, _ := pool.PeekTwoBlocks()
+			first, second, _, _, _ := pool.PeekTwoBlocks()
 			if first != nil && second != nil {
 				pool.PopRequest()
 			} else {
@@ -404,11 +404,11 @@ func TestBlockPoolMaliciousNode(t *testing.T) {
 			case <-pool.Quit():
 				return
 			case <-ticker.C:
-				first, second, _ := pool.PeekTwoBlocks()
+				first, second, _, _, secondPeerID := pool.PeekTwoBlocks()
 				if first != nil && second != nil {
 					if second.LastCommit == nil {
 						// Second block is fake
-						pool.RemovePeerAndRedoAllPeerRequests(second.Height)
+						pool.RemovePeerAndRedoAllPeerRequests(secondPeerID)
 					} else {
 						pool.PopRequest()
 					}
@@ -519,11 +519,11 @@ func TestBlockPoolMaliciousNodeMaxInt64(t *testing.T) {
 			case <-pool.Quit():
 				return
 			case <-ticker.C:
-				first, second, _ := pool.PeekTwoBlocks()
+				first, second, _, _, secondPeerID := pool.PeekTwoBlocks()
 				if first != nil && second != nil {
 					if second.LastCommit == nil {
 						// Second block is fake
-						pool.RemovePeerAndRedoAllPeerRequests(second.Height)
+						pool.RemovePeerAndRedoAllPeerRequests(secondPeerID)
 					} else {
 						pool.PopRequest()
 					}
@@ -1199,4 +1199,61 @@ func TestBlockPoolAwaitsBlockFrom(t *testing.T) {
 
 	require.NoError(t, pool.Stop())
 	require.False(t, pool.awaitsBlockFrom("a"), "stopped")
+}
+
+// TestPeekTwoBlocksReportsSuppliers checks that a failed verification is
+// blamed on the peers that sent the verified blocks, even if the pool got
+// blocks from another peer at the same heights in the meantime.
+func TestPeekTwoBlocksReportsSuppliers(t *testing.T) {
+	const sender, other = p2p.ID("sender"), p2p.ID("other")
+	requestsCh := make(chan BlockRequest, 100)
+	pool := NewBlockPool(1, requestsCh, make(chan peerError, 100))
+	pool.SetLogger(log.NewNopLogger())
+	require.NoError(t, pool.Start())
+	t.Cleanup(func() { require.NoError(t, pool.Stop()) })
+
+	// serve answers the requests for heights 1 and 2 made to peerID.
+	serve := func(peerID p2p.ID) {
+		for served := 0; served < 2; {
+			select {
+			case request := <-requestsCh:
+				if request.PeerID != peerID || request.Height > 2 {
+					continue
+				}
+				block := &types.Block{Header: types.Header{Height: request.Height}, LastCommit: &types.Commit{}}
+				require.NoError(t, pool.AddBlock(peerID, block, nil, 123))
+				served++
+			case <-time.After(10 * time.Second):
+				t.Fatalf("no request to peer %s", peerID)
+			}
+		}
+	}
+
+	pool.SetPeerRange(sender, 1, 2)
+	serve(sender)
+	first, second, _, firstPeerID, secondPeerID := pool.PeekTwoBlocks()
+	require.NotNil(t, first)
+	require.NotNil(t, second)
+	require.Equal(t, sender, firstPeerID)
+	require.Equal(t, sender, secondPeerID)
+
+	// While the two blocks are verified, the pool replaces them.
+	pool.SetPeerRange(other, 1, 2)
+	pool.RedoRequestFrom(first.Height, sender)
+	pool.RedoRequestFrom(second.Height, sender)
+	serve(other)
+
+	// The verification fails.
+	pool.RemovePeerAndRedoAllPeerRequests(firstPeerID)
+	pool.RemovePeerAndRedoAllPeerRequests(secondPeerID)
+
+	require.True(t, pool.IsPeerBanned(sender))
+	require.False(t, pool.IsPeerBanned(other))
+
+	// The blocks of the other peer stay in the pool.
+	first, second, _, firstPeerID, secondPeerID = pool.PeekTwoBlocks()
+	require.NotNil(t, first)
+	require.NotNil(t, second)
+	require.Equal(t, other, firstPeerID)
+	require.Equal(t, other, secondPeerID)
 }

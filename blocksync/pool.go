@@ -325,17 +325,24 @@ func (pool *BlockPool) anyPeerHasBlocks() bool {
 // and their associated signatures, as this is critical to consensus in ABCI++
 // as we switch from block sync to consensus mode.
 //
+// It also returns the peers that sent the two blocks. If verification fails,
+// the caller must blame these peers: by then, the pool can hold blocks from
+// other peers at the same heights.
+//
 // The caller will verify the commit.
-func (pool *BlockPool) PeekTwoBlocks() (first, second *types.Block, firstExtCommit *types.ExtendedCommit) {
+func (pool *BlockPool) PeekTwoBlocks() (
+	first, second *types.Block,
+	firstExtCommit *types.ExtendedCommit,
+	firstPeerID, secondPeerID p2p.ID,
+) {
 	pool.mtx.Lock()
 	defer pool.mtx.Unlock()
 
 	if r := pool.requesters[pool.height]; r != nil {
-		first = r.getBlock()
-		firstExtCommit = r.getExtendedCommit()
+		first, firstExtCommit, firstPeerID = r.received()
 	}
 	if r := pool.requesters[pool.height+1]; r != nil {
-		second = r.getBlock()
+		second, _, secondPeerID = r.received()
 	}
 	return
 }
@@ -370,24 +377,15 @@ func (pool *BlockPool) PopRequest() {
 	pool.updateMaxPeerHeight()
 }
 
-// RemovePeerAndRedoAllPeerRequests retries the request at the given height and
-// all the requests made to the same peer. The peer is removed from the pool.
-// Returns the ID of the removed peer.
-func (pool *BlockPool) RemovePeerAndRedoAllPeerRequests(height int64) p2p.ID {
+// RemovePeerAndRedoAllPeerRequests removes the peer from the pool, bans it and
+// retries all the requests made to it. Blocks from other peers are kept.
+func (pool *BlockPool) RemovePeerAndRedoAllPeerRequests(peerID p2p.ID) {
 	pool.mtx.Lock()
 	defer pool.mtx.Unlock()
 
-	request := pool.requesters[height]
-	if request == nil {
-		// this shouldn't happen, but to be on the safe side, let's ignore
-		pool.Logger.Error("Unable to remove peer request, because the requester is nil", "height", height)
-		return ""
-	}
-	peerID := request.gotBlockFromPeerID()
-	// RemovePeer will redo all requesters associated with this peer.
+	// removePeer will redo all requesters associated with this peer.
 	pool.removePeer(peerID)
 	pool.banPeer(peerID)
-	return peerID
 }
 
 // RedoRequestFrom retries the request at the given height. It does not remove the
@@ -1018,10 +1016,12 @@ func (bpr *bpRequester) getBlock() *types.Block {
 	return bpr.block
 }
 
-func (bpr *bpRequester) getExtendedCommit() *types.ExtendedCommit {
+// received returns the block, its extended commit and the peer that sent them.
+// They are read together so that they always belong to the same response.
+func (bpr *bpRequester) received() (*types.Block, *types.ExtendedCommit, p2p.ID) {
 	bpr.mtx.Lock()
 	defer bpr.mtx.Unlock()
-	return bpr.extCommit
+	return bpr.block, bpr.extCommit, bpr.gotBlockFrom
 }
 
 // wouldStoreFrom reports whether setBlock would store a block from peerID.
