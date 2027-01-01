@@ -244,7 +244,7 @@ func (h *bsHarness) schedule() {
 // syncStep performs one iteration of poolRoutine's block processing.
 func (h *bsHarness) syncStep() {
 	t, r := h.t, h.r
-	first, second, extCommit := r.pool.PeekTwoBlocks()
+	first, second, extCommit, firstPeerID, secondPeerID := r.pool.PeekTwoBlocks()
 	if first == nil || second == nil {
 		return
 	}
@@ -276,10 +276,10 @@ func (h *bsHarness) syncStep() {
 		err = h.state.Validators.VerifyCommitExtended(chainID, firstID, first.Height, extCommit)
 	}
 	if err != nil {
-		for _, height := range []int64{first.Height, second.Height} {
+		for _, peerID := range []p2p.ID{firstPeerID, secondPeerID} {
 			// The harness peers are not in the switch's peer set, so stop
 			// them directly.
-			peerID := r.pool.RemovePeerAndRedoAllPeerRequests(height)
+			r.pool.RemovePeerAndRedoAllPeerRequests(peerID)
 			for _, p := range h.peers {
 				if p.id == peerID && p.IsRunning() {
 					h.sw.StopPeerForError(p, ErrReactorValidation{Err: err}, r.String())
