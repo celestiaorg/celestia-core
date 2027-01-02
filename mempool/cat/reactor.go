@@ -93,6 +93,10 @@ type Reactor struct {
 	capacityRetryTimer     *time.Timer
 	capacityRetryStopped   bool
 	capacityRetryWg        sync.WaitGroup
+	// capacityRetryCtx bounds the application queries made by a retry pass,
+	// so a query on an unresponsive application cannot hold up OnStop.
+	capacityRetryCtx    context.Context
+	capacityRetryCancel context.CancelFunc
 }
 
 type ReactorOptions struct {
@@ -175,6 +179,7 @@ func NewReactor(mempool *TxPool, opts *ReactorOptions) (*Reactor, error) {
 		p2p.WithQueueingFunc(memR.TryQueueUnprocessedEnvelope),
 		p2p.WithTraceClient(traceClient),
 	)
+	memR.capacityRetryCtx, memR.capacityRetryCancel = context.WithCancel(context.Background())
 	memR.stickySalt.Store([]byte(nil)) // establish concrete []byte type for atomic.Value
 	memR.SetStickySalt(opts.StickyPeerSalt)
 	return memR, nil
@@ -373,7 +378,7 @@ func (memR *Reactor) processNowOrBuffer(cachedTx *types.CachedTx, key types.TxKe
 	}
 
 	// At the expected sequence or no sequence returned: process it now.
-	expectedSeq, haveExpected := memR.querySequenceFromApplication(signer)
+	expectedSeq, haveExpected := memR.querySequenceFromApplication(context.Background(), signer)
 	if !haveExpected || sequence == expectedSeq {
 		return true
 	}
@@ -494,7 +499,7 @@ func (memR *Reactor) Receive(e p2p.Envelope) {
 			return
 		}
 
-		expectedSeq, haveExpected := memR.querySequenceFromApplication(msg.Signer)
+		expectedSeq, haveExpected := memR.querySequenceFromApplication(context.Background(), msg.Signer)
 		if !haveExpected {
 			memR.Logger.Error("no signer sequence found in application", "signer", fmt.Sprintf("%X", msg.Signer))
 			return
@@ -772,7 +777,7 @@ func (memR *Reactor) processReceivedTx(cachedTx *types.CachedTx, key types.TxKey
 
 	if len(rsp.Address) > 0 {
 		memR.processReceivedBuffer(rsp.Address)
-		memR.processPendingSeenForSigner(rsp.Address)
+		memR.processPendingSeenForSigner(context.Background(), rsp.Address)
 	}
 
 	if !memR.opts.ListenOnly {
@@ -788,7 +793,7 @@ func (memR *Reactor) claimsNotAhead(key types.TxKey) []*PendingTxInfo {
 	for _, claim := range memR.mempool.seenTracker.PendingClaims(key) {
 		seq, ok := expected[claim.signerKey]
 		if !ok {
-			if seq, ok = memR.querySequenceFromApplication(claim.signer); !ok {
+			if seq, ok = memR.querySequenceFromApplication(context.Background(), claim.signer); !ok {
 				continue
 			}
 			expected[claim.signerKey] = seq
@@ -808,7 +813,7 @@ func (memR *Reactor) processReceivedBuffer(signer []byte) {
 	}
 
 	for {
-		expectedSeq, haveExpected := memR.querySequenceFromApplication(signer)
+		expectedSeq, haveExpected := memR.querySequenceFromApplication(context.Background(), signer)
 		if !haveExpected {
 			break
 		}
@@ -849,7 +854,7 @@ func (memR *Reactor) processReceivedBuffer(signer []byte) {
 // (seenPerSignerLimit claims), goes less than maxReceivedBufferSize sequences
 // ahead, and requestTx asks each peer for at most maxRequestsPerPeer txs. A
 // tx is only requested from peers that said they have it.
-func (memR *Reactor) processPendingSeenForSigner(signer []byte) {
+func (memR *Reactor) processPendingSeenForSigner(ctx context.Context, signer []byte) {
 	if len(signer) == 0 {
 		return
 	}
@@ -858,7 +863,7 @@ func (memR *Reactor) processPendingSeenForSigner(signer []byte) {
 	if len(entries) == 0 {
 		return
 	}
-	expectedSeq, haveExpected := memR.querySequenceFromApplication(signer)
+	expectedSeq, haveExpected := memR.querySequenceFromApplication(ctx, signer)
 	if !haveExpected {
 		memR.Logger.Error("no signer found in application")
 		return
@@ -987,9 +992,9 @@ func (memR *Reactor) scheduleCapacityRetryLocked() {
 	memR.capacityRetryTimer = time.AfterFunc(capacityRetryInterval, memR.retryPendingSeenOnCapacity)
 }
 
-// stopCapacityRetries cancels a pending retry pass and waits for a running
-// one, so no retry queries the application or updates the request scheduler
-// after OnStop returns.
+// stopCapacityRetries cancels a pending retry pass, aborts a query that a
+// running pass is blocked on, and waits for the pass, so no retry queries the
+// application or updates the request scheduler after OnStop returns.
 func (memR *Reactor) stopCapacityRetries() {
 	memR.capacityRetryMtx.Lock()
 	memR.capacityRetryStopped = true
@@ -1001,6 +1006,7 @@ func (memR *Reactor) stopCapacityRetries() {
 		memR.capacityRetryTimer = nil
 	}
 	memR.capacityRetryMtx.Unlock()
+	memR.capacityRetryCancel()
 	memR.capacityRetryWg.Wait()
 }
 
@@ -1030,7 +1036,7 @@ func (memR *Reactor) retryPendingSeenOnCapacity() {
 			return
 		}
 		if memR.hasPendingEntryFromPeers(signer, peers) {
-			memR.processPendingSeenForSigner(signer)
+			memR.processPendingSeenForSigner(memR.capacityRetryCtx, signer)
 		}
 	}
 
@@ -1104,7 +1110,7 @@ func (memR *Reactor) refreshPendingSeenQueues() {
 		// (their expected sequence may have advanced due to block commit)
 		memR.processReceivedBuffer(signer)
 		// Then request more pending txs
-		memR.processPendingSeenForSigner(signer)
+		memR.processPendingSeenForSigner(context.Background(), signer)
 	}
 }
 
@@ -1130,8 +1136,7 @@ func (memR *Reactor) dropBufferedCopy(buffered *bufferedTx) {
 	seen.RemovePeerFromTx(buffered.txKey, buffered.txInfo.SenderID)
 }
 
-func (memR *Reactor) querySequenceFromApplication(signer []byte) (uint64, bool) {
-	ctx := context.Background()
+func (memR *Reactor) querySequenceFromApplication(ctx context.Context, signer []byte) (uint64, bool) {
 	resp, err := memR.mempool.proxyAppConn.QuerySequence(ctx, &abci.RequestQuerySequence{Signer: signer})
 	if err != nil || resp == nil {
 		return 0, false
