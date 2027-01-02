@@ -361,7 +361,7 @@ func requireRequestedAndAccepted(t *testing.T, reactor *Reactor, pool *TxPool, a
 	t.Helper()
 	key := tx.Key()
 	app.SetSequence(string(signer), sequence)
-	reactor.processPendingSeenForSigner(signer)
+	reactor.processPendingSeenForSigner(context.Background(), signer)
 	require.EqualValues(t, reactor.ids.GetIDForPeer(want.ID()), reactor.requests.ForTx(key), "the tx must be requested again once its gap closes")
 
 	receiveTx(reactor, want, tx)
@@ -580,7 +580,7 @@ func TestReactorCapFallbackDeliveryKeepsQueuedMetadata(t *testing.T) {
 		require.True(t, reactor.requests.Add(newDefaultTx(fmt.Sprintf("filler-%d", i)).Key(), announcerID, nil))
 	}
 	app.SetSequence(string(signer), 2)
-	reactor.processPendingSeenForSigner(signer)
+	reactor.processPendingSeenForSigner(context.Background(), signer)
 	require.EqualValues(t, otherID, reactor.requests.ForTx(next.Key()))
 	require.EqualValues(t, otherID, reactor.requests.ForTx(ahead.Key()))
 
@@ -616,7 +616,7 @@ func TestReactorRejectedDeliveryDropsDisprovedClaims(t *testing.T) {
 
 	receiveSeenTx(reactor, first, key, signer, 1)
 	app.SetSequence(string(signer), 1)
-	reactor.processPendingSeenForSigner(signer)
+	reactor.processPendingSeenForSigner(context.Background(), signer)
 	require.EqualValues(t, reactor.ids.GetIDForPeer(first.ID()), reactor.requests.ForTx(key))
 
 	receiveSeenTx(reactor, second, key, signer, 3)
@@ -676,7 +676,7 @@ func TestReactorRejectedDeliveryIsCached(t *testing.T) {
 				receiveSeenTx(reactor, peer, key, signer, 1)
 				require.Contains(t, queuedAt(reactor, signer, key), uint64(1))
 				app.SetSequence(string(signer), 1)
-				reactor.processPendingSeenForSigner(signer)
+				reactor.processPendingSeenForSigner(context.Background(), signer)
 			},
 		},
 	}
@@ -777,7 +777,7 @@ func TestReactorUsedSequenceCleanupKeepsOtherClaims(t *testing.T) {
 	require.ElementsMatch(t, []uint64{1, 3}, queuedAt(reactor, signer, key))
 
 	app.SetSequence(string(signer), 2)
-	reactor.processPendingSeenForSigner(signer)
+	reactor.processPendingSeenForSigner(context.Background(), signer)
 	require.Equal(t, []uint64{3}, queuedAt(reactor, signer, key), "only the claim at the used sequence is dropped")
 
 	requireRequestedAndAccepted(t, reactor, pool, app, honest, signer, 3, tx)
@@ -1056,7 +1056,7 @@ func TestReactorInFlightAnnouncementFollowsSequenceRules(t *testing.T) {
 			receiveSeenTx(reactor, attacker, junk.Key(), signer, tc.sequence)
 			require.Empty(t, queuedAt(reactor, signer, junk.Key()), "a claim not ahead of the expected sequence must not be queued")
 
-			reactor.processPendingSeenForSigner(signer)
+			reactor.processPendingSeenForSigner(context.Background(), signer)
 			require.EqualValues(t, reactor.ids.GetIDForPeer(honest.ID()), reactor.requests.ForTx(real.Key()), "the honest tx must be requested")
 		})
 	}

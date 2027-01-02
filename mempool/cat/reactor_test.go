@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -884,15 +885,17 @@ func requestTxFromPeer(t *testing.T, reactor *Reactor, peer *mocks.Peer, key typ
 // sequenceTrackingApp is a test application that implements SequenceQuerier
 type sequenceTrackingApp struct {
 	*kvstore.Application
-	mtx          sync.Mutex
-	sequences    map[string]uint64
-	checkTxCalls int
+	mtx                sync.Mutex
+	sequences          map[string]uint64
+	querySequenceCalls map[string]int
+	checkTxCalls       int
 }
 
 func newSequenceTrackingApp() *sequenceTrackingApp {
 	return &sequenceTrackingApp{
-		Application: kvstore.NewApplication(db.NewMemDB()),
-		sequences:   make(map[string]uint64),
+		Application:        kvstore.NewApplication(db.NewMemDB()),
+		sequences:          make(map[string]uint64),
+		querySequenceCalls: make(map[string]int),
 	}
 }
 
@@ -939,8 +942,16 @@ func (app *sequenceTrackingApp) QuerySequence(ctx context.Context, req *abcitype
 	app.mtx.Lock()
 	defer app.mtx.Unlock()
 
+	app.querySequenceCalls[string(req.Signer)]++
 	sequence := app.sequences[string(req.Signer)]
 	return &abcitypes.ResponseQuerySequence{Sequence: sequence}, nil
+}
+
+// QuerySequenceCalls returns how many times QuerySequence was called for signer.
+func (app *sequenceTrackingApp) QuerySequenceCalls(signer string) int {
+	app.mtx.Lock()
+	defer app.mtx.Unlock()
+	return app.querySequenceCalls[signer]
 }
 
 // CheckTxCalls returns how many times CheckTx has been invoked.
@@ -1312,7 +1323,7 @@ func TestPendingSeenDroppedWhenSequenceAdvances(t *testing.T) {
 	require.Len(t, reactor.mempool.seenTracker.PendingTxsForSigner(signer), 1)
 
 	app.SetSequence(string(signer), 4)
-	reactor.processPendingSeenForSigner(signer)
+	reactor.processPendingSeenForSigner(context.Background(), signer)
 
 	require.Empty(t, reactor.mempool.seenTracker.PendingTxsForSigner(signer))
 	sourcePeer.AssertNotCalled(t, "TrySend", mock.Anything)
@@ -1357,7 +1368,7 @@ func TestProcessPendingSeenForSignerRequestsConsecutiveSequences(t *testing.T) {
 		}).Return(true).Once()
 	}
 
-	reactor.processPendingSeenForSigner(signer)
+	reactor.processPendingSeenForSigner(context.Background(), signer)
 
 	peer.AssertExpectations(t)
 
@@ -1417,7 +1428,7 @@ func TestProcessPendingSeenForSignerStopsAtGap(t *testing.T) {
 		},
 	}).Return(true).Once()
 
-	reactor.processPendingSeenForSigner(signer)
+	reactor.processPendingSeenForSigner(context.Background(), signer)
 
 	peer.AssertExpectations(t)
 
@@ -1467,7 +1478,7 @@ func TestProcessPendingSeenForSignerSkipsAlreadyInMempool(t *testing.T) {
 		},
 	}).Return(true).Once()
 
-	reactor.processPendingSeenForSigner(signer)
+	reactor.processPendingSeenForSigner(context.Background(), signer)
 
 	peer.AssertExpectations(t)
 
@@ -1505,7 +1516,7 @@ func TestProcessPendingSeenForSignerRespectsMaxBuffer(t *testing.T) {
 	// Expect only maxReceivedBufferSize requests
 	peer.On("TrySend", mock.Anything).Return(true).Maybe()
 
-	reactor.processPendingSeenForSigner(signer)
+	reactor.processPendingSeenForSigner(context.Background(), signer)
 
 	// Count how many were requested
 	entries := reactor.mempool.seenTracker.PendingTxsForSigner(signer)
@@ -1558,7 +1569,7 @@ func TestProcessPendingSeenForSignerSkipsAlreadyRequested(t *testing.T) {
 		},
 	}).Return(true).Once()
 
-	reactor.processPendingSeenForSigner(signer)
+	reactor.processPendingSeenForSigner(context.Background(), signer)
 
 	peer.AssertExpectations(t)
 }
@@ -1829,8 +1840,19 @@ func TestTryRequestQueuedTxFallsBackToAlternativePeer(t *testing.T) {
 	peer3.AssertExpectations(t)
 }
 
+func wantTxEnvelope(key types.TxKey) p2p.Envelope {
+	return p2p.Envelope{
+		ChannelID: MempoolWantsChannel,
+		Message: &protomem.Message{
+			Sum: &protomem.Message_WantTx{
+				WantTx: &protomem.WantTx{TxKey: key[:]},
+			},
+		},
+	}
+}
+
 // TestReactorSeenTxAtPeerCapacityIsQueued verifies that SeenTx is queued when
-// the peer has no free request slots.
+// the peer has no free request slots and requested once a slot is released.
 func TestReactorSeenTxAtPeerCapacityIsQueued(t *testing.T) {
 	app := newSequenceTrackingApp()
 	cc := proxy.NewLocalClientCreator(app)
@@ -1872,21 +1894,372 @@ func TestReactorSeenTxAtPeerCapacityIsQueued(t *testing.T) {
 	require.Len(t, pending, 1)
 	require.Equal(t, key, pending[0].txKey)
 
-	// a slot frees up and the next pending scan sends the request
-	require.True(t, reactor.requests.MarkReceived(peerID, fillKeys[0]))
-	peer.On("TrySend", p2p.Envelope{
-		ChannelID: MempoolWantsChannel,
-		Message: &protomem.Message{
-			Sum: &protomem.Message_WantTx{
-				WantTx: &protomem.WantTx{TxKey: key[:]},
-			},
-		},
-	}).Return(true).Once()
+	// One of the filled requests is delivered, which frees a request slot and
+	// must retry the queued announcement without a height signal.
+	sent := make(chan struct{}, 1)
+	peer.On("TrySend", wantTxEnvelope(key)).Return(true).Once().Run(func(mock.Arguments) {
+		sent <- struct{}{}
+	})
+	reactor.Receive(p2p.Envelope{
+		ChannelID: MempoolDataChannel,
+		Message:   &protomem.Txs{Txs: [][]byte{[]byte("fill-tx-0")}},
+		Src:       peer,
+	})
 
-	reactor.processPendingSeenForSigner(signer)
-
+	select {
+	case <-sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued SeenTx was not retried after a response freed a request slot")
+	}
 	require.Equal(t, peerID, reactor.requests.ForTx(key))
 	peer.AssertExpectations(t)
+}
+
+// TestReactorQueuedSeenTxRetriedOnRequestTimeout verifies that releasing a
+// request slot by a timeout also retries a queued SeenTx announcement.
+func TestReactorQueuedSeenTxRetriedOnRequestTimeout(t *testing.T) {
+	app := newSequenceTrackingApp()
+	cc := proxy.NewLocalClientCreator(app)
+	pool, cleanup := newMempoolWithApp(cc)
+	t.Cleanup(cleanup)
+
+	reactor, err := NewReactor(pool, &ReactorOptions{MaxGossipDelay: 100 * time.Millisecond})
+	require.NoError(t, err)
+	t.Cleanup(reactor.requests.Close)
+
+	signer := []byte("test-signer")
+	app.SetSequence(string(signer), 1)
+
+	peer := genPeer()
+	_, err = reactor.InitPeer(peer)
+	require.NoError(t, err)
+	peerID := reactor.ids.GetIDForPeer(peer.ID())
+
+	// fill the peer to capacity with requests that time out
+	for i := 0; i < maxRequestsPerPeer; i++ {
+		key := types.Tx(fmt.Sprintf("fill-tx-%d", i)).Key()
+		require.True(t, reactor.requests.Add(key, peerID, reactor.onRequestTimeout))
+	}
+
+	// the peer announces a requestable tx while it is at capacity
+	tx := newDefaultTx("queued-tx")
+	key := tx.Key()
+	reactor.Receive(p2p.Envelope{
+		ChannelID: MempoolDataChannel,
+		Message:   &protomem.SeenTx{TxKey: key[:], Signer: signer, Sequence: 1},
+		Src:       peer,
+	})
+	require.Len(t, pool.seenTracker.PendingTxsForSigner(signer), 1)
+	require.Zero(t, reactor.requests.ForTx(key))
+
+	sent := make(chan struct{}, 1)
+	peer.On("TrySend", wantTxEnvelope(key)).Return(true).Once().Run(func(mock.Arguments) {
+		sent <- struct{}{}
+	})
+
+	// when a filled request times out, the released slot is used for the
+	// queued announcement without waiting for a height signal
+	select {
+	case <-sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued SeenTx was not retried after a request timeout released a slot")
+	}
+	require.Equal(t, peerID, reactor.requests.ForTx(key))
+	peer.AssertExpectations(t)
+}
+
+// TestReactorQueuedSeenTxRetriedAfterAnotherPeerRelease verifies that a slot
+// released by another peer does not swallow the retry for the peer that holds
+// the queued announcement.
+func TestReactorQueuedSeenTxRetriedAfterAnotherPeerRelease(t *testing.T) {
+	app := newSequenceTrackingApp()
+	cc := proxy.NewLocalClientCreator(app)
+	pool, cleanup := newMempoolWithApp(cc)
+	t.Cleanup(cleanup)
+
+	reactor, err := NewReactor(pool, &ReactorOptions{})
+	require.NoError(t, err)
+
+	signer := []byte("test-signer")
+	app.SetSequence(string(signer), 1)
+
+	peerA := genPeer()
+	peerB := genPeer()
+	_, err = reactor.InitPeer(peerA)
+	require.NoError(t, err)
+	_, err = reactor.InitPeer(peerB)
+	require.NoError(t, err)
+	peerBID := reactor.ids.GetIDForPeer(peerB.ID())
+
+	// fill both peers to capacity
+	for _, peer := range []struct {
+		peer   *mocks.Peer
+		prefix string
+	}{{peerA, "fill-a"}, {peerB, "fill-b"}} {
+		peerID := reactor.ids.GetIDForPeer(peer.peer.ID())
+		for i := 0; i < maxRequestsPerPeer; i++ {
+			key := types.Tx(fmt.Sprintf("%s-%d", peer.prefix, i)).Key()
+			require.True(t, reactor.requests.Add(key, peerID, nil))
+		}
+	}
+
+	// peerB announces a requestable tx while it is at capacity
+	tx := newDefaultTx("queued-tx")
+	key := tx.Key()
+	reactor.Receive(p2p.Envelope{
+		ChannelID: MempoolDataChannel,
+		Message:   &protomem.SeenTx{TxKey: key[:], Signer: signer, Sequence: 1},
+		Src:       peerB,
+	})
+	require.Len(t, pool.seenTracker.PendingTxsForSigner(signer), 1)
+
+	sent := make(chan struct{}, 1)
+	peerB.On("TrySend", wantTxEnvelope(key)).Return(true).Once().Run(func(mock.Arguments) {
+		sent <- struct{}{}
+	})
+
+	// Deliver a response for a request held by peerA, then for one held by
+	// peerB, inside the same retry window. The second release must not be lost.
+	reactor.Receive(p2p.Envelope{
+		ChannelID: MempoolDataChannel,
+		Message:   &protomem.Txs{Txs: [][]byte{[]byte("fill-a-0")}},
+		Src:       peerA,
+	})
+	reactor.Receive(p2p.Envelope{
+		ChannelID: MempoolDataChannel,
+		Message:   &protomem.Txs{Txs: [][]byte{[]byte("fill-b-0")}},
+		Src:       peerB,
+	})
+
+	select {
+	case <-sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued SeenTx was not retried after the announcing peer released a request slot")
+	}
+	require.Equal(t, peerBID, reactor.requests.ForTx(key))
+	peerB.AssertExpectations(t)
+}
+
+// TestReactorCapacityRetrySkipsUnrelatedSigners verifies that a released slot
+// only retries signers with a queued entry naming the peer that released it.
+func TestReactorCapacityRetrySkipsUnrelatedSigners(t *testing.T) {
+	app := newSequenceTrackingApp()
+	cc := proxy.NewLocalClientCreator(app)
+	pool, cleanup := newMempoolWithApp(cc)
+	t.Cleanup(cleanup)
+
+	reactor, err := NewReactor(pool, &ReactorOptions{})
+	require.NoError(t, err)
+
+	signerB := []byte("signer-b")
+	signerA := []byte("signer-a")
+	app.SetSequence(string(signerB), 1)
+	app.SetSequence(string(signerA), 1)
+
+	peerA := genPeer()
+	peerB := genPeer()
+	_, err = reactor.InitPeer(peerA)
+	require.NoError(t, err)
+	_, err = reactor.InitPeer(peerB)
+	require.NoError(t, err)
+
+	for _, peer := range []struct {
+		peer   *mocks.Peer
+		prefix string
+	}{{peerA, "fill-a"}, {peerB, "fill-b"}} {
+		peerID := reactor.ids.GetIDForPeer(peer.peer.ID())
+		for i := 0; i < maxRequestsPerPeer; i++ {
+			key := types.Tx(fmt.Sprintf("%s-%d", peer.prefix, i)).Key()
+			require.True(t, reactor.requests.Add(key, peerID, nil))
+		}
+	}
+
+	txFromB := newDefaultTx("tx-from-b")
+	txFromBKey := txFromB.Key()
+	reactor.Receive(p2p.Envelope{
+		ChannelID: MempoolDataChannel,
+		Message:   &protomem.SeenTx{TxKey: txFromBKey[:], Signer: signerB, Sequence: 1},
+		Src:       peerB,
+	})
+	txFromA := newDefaultTx("tx-from-a")
+	txFromAKey := txFromA.Key()
+	reactor.Receive(p2p.Envelope{
+		ChannelID: MempoolDataChannel,
+		Message:   &protomem.SeenTx{TxKey: txFromAKey[:], Signer: signerA, Sequence: 1},
+		Src:       peerA,
+	})
+	require.Len(t, pool.seenTracker.PendingTxsForSigner(signerB), 1)
+	require.Len(t, pool.seenTracker.PendingTxsForSigner(signerA), 1)
+
+	signerAQueries := app.QuerySequenceCalls(string(signerA))
+	sent := make(chan struct{}, 1)
+	peerB.On("TrySend", wantTxEnvelope(txFromB.Key())).Return(true).Once().Run(func(mock.Arguments) {
+		sent <- struct{}{}
+	})
+
+	// Free a slot on peerB only.
+	reactor.Receive(p2p.Envelope{
+		ChannelID: MempoolDataChannel,
+		Message:   &protomem.Txs{Txs: [][]byte{[]byte("fill-b-0")}},
+		Src:       peerB,
+	})
+
+	select {
+	case <-sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued SeenTx for peerB was not retried")
+	}
+	require.Equal(t, signerAQueries, app.QuerySequenceCalls(string(signerA)),
+		"a signer queued only via peerA must not be queried when peerB releases a slot")
+	peerB.AssertExpectations(t)
+}
+
+// TestReactorCapacityRetryStopsOnShutdown verifies that a scheduled retry pass
+// is canceled when the reactor stops and does not query the application or
+// request the queued tx afterwards.
+func TestReactorCapacityRetryStopsOnShutdown(t *testing.T) {
+	app := newSequenceTrackingApp()
+	cc := proxy.NewLocalClientCreator(app)
+	pool, cleanup := newMempoolWithApp(cc)
+	t.Cleanup(cleanup)
+
+	reactor, err := NewReactor(pool, &ReactorOptions{})
+	require.NoError(t, err)
+
+	signer := []byte("test-signer")
+	app.SetSequence(string(signer), 1)
+
+	peer := genPeer()
+	_, err = reactor.InitPeer(peer)
+	require.NoError(t, err)
+	peerID := reactor.ids.GetIDForPeer(peer.ID())
+
+	// fill the peer to capacity with fake requests
+	for i := 0; i < maxRequestsPerPeer; i++ {
+		key := types.Tx(fmt.Sprintf("fill-tx-%d", i)).Key()
+		require.True(t, reactor.requests.Add(key, peerID, nil))
+	}
+
+	tx := newDefaultTx("queued-tx")
+	key := tx.Key()
+	reactor.Receive(p2p.Envelope{
+		ChannelID: MempoolDataChannel,
+		Message:   &protomem.SeenTx{TxKey: key[:], Signer: signer, Sequence: 1},
+		Src:       peer,
+	})
+	require.Len(t, pool.seenTracker.PendingTxsForSigner(signer), 1)
+	require.Zero(t, reactor.requests.ForTx(key))
+
+	// A response frees a slot and schedules the retry pass.
+	reactor.Receive(p2p.Envelope{
+		ChannelID: MempoolDataChannel,
+		Message:   &protomem.Txs{Txs: [][]byte{[]byte("fill-tx-0")}},
+		Src:       peer,
+	})
+
+	queriesBeforeStop := app.QuerySequenceCalls(string(signer))
+
+	// Stop before the retry interval elapses.
+	reactor.OnStop()
+
+	time.Sleep(capacityRetryInterval + 500*time.Millisecond)
+
+	require.Equal(t, queriesBeforeStop, app.QuerySequenceCalls(string(signer)),
+		"retry must not query the application after reactor stop")
+	require.Zero(t, reactor.requests.ForTx(key),
+		"retry must not request the queued tx after reactor stop")
+}
+
+// querySequenceBlockingApp blocks QuerySequence until its context is canceled
+// once blocking is armed, standing in for an application connection that stops
+// answering.
+type querySequenceBlockingApp struct {
+	*sequenceTrackingApp
+	block        atomic.Bool
+	queryEntered chan struct{}
+}
+
+func newQuerySequenceBlockingApp() *querySequenceBlockingApp {
+	return &querySequenceBlockingApp{
+		sequenceTrackingApp: newSequenceTrackingApp(),
+		queryEntered:        make(chan struct{}, 10),
+	}
+}
+
+func (app *querySequenceBlockingApp) QuerySequence(ctx context.Context, req *abcitypes.RequestQuerySequence) (*abcitypes.ResponseQuerySequence, error) {
+	if !app.block.Load() {
+		return app.sequenceTrackingApp.QuerySequence(ctx, req)
+	}
+	select {
+	case app.queryEntered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestReactorCapacityRetryAbortsBlockedQueryOnShutdown verifies that a retry
+// pass blocked on an application query does not hold up reactor shutdown.
+func TestReactorCapacityRetryAbortsBlockedQueryOnShutdown(t *testing.T) {
+	app := newQuerySequenceBlockingApp()
+	cc := proxy.NewLocalClientCreator(app)
+	pool, cleanup := newMempoolWithApp(cc)
+	t.Cleanup(cleanup)
+
+	reactor, err := NewReactor(pool, &ReactorOptions{})
+	require.NoError(t, err)
+
+	signer := []byte("test-signer")
+	app.SetSequence(string(signer), 1)
+
+	peer := genPeer()
+	_, err = reactor.InitPeer(peer)
+	require.NoError(t, err)
+	peerID := reactor.ids.GetIDForPeer(peer.ID())
+
+	// fill the peer to capacity with fake requests
+	for i := 0; i < maxRequestsPerPeer; i++ {
+		key := types.Tx(fmt.Sprintf("fill-tx-%d", i)).Key()
+		require.True(t, reactor.requests.Add(key, peerID, nil))
+	}
+
+	tx := newDefaultTx("queued-tx")
+	key := tx.Key()
+	reactor.Receive(p2p.Envelope{
+		ChannelID: MempoolDataChannel,
+		Message:   &protomem.SeenTx{TxKey: key[:], Signer: signer, Sequence: 1},
+		Src:       peer,
+	})
+	require.Len(t, pool.seenTracker.PendingTxsForSigner(signer), 1)
+	require.Zero(t, reactor.requests.ForTx(key))
+
+	// From now on the application stops answering queries.
+	app.block.Store(true)
+
+	// A response frees a slot and schedules the retry pass.
+	reactor.Receive(p2p.Envelope{
+		ChannelID: MempoolDataChannel,
+		Message:   &protomem.Txs{Txs: [][]byte{[]byte("fill-tx-0")}},
+		Src:       peer,
+	})
+
+	select {
+	case <-app.queryEntered:
+	case <-time.After(capacityRetryInterval + 5*time.Second):
+		t.Fatal("retry pass did not query the application")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		reactor.OnStop()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnStop blocked on the retry pass query")
+	}
 }
 
 // TestReactorFindNewPeerSkipsFullPeer verifies that another peer is tried when
